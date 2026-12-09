@@ -283,6 +283,8 @@ impl X11Bridge {
 
 **功能约定**：bridge 是「proxy seat 的 X11 客户端」——它自己用 `WAYLAND_DISPLAY=proxy socket` 连 proxy seat，作为 proxy 的一个普通 app 连接；X11 应用再连 bridge 的 `DISPLAY=:N`。`kill` 后 bridge 到 proxy seat 的连接断开，proxy 侧对应的 `AppConn` 随之清理。
 
+**WM 替身线程（Phase 4 实测突破，见 §8.4）**：Xwayland rootless 模式**实测需要 WM 支持**——X server 创建窗口时 redirectDraw 默认 RedirectDrawNone，Xwayland rootless 要求 toplevel 窗口 redirectDraw == RedirectDrawManual 才创建 Wayland surface；KWin XWayland 由 KWin 调 XCompositeRedirectWindow 设置，但 **bridge 无 WM → X11 窗口不映射到 KWin 桌面**（无 toplevel surface、capture 无帧、pointer 注入不通）。解法：x11_bridge 内置 **WM 替身线程**（手写 X 协议客户端）：ConnectAttachment 握手 + X_QueryExtension("Composite") 拿 major opcode + 初始 RedirectSubwindows(root) + **CreateNotify 监听 → XCompositeRedirectWindow**（赶在 map 前设 redirectDrawManual）+ **MapNotify 监听 → XSetInputFocus**（无 WM 时 X server 焦点默认 PointerRoot/None，X app 收不到键盘）。踩坑记录：X 协议请求 length = 请求总长 / 4（含开头 4 bytes），填错少 1 会读错位 → BadLength。注入坐标语义 = surface-local/窗口 local（0,0 在窗口左上角），Xwayland 收到 pointer enter 后加窗口偏移。
+
 ### 3.6 `seat.rs` —— 集成层编排
 
 ```rust
@@ -684,6 +686,8 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 ### 8.4 bridge 独立起，不复用 KWin XWayland
 见 1.2。KWin XWayland 是 KWin 客户端，X11 应用连它绕过 proxy；bridge 必须是 proxy seat 客户端。
 
+**Phase 4 实测补充：rootless 需要 WM 支持**。Xwayland `-rootless` 模式的 "requires wm support" 是硬要求：toplevel 窗口 redirectDraw 必须 RedirectDrawManual，Xwayland 才创建 Wayland surface（KWin XWayland 由 KWin 调 XCompositeRedirectWindow 设置）。bridge 无 WM，故 x11_bridge 内置 WM 替身线程（手写 X 协议：ConnectAttachment + Composite + CreateNotify→XCompositeRedirectWindow + MapNotify→XSetInputFocus），否则 X11 窗口不映射到 KWin 桌面、capture 无帧、注入不通。详见 §3.5。
+
 ### 8.5 transport 双路全开 + 动态观测
 见 3.9 / 7.2。不做静态探测；双路全开 + 应用自己选路 + SO_PEERCRED/进程树穿透观测 + 延迟再确认 + 不对称清理。
 
@@ -693,7 +697,7 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 ### 8.7 硬编码集中 consts.rs
 见 3.7。动态数据运行时获取；必须硬编码的语义常量（FAKEHOME/REAL_HOME/X11_SOCKET_DIR）集中 consts.rs。
 
-### 8.8 X socket 发现机制（实测结论 + 两方案，待主人定夺）
+### 8.8 X socket 发现机制（实测结论，方案 B 已落地）
 
 **实测发现**：automate bwrap 用 `--dev-bind / /`，沙箱内 `/tmp/.X11-unix` **可见**（实测 `bwrap --dev-bind / / ls /tmp/.X11-unix/` 能看到 X0/X1/...）。X 客户端默认找 `/tmp/.X11-unix/X<N>`，**该默认路径在沙箱内可达**。
 
@@ -701,7 +705,7 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 - **方案 A（X11 约定路径，最简）**：bridge X server socket 直接放 `/tmp/.X11-unix/X<N>`（Xwayland 默认行为或 `-listenfd` 指定）。沙箱内程序按默认路径即可找到，**无需 symlink**。缺点：`/tmp/.X11-unix` 是系统共享目录（1777），socket 可能与其他 X server 冲突/被清理。
 - **方案 B（fakehome + symlink，主人原意）**：socket 放 `consts::X11_SOCKET_DIR`（`/me/fakehome/automate/x11/X<N>`，0700 可控），再 symlink `/tmp/.X11-unix/X<N>` → fakehome socket。满足「放 fakehome、避开 /tmp 共享目录」，但需管理 symlink 创建/清理。
 
-**两方案都满足「沙箱内程序能找到 socket」**（实测 /tmp/.X11-unix 沙箱内可见）。方案 A 最简，方案 B 更可控。**具体选择待主人定夺**（见 9）；无论哪个，bridge socket 权限 0700 + 目录归 neutron，安全靠 bwrap 隔离收敛。
+**两方案都满足「沙箱内程序能找到 socket」**（实测 /tmp/.X11-unix 沙箱内可见）。方案 A 最简，方案 B 更可控。**Phase 4 已落地方案 B**（主人此前裁定 fakehome 可控；agent-3 实现：socket 实体放 X11_SOCKET_DIR + symlink /tmp/.X11-unix/X<N>，kill 清 symlink+lock 幂等，x11_bridge_smoke 验证）。bridge socket 权限 0700 + 目录归 neutron，安全靠 bwrap 隔离收敛。
 
 ---
 
