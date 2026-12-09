@@ -1,13 +1,18 @@
-//! bwrap 沙箱 launcher（移植自 /me/test/gaming）：subreaper + 孤儿 drain + 自动化 env。
+//! bwrap 沙箱 launcher（移植自 /me/test/gaming）：subreaper + 孤儿 drain + 进程树回收。
 //!
-//! 与 gaming 的差异：gaming 是独立进程、自己等子进程；automate 的事件循环在
-//! calloop 里跑，子进程退出改由后台线程 wait + drain 后通过 LoopSignal 停循环。
+//! Phase 5（migrate-control）改动（DESIGN.md 3.12）：
+//! - spawn_target 签名按 §3.12：wayland_display（proxy socket 名）+ xdisplay（bridge
+//!   display 号）+ gaming_env（是否注入 A 类）；返回值仍是 bwrap 主进程 pid（detect
+//!   进程树穿透的根）。
+//! - 环境变量注入逻辑**委托 env.rs**（inject_gaming_defaults + route_display），本文件
+//!   只调用，不自己做 env 注入（A/B 类语义集中在 env.rs，方便日改）。
+//! - bwrap 参数（--dev-bind / / + --bind FAKEHOME REAL_HOME + --ro-bind /game /game）
+//!   + uid/gid + process_group + stdio inherit + subreaper + 退出回收：全部保留。
 //!
-//! env 语义沿用 gaming：只补缺省（env_if_unset），HOME 强制 /me/fakehome
-//! （游戏配置落在 fakehome，不污染真实家目录）。
+//! 与 gaming 的差异：gaming 是独立进程、自己等子进程；automate 的退出回收改由
+//! 后台线程 wait + kill(-pgid) 后经 LoopSignal 停主循环。
 
 use std::{
-    env::{set_var, var},
     ffi::OsString,
     os::unix::process::CommandExt,
     process::{Command, Stdio},
@@ -15,13 +20,7 @@ use std::{
 
 use tracing::{info, warn};
 
-/// 只补缺省值（gaming 的 env() 语义）：外部已显式设置的不覆盖。
-fn env_if_unset(key: &str, value: &str) {
-    if var(key).is_err() {
-        // Safety: spawn 子进程前的单线程初始化阶段。
-        unsafe { set_var(key, value) };
-    }
-}
+use crate::env;
 
 /// 把 automate 设为孤儿改挂的 subreaper（PR_SET_CHILD_SUBREAPER，Linux >= 3.15）。
 /// bwrap 退出后，游戏及其全部后代会被内核改挂到 automate 名下，从而可以被
@@ -55,55 +54,38 @@ pub fn drain_orphaned_descendants() {
     }
 }
 
-/// 自动化环境变量（gaming 同款）：proton/wine 走 Wayland + DXVK 参数。
-fn setup_env(args: &[OsString]) {
-    // 默认 plain env（主人实测：gaming env 套会让 PvZ 直接起不来/没声音）。
-    // AUTOMATE_GAMING_ENV=1 opt-in 恢复 gaming 套；AUTOMATE_PLAIN_ENV=1 旧开关
-    // 兼容保留（显式 plain）。
-    if std::env::var_os("AUTOMATE_GAMING_ENV").is_none() {
-        info!("gaming env skipped by default (AUTOMATE_GAMING_ENV=1 to opt in)");
-        return;
-    }
-    if std::env::var_os("AUTOMATE_PLAIN_ENV").is_some() {
-        info!("setup_env skipped (AUTOMATE_PLAIN_ENV)");
-        return;
-    }
-    if args.first().map(|a| a.to_string_lossy()).map(|a| a.contains("wine") || a.contains("proton")).unwrap_or(false) {
-        // 取消 dotnet_root 的不恰当定义（gaming 同款）。
-        unsafe { set_var("DOTNET_ROOT", "C:\\Program Files\\dotnet") };
-    }
-    // GPU 决策 = NVIDIA（M0 实锤 EGL 落在 RTX 5090）：PRIME offload 环境变量。
-    env_if_unset("__NV_PRIME_RENDER_OFFLOAD", "1");
-    env_if_unset("__VK_LAYER_NV_optimus", "NVIDIA_only");
-    env_if_unset("__GLX_VENDOR_LIBRARY_NAME", "nvidia");
-
-    unsafe { set_var("HOME", "/me/fakehome") }; // gaming 同款：强制 fakehome。
-    env_if_unset("PROTON_ENABLE_WAYLAND", "1");
-    env_if_unset("WINEDLLOVERRIDES", "winhttp,version=n,b");
-    env_if_unset("DXVK_FRAME_RATE", "60");
-    env_if_unset("PROTON_ENABLE_NVAPI", "1");
-    env_if_unset("PROTON_USE_STEAM_LINUX_RUNTIME", "0");
-    env_if_unset("DXVK_HUD", "fps,opacity=0.04,scale=3");
-    env_if_unset("DXVK_HDR", "1");
-    env_if_unset("PROTON_ENABLE_HDR", "1");
-    env_if_unset("PROTON_USE_WOW64", "1");
-    env_if_unset("PROTON_USE_NTSYNC", "1");
-    env_if_unset("PROTON_NO_WM_DECORATION", "1");
-}
-
-/// spawn 目标程序：bwrap 沙箱 + gaming 同款挂载/uid/stdio。
-/// 子进程退出后由后台线程 drain 孤儿并停事件循环。返回子进程 pid。
+/// spawn 目标程序：bwrap 沙箱 + gaming 同款挂载/uid/stdio（DESIGN.md 3.12）。
+///
+/// 参数（§3.12）：
+/// - args：完整目标命令行（args[0] = 程序，其余 = 参数）；
+/// - loop_signal：主循环信号（子进程退出回收后停主循环）；
+/// - wayland_display：proxy seat 的 socket 名（B 类路由，子进程 WAYLAND_DISPLAY）；
+/// - xdisplay：bridge X server 的 display 号（B 类路由，子进程 DISPLAY=:N）；
+///   bridge 缺失（降级仅 Wayland 路）时传 0，DISPLAY=:0 直连真实 X（X11 路失效，
+///   符合 DESIGN.md 5「bridge 起不来则 X11 应用无法走」的降级语义）。
+/// - gaming_env：是否注入 A 类 gaming 默认（false = plain env，主人实测默认）。
+///
+/// env 注入委托 env.rs：A 类 inject_gaming_defaults（gaming_env 控制）+ B 类
+/// route_display（WAYLAND_DISPLAY + DISPLAY + HOME 强制路由）。env.rs 用 set_var
+/// 改进程 env，子进程 spawn 时继承（env.rs 注释的单线程假设见 DESIGN.md 3.8）。
+///
+/// 返回 bwrap 主进程 pid（独立进程组，退出回收 kill(-pid) 整组）。
 pub fn spawn_target(
     args: &[OsString],
     loop_signal: smithay::reexports::calloop::LoopSignal,
-    wayland_display: &OsString,
-    xdisplay: Option<u32>,
+    wayland_display: &str,
+    xdisplay: u32,
+    gaming_env: bool,
 ) -> std::io::Result<u32> {
     // 必须在 spawn bwrap 之前启用 subreaper，否则孤儿 drain 退化（gaming 同款警告）。
     if let Err(e) = enable_child_subreaper() {
         warn!("Cannot enable child subreaper, orphan drain degraded: {e}");
     }
-    setup_env(args);
+
+    // env 注入委托 env.rs（DESIGN.md 3.8 / 3.12）：A 类 gaming 默认 + B 类双路路由。
+    // set_var 改进程 env，下面 spawn 的子进程继承（不在 Command 上单独 env）。
+    env::inject_gaming_defaults(args, gaming_env);
+    env::route_display(wayland_display, xdisplay, args);
 
     // 调试开关：AUTOMATE_NO_BWRAP=1 跳过沙箱直接起目标（隔离「游戏被 bwrap
     // 挂载/uid 搞坏」这类问题）；默认走 bwrap 沙箱。
@@ -125,13 +107,6 @@ pub fn spawn_target(
     // 独立进程组：automate 退出时可以 kill(-pgid) 整组回收游戏链
     // （主人反馈：关窗口后游戏本体不退出）。
     cmd.process_group(0);
-    // 环境路由（核心嵌套修复）：子进程的 WAYLAND_DISPLAY/DISPLAY 必须指向我们的
-    // compositor，否则继承主人的桌面 env（wayland-1/:0）→ 游戏直连 KWin 飘在
-    // 粉窗背后（「灰屏」根因之一）。X11 游戏走我们的 xwayland（DISPLAY=:N）。
-    cmd.env("WAYLAND_DISPLAY", wayland_display);
-    if let Some(n) = xdisplay {
-        cmd.env("DISPLAY", format!(":{n}"));
-    }
     let child = cmd
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -162,7 +137,13 @@ pub fn spawn_target(
             libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
         }
         info!("target {:?} finished with {:?}", args, status);
+        // 停主循环：calloop LoopSignal::stop() 只设 AtomicBool 标志（run 下次完成
+        // 等待后才检查），proxy 主循环无 source、run(None) 无超时一直阻塞在 epoll_wait，
+        // 标志没人检查 -> 必须再 wakeup() 发 dummy event 唤醒 wait，run 才能返回
+        // （见 calloop 0.14 LoopSignal::{stop,wakeup} 注释；旧 smithay 编排有大量
+        // source 频繁唤醒顺便检查标志，故当时 stop() 单独够用）。
         signal.stop();
+        signal.wakeup();
     });
     Ok(pid)
 }

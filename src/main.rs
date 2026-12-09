@@ -1,42 +1,42 @@
-//! automate：嵌套 Wayland compositor + 目标程序启动器。
+//! automate：应用级 MITM Wayland proxy 编排（proxy 架构，见 DESIGN.md）。
 //!
-//! M0（当前）：smithay winit 嵌套窗口渲染 xdg-shell 客户端画面，键鼠事件路由进客户端；
-//! 目标程序以子进程方式启动（WAYLAND_DISPLAY 指向本 compositor 的 socket）。
-//! M2 会加入 bwrap 隔离 launcher 与 TCP 控制平面；M4 加入 XWayland。
+//! main.rs 是 bin 入口：CLI 解析 + AutomateSeat 编排 + 控制平面 + stdio 日志。
+//!
+//! Phase 5（migrate-control）架构转向：从 smithay 嵌套 compositor 编排切到 proxy
+//! 编排（DESIGN.md 7.1 启动时序）：
+//!   AutomateSeat::new（双路全开：proxy seat + bridge）
+//!     → seat.launch（bwrap 沙箱 spawn + transport 观测 + 绑定 ControlledApp）
+//!     → 控制平面 ready（TCP listen + 端口落盘）+ 注入消费线程
+//!     → 主循环等子进程退出（launcher signal.stop()）→ 退出回收。
+//!
+//! smithay 嵌套 compositor 模块（state/winit/handlers/grabs/input）与旧 record.rs
+//! （M/B-K 录制）已移除；录制由 recording.rs 结构化接管（rec 指令 / --record）。
+//! smithay 分支保留作回退保险（git branch smithay）。
+//!
+//! calloop 仅作为主循环骨架保留（launcher 子进程退出回收后 LoopSignal 停循环），
+//! 不再承载 smithay compositor 事件编排。
 
-mod grabs;
-mod handlers;
-mod input;
-mod state;
-mod winit;
-mod control;
-mod launcher;
-mod record;
+use std::{
+    ffi::OsString,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
-use std::ffi::OsString;
-
-use state::AutomateState;
+use smithay::reexports::calloop::EventLoop;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
-use smithay::reexports::{
-    calloop::{
-        timer::{TimeoutAction, Timer},
-        EventLoop,
-    },
-    wayland_server::{Display, DisplayHandle},
+use automate::{
+    control,
+    control::device::InjectionQueue,
+    proxy::SeatConfig as ProxySeatConfig,
+    recording::Recorder,
+    seat::{AutomateSeat, LaunchCmd, LaunchOpts, SeatConfig},
 };
-
-pub use state::AutomateState as State;
-
-/// calloop 全局数据：compositor 状态 + display 句柄。
-/// calloop 数据类型 = compositor 状态本身（anvil 同款：handler/delegate 的 D
-/// 就是事件循环数据类型，CalloopData wrapper 会让 smithay 的 trait bound 对不上）。
-pub type CalloopData = AutomateState;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("warn,automate=info,smithay=info"));
+        .unwrap_or_else(|_| EnvFilter::new("warn,automate=info"));
     // 调试开关：AUTOMATE_LOG_FILE=<path> 把日志落到文件（Steam 启动场景下
     // stderr 被 Steam 吞掉，主人/人家都要能读日志）。
     let log_file = std::env::var("AUTOMATE_LOG_FILE").ok().and_then(|p| {
@@ -62,22 +62,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("automate build: {}", env!("AUTOMATE_BUILD_TIME"));
     if let Some("--help" | "-h") = std::env::args().nth(1).as_deref() {
-        println!("usage: automate [--] <command> [args...]\n\n启动嵌套 compositor 并在其中运行 <command>。");
-        println!("环境变量 RUST_LOG 可调节日志（默认 warn,automate=info,smithay=info）。");
+        println!("usage: automate [--record <path>] [--] <command> [args...]\n");
+        println!("启动 proxy seat（双路全开 MITM）并在 bwrap 沙箱中运行 <command>。");
+        println!("  --record <path>  从启动起录制人手输入（等价 rec arm，JSON 落盘）");
+        println!("环境变量 RUST_LOG 可调节日志（默认 warn,automate=info）。");
+        println!("AUTOMATE_GAMING_ENV=1 opt-in 注入 gaming A 类环境变量（默认 plain env）。");
         return Ok(());
     }
 
-    let mut event_loop: EventLoop<CalloopData> = EventLoop::try_new()?;
-
-    let display: Display<AutomateState> = Display::new()?;
-    let display_handle = display.handle();
-    // 目标程序命令行；--record <path> 从启动起录制人手输入（M3）。
+    // 目标程序命令行；--record <path> 从启动起录制人手输入（recording.rs 结构化）。
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let mut record_path: Option<OsString> = None;
+    let mut record_path: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         if args[i] == OsString::from("--record") {
-            record_path = args.get(i + 1).cloned();
+            record_path = args.get(i + 1).cloned().map(PathBuf::from);
             args.remove(i + 1);
             args.remove(i);
         } else {
@@ -87,88 +86,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.first().map(|a| a == "--").unwrap_or(false) {
         args.remove(0);
     }
-
-    let mut state = AutomateState::new(&mut event_loop, display);
-    if let Some(p) = &record_path {
-        state
-            .recorder
-            .lock()
-            .unwrap()
-            .enable(std::path::Path::new(p))?;
-        info!("recording human input to {:?}", p);
-    }
-    let recorder_arc = state.recorder.clone();
-
-    // M4 XWayland：启动 X server（Ready 后拉起 X11Wm）。失败只警告，
-    // Wayland 嵌套功能不受影响。
-    if let Err(e) = state.start_xwayland() {
-        tracing::error!("xwayland spawn failed: {e}");
-        // 兜底：xwayland 起不来就立即 spawn（无 DISPLAY 路由，wayland 客户端
-        // 仍走我们的 socket）。
-        let pid = launcher::spawn_target(&args, state.loop_signal.clone(), &state.socket_name, None)?;
-        state.child_pid = Some(pid);
-    }
-
-    let mut data = state;
-
-    // 嵌套窗口延迟创建：bootstrap 轮询发现内容后初始化 winit（出生尺寸贴合内容），
-    // 避免大空白区域挡住鼠标；WAYLAND_DISPLAY 已在 AutomateState::new 里设置。
-    {
-        let handle = event_loop.handle();
-        event_loop.handle().insert_source(
-            Timer::from_duration(std::time::Duration::from_millis(100)),
-            move |_, _, mut data| {
-                // 窗口未创建期间没有 render_frame 兜底 flush，这里定时补发。
-                let _ = data.display_handle.flush_clients();
-                // 等客户端真正 commit 出内容（geometry 有尺寸）再建窗，
-                // 否则出生尺寸会拿到 0x0 被钳到 100x100，之后 KWin 下改不动。
-                let has_content = winit::content_bbox(&data)
-                    .map(|(x0, y0, x1, y1)| x1 > x0 && y1 > y0)
-                    .unwrap_or(false);
-                if !data.winit_initialized && has_content
-                {
-                    if let Err(e) = winit::init_winit(&handle, &mut data) {
-                        tracing::error!("winit nested window init failed: {e}");
-                        data.winit_initialized = true;
-                    }
-                }
-                TimeoutAction::ToDuration(std::time::Duration::from_millis(100))
-            },
-        )?;
-    }
-
     if args.is_empty() {
-        eprintln!("Fatal: 没有提供目标程序。用法: automate [--] <command> [args...]");
+        eprintln!("Fatal: 没有提供目标程序。用法: automate [--record <path>] [--] <command> [args...]");
         return Ok(());
     }
+    let program = args.remove(0);
 
-    // M2 控制平面：TCP 服务（clicker DSL）+ 端口落盘 + 注入 pipe 接入事件循环。
-    let port = control::spawn_server(
-        data.inj_queue.clone(),
-        data.loc_tracker.clone(),
-        recorder_arc,
-    )?;
-    control::write_port_files(port)?;
-    info!("control plane listening on 127.0.0.1:{port}");
-    let handle = event_loop.handle();
-    control::attach_injection_source(&handle, &data.inj_queue)?;
+    // calloop 主循环骨架：launcher 子进程退出回收后 LoopSignal::stop() 停它
+    // （proxy 架构无 smithay compositor 事件编排，主循环只等退出信号）。
+    let mut event_loop: EventLoop<()> = EventLoop::try_new()?;
+    let loop_signal = event_loop.get_signal();
 
-    // M2：bwrap 沙箱 launcher（subreaper + gaming 同款参数 + 自动化环境变量）。
-    // 子进程退出由后台线程 drain 孤儿后停事件循环。
-    // 目标 spawn 推迟到 xwayland Ready（DISPLAY 编号要那时才定）；失败兜底见下。
-    data.pending_target = Some(args.clone());
-
-    event_loop.run(None, &mut data, |_| {
-        // compositor 运行中
+    // AutomateSeat::new（双路全开：proxy seat + bridge；bridge 失败降级仅 Wayland 路）。
+    // gaming_env：AUTOMATE_GAMING_ENV=1 opt-in（默认 plain env，主人实测 gaming 套
+    // 会让 PvZ 起不来/没声音）。
+    let gaming_env = std::env::var_os("AUTOMATE_GAMING_ENV").is_some();
+    let seat = AutomateSeat::new(SeatConfig {
+        proxy: ProxySeatConfig::default(),
+        loop_signal,
+        bridge_socket_dir: None,
+        recheck_delay: None,
     })?;
 
-    // 退出时回收游戏进程树（主人反馈：关窗口后游戏本体不退出）：
-    // bwrap 以独立进程组启动，kill(-pid) 即整组 SIGKILL。
-    if let Some(pid) = data.child_pid {
-        unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-        }
-    }
+    // seat.launch（DESIGN.md 7.1 六步编排：env 注入 + bwrap spawn + transport 观测
+    // + 绑定 ControlledApp；record_path 存在则 launch 即开始录制，等价 rec arm）。
+    let mut app = seat.launch(
+        LaunchCmd {
+            program,
+            args,
+        },
+        LaunchOpts { record_path, gaming_env },
+    )?;
+
+    // 录制器：launch 时 record_path 存在已建好 + arm + attach；否则建空 Recorder
+    // （rec arm 指令运行时再 attach）。
+    let recorder = app
+        .recorder()
+        .unwrap_or_else(|| Arc::new(Mutex::new(Recorder::new())));
+
+    // 控制平面 ready（TCP listen + 端口落盘）+ 注入消费线程（DESIGN.md 7.1 / 7.3）。
+    let queue = Arc::new(InjectionQueue::new());
+    let loc = Arc::new(Mutex::new((0.0, 0.0)));
+    let port = control::spawn_server(queue.clone(), loc.clone(), recorder, app.clone())?;
+    control::write_port_files(port)?;
+    info!("control plane listening on 127.0.0.1:{port}");
+    control::spawn_injection_consumer(app.clone(), queue, loc);
+
+    info!(
+        "automate ready: app pid={} transport={:?} bwrap_pid={}",
+        app.pid(),
+        app.transport(),
+        app.bwrap_pid()
+    );
+
+    // 主循环：阻塞等 launcher 子进程退出回收后 signal.stop()（无事件源，epoll_wait
+    // 挂起；LoopSignal 经 internal fd 唤醒）。
+    event_loop.run(None, &mut (), |_| {})?;
+
+    // 退出时回收（DESIGN.md 7.1）：kill 应用进程树（launcher 退出回收线程已 kill，
+    // 重复 ESRCH 忽略）+ seat.shutdown（关 proxy 连接 / listener / bridge / socket）。
+    app.stop();
+    seat.shutdown();
+    info!("automate exited");
 
     Ok(())
 }

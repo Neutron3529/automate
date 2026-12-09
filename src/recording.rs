@@ -317,6 +317,12 @@ impl Recorder {
             .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
     }
 
+    /// 紧凑单行导出（控制平面 rec export 用：TCP 协议每行一条响应，单行友好）。
+    pub fn export_json_compact(&self) -> String {
+        serde_json::to_string(&self.recording_view())
+            .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+    }
+
     /// Arming 态第一个动作到达：转 Recording 态 + 记录起点（ts_ms 基准）。
     fn start_recording(&mut self) {
         if self.state != RecState::Recording {
@@ -773,7 +779,10 @@ fn modifier_bit(keycode: u32) -> Option<ModMask> {
 /// keycode -> keysym 名/字符（内置 evdev 最小表，权威 keycode；与 proxy/input.rs
 /// 的 keycode_for_key 同思路）。未收录的键 fallback "keycode:N"，回放时 proxy
 /// 会报 unknown key——录制不丢数据，回放明确报错。
-fn keycode_to_key(keycode: u32) -> String {
+///
+/// Phase 5 公开：control 注入后端（Injection::Key 的 evdev keycode -> KeyCombo）
+/// 复用本权威表（别用 30+(ch-'a') 线性算，那是 Phase 3 修过的非连续字母 bug）。
+pub fn keycode_to_key(keycode: u32) -> String {
     if let Some(&(_, name)) = KEYCODE_TO_KEY.iter().find(|&&(c, _)| c == keycode) {
         return name.to_string();
     }

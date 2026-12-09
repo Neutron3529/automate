@@ -1,11 +1,13 @@
-//! 控制平面设备层：把 clicker 的 Device 语义移植到嵌套 compositor 的输入注入。
+//! 控制平面设备层：把 clicker 的 Device 语义移植到 proxy 架构的输入注入。
 //!
 //! 与 clicker 的差异（设计决策）：
 //! - clicker 走 uinput 相对移动 + 坐标 scale=200（设备速度 -1.00 的历史包袱）；
-//!   automate 直接给 seat 注入绝对指针事件，坐标 = 嵌套空间逻辑像素，无 scale。
+//!   automate 直接给应用注入绝对指针事件，坐标 = surface-local（DESIGN.md 6），无 scale。
 //! - clicker 的 clicker_flag 读 CapsLock LED sysfs（紧急停止信号），语义原样保留。
-//! - 注入是跨线程的：控制线程 push 进队列 + pipe 唤醒，主线程（calloop）drain
-//!   后调 seat handle 注入（smithay 状态不是 Send，只能在主线程碰）。
+//! - Phase 5（migrate-control）注入后端重连：消费端从「smithay seat handle（仅主线程）」
+//!   改为「ControlledApp 注入 API」。proxy 句柄线程安全（AppConn 内部 Arc + Mutex/channel），
+//!   注入不再受「仅主线程」约束；但保留 InjectionQueue + pipe wake 维持 clicker DSL
+//!   的「控制线程 push → 消费线程 drain」执行模型（见 control/mod.rs 的消费线程）。
 
 use std::{
     collections::VecDeque,
@@ -94,12 +96,15 @@ impl InjectionQueue {
 /// clicker Device 的 automate 版：注入队列 + 位置跟踪 + CapsLock 紧急停止。
 pub struct AutoDevice {
     pub queue: Arc<InjectionQueue>,
-    /// 当前指针位置（主线程真实移动/注入时更新；控制线程读它做 click 默认坐标）。
+    /// 当前指针位置（消费线程注入时更新；控制线程读它做 click 默认坐标）。
     loc: Arc<Mutex<(f64, f64)>>,
-    /// M3：录制器（rec 指令控制）。
-    pub rec: Arc<Mutex<crate::record::Recorder>>,
-    /// M3：回放/执行的紧急停止标志（stop 指令置位）。
+    /// 录制器（rec 指令控制；Phase 5 起用 recording.rs 结构化 Recorder）。
+    pub rec: Arc<Mutex<crate::recording::Recorder>>,
+    /// 回放/执行的紧急停止标志（stop 指令置位）。
     pub stop: Arc<AtomicBool>,
+    /// 注入目标（Phase 5：ControlledApp 注入 API；rec arm/replay 直接操作它，
+    /// clicker DSL 的 click/move/key 经 InjectionQueue 由消费线程 drain 后注入）。
+    pub app: crate::seat::ControlledApp,
     pub interval: i32,
     pub half_interval: Duration,
     capslock: Option<File>,
@@ -110,14 +115,16 @@ impl AutoDevice {
     pub fn new(
         queue: Arc<InjectionQueue>,
         loc: Arc<Mutex<(f64, f64)>>,
-        rec: Arc<Mutex<crate::record::Recorder>>,
+        rec: Arc<Mutex<crate::recording::Recorder>>,
         stop: Arc<AtomicBool>,
+        app: crate::seat::ControlledApp,
     ) -> Self {
         Self {
             queue,
             loc,
             rec,
             stop,
+            app,
             interval: 50,
             half_interval: Duration::from_millis(25),
             capslock: open_capslock(),

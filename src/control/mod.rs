@@ -1,4 +1,4 @@
-//! M2 控制平面：TCP 服务 + clicker DSL 移植。
+//! 控制平面：TCP 服务 + clicker DSL + 结构化录制（rec 指令）。
 //!
 //! 协议：127.0.0.1 行文本。每行一条 clicker 指令（语法与 clicker 一致，见
 //! commands/ 目录）；响应按行写回 socket。端口写进 /me/fakehome/automate/port。
@@ -10,12 +10,22 @@
 //!   l|location                                          回当前指针位置
 //!   label <name> <data> / g|goto <name> <flag>          控制流（Timer/Counter）
 //!   p|pop [n] / c|continue / C|CLICKER|clicker          指令表操作/执行
+//!   rec <arm|mark start|mark end|stop [path]|replay <path> [speed]|export>
+//!                                                       结构化录制（recording.rs）
 //!
 //! 执行模型与 clicker 一致：clicker/continue 触发 execute 循环；CapsLock 变化
 //! 即停止（clicker_flag）；goto 跳指令表下标。
 //!
-//! 注入路径：控制线程 AutoDevice push Injection -> pipe 唤醒主线程 ->
-//! apply_injections 调 seat handle（smithay 状态非 Send，注入只能主线程做）。
+//! Phase 5（migrate-control）注入后端重连（DESIGN.md 3.11 / 7.3）：
+//! - 消费端从「smithay seat handle（仅主线程）」改为「ControlledApp 注入 API」。
+//!   proxy 句柄线程安全，注入不再受「仅主线程」约束；保留 InjectionQueue + pipe
+//!   wake 维持 DSL「控制线程 push → 消费线程 drain」执行模型。
+//! - Injection 映射：Motion{loc} → conn.inject_motion；Button{btn,pressed} →
+//!   conn.inject_button（坐标用 loc_tracker 当前位置）；Key{code,pressed} →
+//!   conn.inject_key（keycode -> KeyCombo，复用 recording.rs 权威 evdev 表）。
+//! - rec 指令接 recording::RecCommand（arm/mark/stop/replay/export），取代旧
+//!   M/B-K 录制（record.rs，main.rs 切 proxy 后不再使用）。
+//! - 坐标语义：surface-local（DESIGN.md 6），clicker DSL 的 (x, y) 直接注入。
 
 pub mod device;
 
@@ -24,24 +34,34 @@ use std::{
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
-use device::{AutoDevice, Injection, InjectionQueue, WakeFd, parse_dur};
-use smithay::reexports::calloop::{generic::Generic, Interest, LoopHandle, Mode, PostAction};
-use tracing::warn;
+use device::{AutoDevice, Injection, InjectionQueue, parse_dur};
+use tracing::{info, warn};
 
-use crate::{AutomateState, CalloopData};
-use crate::record::{parse_recording, ReplayEvent, DEFAULT_REC_PATH, Recorder};
+use crate::{
+    proxy::{KeyCombo, ModMask},
+    recording::{self, Recorder, RecCommand},
+    seat::ControlledApp,
+};
 
 pub const PORT_FILE_DIR: &str = "/me/fakehome/automate";
+/// rec stop 无参 + launch 未指定 record_path 时的默认落盘路径（结构化 JSON）。
+pub const DEFAULT_REC_PATH: &str = "/me/fakehome/automate/recording.json";
 
 /// 起 TCP 控制平面；返回绑定端口。每连接一个线程、独立指令表会话。
+///
+/// app：注入目标（ControlledApp；clicker DSL 注入 + rec arm/replay 直接操作）。
 pub fn spawn_server(
     queue: Arc<InjectionQueue>,
     loc: Arc<Mutex<(f64, f64)>>,
     recorder: Arc<Mutex<Recorder>>,
+    app: ControlledApp,
 ) -> std::io::Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
@@ -51,8 +71,9 @@ pub fn spawn_server(
             let queue = queue.clone();
             let loc = loc.clone();
             let recorder = recorder.clone();
+            let app = app.clone();
             std::thread::spawn(move || {
-                if let Err(e) = handle_client(stream, queue, loc, recorder) {
+                if let Err(e) = handle_client(stream, queue, loc, recorder, app) {
                     warn!("control client error: {e}");
                 }
             });
@@ -90,16 +111,17 @@ fn handle_client(
     queue: Arc<InjectionQueue>,
     loc: Arc<Mutex<(f64, f64)>>,
     recorder: Arc<Mutex<Recorder>>,
+    app: ControlledApp,
 ) -> std::io::Result<()> {
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(&stream);
     writeln!(writer, "automate control plane ready")?;
     writeln!(
         writer,
-        "commands: click [x y] | cr [x y] | m [x y] | k <name> | t <text> | s <dur> | i <dur> | l | label <n> <data> | g <n> <flag> | p [n] | c | C | rec [on|off|path] | replay <path> [speed] | stop"
+        "commands: click [x y] | cr [x y] | m [x y] | k <name> | t <text> | s <dur> | i <dur> | l | label <n> <data> | g <n> <flag> | p [n] | c | C | rec arm|mark start|mark end|stop [path]|replay <path> [speed]|export | stop"
     )?;
     let stop = Arc::new(AtomicBool::new(false));
-    let mut device = AutoDevice::new(queue, loc, recorder, stop);
+    let mut device = AutoDevice::new(queue, loc, recorder, stop, app);
     let mut session = Session::default();
     for line in reader.lines() {
         let line = match line {
@@ -306,88 +328,12 @@ impl Session {
             }
             "c" | "continue" => self.execute(device, false),
             "C" | "CLICKER" | "clicker" => self.execute(device, true),
-            // M3：人工操作录制/回放。
-            "rec" => {
-                let mut r = device.rec.lock().unwrap();
-                let target = match rest.first().copied() {
-                    None => None,
-                    Some("off") => {
-                        r.disable();
-                        return vec!["rec off".to_string()];
-                    }
-                    Some("on") => Some(
-                        rest.get(1)
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|| PathBuf::from(DEFAULT_REC_PATH)),
-                    ),
-                    Some(p) => Some(PathBuf::from(p)),
-                };
-                match target {
-                    None => {
-                        // 无参：切换。
-                        if r.enabled() {
-                            r.disable();
-                            vec!["rec off".to_string()]
-                        } else {
-                            let p = r.path().to_path_buf();
-                            match r.enable(&p) {
-                                Ok(()) => vec![format!("rec on: {}", p.display())],
-                                Err(e) => vec![format!("err rec: {e}")],
-                            }
-                        }
-                    }
-                    Some(p) => match r.enable(&p) {
-                        Ok(()) => vec![format!("rec on: {}", p.display())],
-                        Err(e) => vec![format!("err rec: {e}")],
-                    },
-                }
-            }
+            // 结构化录制（recording.rs RecCommand；DESIGN.md 3.11 / 7.4 / 7.5）。
+            "rec" => run_rec(device, &rest),
             "stop" => {
                 device.stop.store(true, Ordering::SeqCst);
                 vec!["stop requested".to_string()]
             }
-            "replay" => match rest.first() {
-                None => vec!["err replay needs <path> [speed]".to_string()],
-                Some(p) => {
-                    let speed = rest
-                        .get(1)
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or(1.0)
-                        .max(0.01);
-                    device.stop.store(false, Ordering::SeqCst);
-                    match parse_recording(Path::new(p)) {
-                        Err(e) => vec![format!("err replay: {e}")],
-                        Ok(events) => {
-                            let n = events.len();
-                            let base = Instant::now();
-                            for ev in &events {
-                                if device.stop.load(Ordering::SeqCst) {
-                                    break;
-                                }
-                                let target = Duration::from_millis(
-                                    (ev.t() as f64 / speed) as u64,
-                                );
-                                let now = base.elapsed();
-                                if target > now {
-                                    std::thread::sleep(target - now);
-                                }
-                                match ev {
-                                    ReplayEvent::Motion { x, y, .. } => device.queue.push(
-                                        Injection::Motion { loc: (*x, *y) },
-                                    ),
-                                    ReplayEvent::Button { btn, pressed, .. } => device.queue.push(
-                                        Injection::Button { btn: *btn, pressed: *pressed },
-                                    ),
-                                    ReplayEvent::Key { code, pressed, .. } => device.queue.push(
-                                        Injection::Key { code: *code, pressed: *pressed },
-                                    ),
-                                }
-                            }
-                            vec![format!("replay done: {n} events")]
-                        }
-                    }
-                }
-            },
             other => vec![format!("err unknown command: {other}")],
         }
     }
@@ -422,6 +368,83 @@ impl Session {
         device.reset_flag();
         out.push(format!("exec done (curr={})", self.states.curr));
         out
+    }
+}
+
+/// rec 指令（结构化录制；DESIGN.md 3.11，接 recording::RecCommand）。
+///
+/// 子指令：arm / mark start / mark end / stop [path] / replay <path> [speed] / export。
+fn run_rec(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
+    match rest.first().copied() {
+        // 待录：Recorder 进 Arming 态（纯 Motion 不记录，第一个 Button/Key 才录）
+        // + 把 Recorder 接到 app 的 tap（attach 幂等，重复调用忽略）。
+        Some("arm") => {
+            device.rec.lock().unwrap().apply(RecCommand::Arm);
+            device.app.attach_recorder(device.rec.clone());
+            vec!["rec armed (tap attached; first click/key starts recording)".to_string()]
+        }
+        // 手动打起点/终点标记（Recording 态插入，回放忽略，编辑用）。
+        Some("mark") => match rest.get(1).copied() {
+            Some("start") => {
+                device.rec.lock().unwrap().apply(RecCommand::MarkStart);
+                vec!["rec mark start".to_string()]
+            }
+            Some("end") => {
+                device.rec.lock().unwrap().apply(RecCommand::MarkEnd);
+                vec!["rec mark end".to_string()]
+            }
+            _ => vec!["err rec mark needs start|end".to_string()],
+        },
+        // 结束录制 + 落盘 JSON（path 缺省：launch 的 record_path > DEFAULT_REC_PATH）。
+        Some("stop") => {
+            device.rec.lock().unwrap().apply(RecCommand::Stop);
+            let path = rest
+                .get(1)
+                .map(PathBuf::from)
+                .or_else(|| device.app.record_path())
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_REC_PATH));
+            match device.rec.lock().unwrap().save(&path) {
+                Ok(()) => vec![format!("rec stopped, saved to {}", path.display())],
+                Err(e) => vec![format!("err rec save: {e}")],
+            }
+        }
+        // 回放：parse_recording -> replay（ReplayTarget = AppConn；内部处理
+        // 循环展开/ScaleGap/Motion interp/input gate，DESIGN.md 7.5）。
+        // speed 可选（>1 加速：pacing /= speed）。
+        Some("replay") => match rest.get(1) {
+            None => vec!["err rec replay needs <path> [speed]".to_string()],
+            Some(p) => {
+                let speed = rest
+                    .get(2)
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(1.0)
+                    .max(0.01);
+                match recording::parse_recording(Path::new(p)) {
+                    Err(e) => vec![format!("err rec replay: {e}")],
+                    Ok(mut rec) => {
+                        let n = rec.events.len();
+                        rec.pacing /= speed;
+                        device.stop.store(false, Ordering::SeqCst);
+                        // replay 阻塞按时间序注入（TCP client 线程独立，不卡其他 client）。
+                        // conn() 返回 &Arc<AppConn>，as_ref() 取 &AppConn（ReplayTarget impl 在 AppConn 上）。
+                        match recording::replay(&rec, device.app.conn().as_ref()) {
+                            Ok(()) => vec![format!("replay done: {n} events")],
+                            Err(e) => vec![format!("err replay: {e}")],
+                        }
+                    }
+                }
+            }
+        },
+        // 结构化导出（单行紧凑 JSON；主人裁定④留接口供日后图形界面）。
+        Some("export") => {
+            let json = device.rec.lock().unwrap().export_json_compact();
+            vec![format!("rec export: {json}")]
+        }
+        Some(other) => vec![format!("err unknown rec subcommand: {other}")],
+        None => vec![
+            "err rec needs <arm|mark start|mark end|stop [path]|replay <path> [speed]|export>"
+                .to_string(),
+        ],
     }
 }
 
@@ -535,102 +558,90 @@ fn parse_key(name: &str) -> Option<u32> {
     }
 }
 
-// ---------------------------------------------------------------- 主线程注入
+// ---------------------------------------------------------------- 注入消费线程
 
-/// 主线程（calloop 回调）drain 注入队列并调 seat handle 注入。
-pub fn apply_injections(state: &mut AutomateState) {
-    state.inj_queue.drain_wake();
-    let items = state.inj_queue.take_all();
-    if items.is_empty() {
+/// spawn 注入消费线程（DESIGN.md 7.3）：poll pipe 等 wake → drain 队列 →
+/// ControlledApp 注入 API。
+///
+/// Phase 5 替代旧「calloop 主线程 apply_injections」（smithay seat handle 仅主线程）：
+/// proxy 句柄线程安全，注入可在任意线程做；保留 InjectionQueue + pipe wake 维持
+/// clicker DSL 的「控制线程 push → 消费线程 drain」执行模型（事件串行，避免交错）。
+pub fn spawn_injection_consumer(
+    app: ControlledApp,
+    queue: Arc<InjectionQueue>,
+    loc: Arc<Mutex<(f64, f64)>>,
+) {
+    std::thread::Builder::new()
+        .name("automate-inject".into())
+        .spawn(move || {
+            info!("injection consumer started");
+            loop {
+                // 阻塞等 pipe 可读（push 写 1 字节唤醒；EINTR 重试）。
+                wait_wake(queue.wake_read);
+                queue.drain_wake();
+                let items = queue.take_all();
+                for item in items {
+                    apply_injection(&app, item, &loc);
+                }
+            }
+        })
+        .expect("could not start injection consumer thread");
+}
+
+/// poll 阻塞等 fd 可读（pipe 非阻塞，read 不能阻塞等；用 poll 等唤醒）。
+fn wait_wake(fd: libc::c_int) {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: pfd 指向合法栈结构；fd 是 InjectionQueue 的 pipe 读端（进程生命周期内有效）。
+        let ret = unsafe { libc::poll(&mut pfd, 1, -1) };
+        if ret >= 0 {
+            return;
+        }
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        // 其他错误（fd 关闭等）：退出消费线程（seat shutdown 后无意义）。
+        warn!("injection consumer poll failed: {e}");
         return;
     }
-    let time = u32::try_from(
-        std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis(),
-    )
-    .unwrap_or(0);
+}
 
-    for item in items {
-        match item {
-            Injection::Motion { loc } => {
-                let pos = smithay::utils::Point::from(loc);
-                let under = state.surface_under(pos);
-                if let Some(pointer) = state.seat.get_pointer() {
-                    pointer.motion(
-                        state,
-                        under,
-                        &smithay::input::pointer::MotionEvent {
-                            location: pos,
-                            serial: smithay::utils::SERIAL_COUNTER.next_serial(),
-                            time,
-                        },
-                    );
-                    pointer.frame(state);
-                }
-                *state.loc_tracker.lock().unwrap() = loc;
+/// 单条注入：Injection -> ControlledApp 注入 API（DESIGN.md 3.11 映射）。
+///
+/// 注入失败（app 未 bind 输入对象 / 连接断开）只 warn 不 panic（DESIGN.md 5：
+/// 调用方可重试或放弃；控制平面不因单次注入失败崩溃）。
+fn apply_injection(app: &ControlledApp, item: Injection, loc: &Arc<Mutex<(f64, f64)>>) {
+    match item {
+        Injection::Motion { loc: (x, y) } => {
+            if let Err(e) = app.conn().inject_motion(x, y) {
+                warn!("inject_motion failed: {e}");
             }
-            Injection::Button { btn, pressed } => {
-                if let Some(pointer) = state.seat.get_pointer() {
-                    pointer.button(
-                        state,
-                        &smithay::input::pointer::ButtonEvent {
-                            button: btn,
-                            state: if pressed {
-                                smithay::backend::input::ButtonState::Pressed
-                            } else {
-                                smithay::backend::input::ButtonState::Released
-                            },
-                            serial: smithay::utils::SERIAL_COUNTER.next_serial(),
-                            time,
-                        },
-                    );
-                }
+            *loc.lock().unwrap() = (x, y);
+        }
+        Injection::Button { btn, pressed } => {
+            // Button 事件需要坐标：用 loc_tracker 当前指针位置（Motion 时更新；
+            // click 指令先 move_abs 再 click，坐标已就位）。
+            let (x, y) = *loc.lock().unwrap();
+            if let Err(e) = app.conn().inject_button(x, y, btn, pressed) {
+                warn!("inject_button failed: {e}");
             }
-            Injection::Key { code, pressed } => {
-                if let Some(keyboard) = state.seat.get_keyboard() {
-                    // 注入键盘也要焦点：人手路径有 click-to-focus，注入路径按指针
-                    // 当前位置补设 keyboard focus，否则 input 被 smithay 丢弃。
-                    if pressed {
-                        let loc = *state.loc_tracker.lock().unwrap();
-                        if let Some((surface, _)) =
-                            state.surface_under(smithay::utils::Point::from(loc))
-                        {
-                            keyboard.set_focus(
-                                state,
-                                Some(surface),
-                                smithay::utils::SERIAL_COUNTER.next_serial(),
-                            );
-                        }
-                    }
-                    keyboard.input::<(), _>(
-                        state,
-                        smithay::backend::input::Keycode::new(code),
-                        if pressed {
-                            smithay::backend::input::KeyState::Pressed
-                        } else {
-                            smithay::backend::input::KeyState::Released
-                        },
-                        smithay::utils::SERIAL_COUNTER.next_serial(),
-                        time,
-                        |_, _, _| smithay::input::keyboard::FilterResult::Forward,
-                    );
-                }
+        }
+        Injection::Key { code, pressed } => {
+            // keycode -> KeyCombo：复用 recording.rs 权威 evdev 表（KEYCODE_TO_KEY），
+            // 别用 30+(ch-'a') 线性算（非连续字母 bug，Phase 3 已修）。
+            let key = recording::keycode_to_key(code);
+            let combo = KeyCombo {
+                modifiers: ModMask::EMPTY,
+                key,
+            };
+            if let Err(e) = app.conn().inject_key(&combo, pressed) {
+                warn!("inject_key failed: {e}");
             }
         }
     }
-    let _ = state.display_handle.flush_clients();
-}
-
-/// 把注入 pipe 接进 calloop（Level 模式：排空为止）。
-pub fn attach_injection_source(
-    handle: &LoopHandle<CalloopData>,
-    queue: &InjectionQueue,
-) -> Result<(), Box<dyn std::error::Error>> {
-    handle.insert_source(
-        Generic::new(WakeFd(queue.wake_read), Interest::READ, Mode::Level),
-        |_, _, mut data| -> std::io::Result<PostAction> {
-            apply_injections(&mut data);
-            Ok(PostAction::Continue)
-        },
-    )?;
-    Ok(())
 }
