@@ -11,3 +11,8 @@ pub mod consts;
 pub mod env;
 // Phase 2 proxy-core：应用级 MITM Wayland 代理（DESIGN.md 2/3，独立于 smithay 编排）。
 pub mod proxy;
+
+// Phase 3：结构化录制/回放（DESIGN.md 3.10，M6 proxy 重构核心交付物）。
+// 新模块，与旧 src/record.rs（M/B-K 格式，smithay 编排回退保险）并存；
+// migrate-control 阶段（Phase 5）main.rs 改接 proxy 编排时再统一。
+pub mod recording;
