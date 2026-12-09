@@ -1,0 +1,730 @@
+# automate DESIGN.md —— 接口设计文档
+
+> 本文档是 M6 proxy 重构的设计契约。automate 从「smithay 嵌套 compositor」转向「应用级 MITM Wayland proxy」（参考 agent-seat-linux 机制，自研实现）。后续实施以本文档为准；总体计划与主人裁定见 M6 里程碑任务树。
+>
+> 构建状态：smithay 旧实现已存档于 `smithay` 分支（commit `4face92`），master 分支为 proxy 重构开发线。
+
+---
+
+## 1. 架构总览
+
+### 1.1 双路全开 MITM 代理
+
+automate 是一个**应用级 Wayland 代理**，不再是合成器：
+
+- proxy 创建**私有 Wayland socket**（proxy seat），目标应用连入。
+- proxy 对应用**扮演 compositor**（`wayland_backend::server` 面），对真实 KWin**扮演客户端**（`wayland_backend::client` 面）。
+- 双向转发每条 Wayland 消息 + **对象 ID 双向重映射**（`s2u` / `u2s` 两张 HashMap）。
+- **Role 记账**：按接口名给对象打标签（Surface / Pointer / Keyboard / ShmPool / ShmBuffer / Seat / TextInput / Callback / Registry），在通用转发之上做协议专属簿记。
+- **注入**：合成 `wl_pointer` / `wl_keyboard` 事件**直发应用连接的输入对象**，绕过 KWin 焦点路由。
+- **capture**：读应用的 `wl_shm` buffer 像素（mmap pool fd）。
+
+**双路全开**（主人裁定）：启动时 proxy seat 与 bridge X server 同时运行，目标应用 env 同时设 `WAYLAND_DISPLAY` + `DISPLAY`，让应用自己选路；运行后 `detect.rs` 观测应用实际连了哪条路，再清理闲置那条。
+
+```
+                       automate (proxy 进程)
+  ┌──────────────────────────────────────────────────────┐
+  │  ProxySeat (私有 Wayland socket: WAYLAND_DISPLAY)     │
+  │    │                                                 │
+  │    │  目标应用(Wayland 路)直连 ────────┐              │
+  │    │                                  ▼              │
+  │    │                         双 backend 转发          │
+  │    │                         + 对象 ID 重映射         │
+  │    │                         + Role 记账              │
+  │    │                                  │              │
+  │  bridge X server ◄──(X11 路应用连它)──┤              │
+  │  (独立 Xwayland,                │      │              │
+  │   DISPLAY=:N, 无 -auth)         │      │              │
+  │    │  bridge 自身是 proxy seat   │      │              │
+  │    │  的 Wayland 客户端 ────────┘      │              │
+  │    ▼                                   ▼              │
+  │  upstream Wayland client ──────────► 真实 KWin        │
+  └──────────────────────────────────────────────────────┘
+```
+
+- **Wayland 路**：目标应用 → `WAYLAND_DISPLAY`(proxy seat) → proxy → KWin。
+- **X11 路**：目标应用 → `DISPLAY=:N`(bridge X server) → bridge 的 Wayland 连接 → proxy seat → KWin。
+- 两条路最终都经 proxy 到 KWin，proxy 对两条路都能 capture / 注入。
+
+### 1.2 为什么 bridge 必须独立起（不复用 KWin XWayland）
+
+KWin 的 XWayland（`:0`）是 `kwin_wayland` 拉起的 rootless 进程，本质是 **KWin 的 Wayland 客户端**；X11 应用连它 → 画面 Xwayland→KWin 直通，**完全绕过 proxy** → proxy 对该应用失控。bridge 必须是「proxy seat 的客户端」（`WAYLAND_DISPLAY=proxy socket`），proxy 才能 MITM 到它。两者 Wayland 连接不同、平行，复用不了。
+
+成本：Wayland 场景 bridge 短时开启即关（探测后 kill，省内存）；X11 场景（游戏，核心）bridge 必须常驻。
+
+---
+
+## 2. 模块划分与复用边界
+
+```
+automate/src/
+├── proxy/              # pub mod proxy —— 可复用 MITM 代理（目标：可整体提成公共 crate）
+│   ├── mod.rs          # ProxySeat：私有 socket listener + app 连接管理 + on_new_connection
+│   ├── conn.rs         # AppConn：单连接转发器（双 backend 派发 + ID 重映射 + Role 记账 + 输入闸门 + tap）
+│   ├── interfaces.rs   # InterfacePolicy：接口 allow/deny 策略（过滤特权 global）
+│   ├── input.rs        # 注入：合成 wl_pointer/wl_keyboard 直发 app 连接
+│   ├── capture.rs      # wl_shm capture：mmap pool fd 读像素
+│   ├── x11_bridge.rs   # X11Bridge：独立 Xwayland 进程（无 -auth + socket 路径管理 + kill）
+│   └── types.rs        # 公共类型：Transport / CapturedFrame / AppId / SurfaceId / KeyCombo / ProxyError
+├── seat.rs             # AutomateSeat + ControlledApp + LaunchCmd/LaunchOpts（集成层编排）
+├── consts.rs           # 必须硬编码的语义常量集中处
+├── env.rs              # 环境变量注入策略（A 类 set_if_unset + B 类 env_force）
+├── detect.rs           # transport 动态观测（SO_PEERCRED + 进程树穿透 + 延迟再确认 + 清理）
+├── record.rs           # 结构化录制/回放（JSON + arm/mark/stop + 输入闸门 + 导出）
+├── control/            # TCP 控制平面 + clicker DSL（AutoDevice/InjectionQueue + rec 指令）
+│   ├── mod.rs
+│   └── device.rs
+├── launcher.rs         # bwrap spawn + subreaper + 退出回收（环境变量逻辑委托 env.rs）
+└── main.rs             # 编排
+```
+
+### 复用边界约定（重要）
+
+`proxy/` 模块是**可复用边界**：
+
+- 只依赖 `wayland-client` / `wayland-backend` / `wayland-protocols` / `libc` / `image` / `smallvec`。
+- 公共类型全部自含于 `proxy/types.rs`，**不引用任何 automate 专属类型**（`Recorder` / `Injection` / `AutoDevice` / `consts` 都留在集成层）。
+- proxy 对集成层只暴露：连接事件回调（`on_new_connection`）、注入 API、capture API、tap 钩子、输入闸门。
+- 集成层（`seat.rs` 等）负责把 proxy 接到 automate 的 control / record / launcher。
+- 日后提取公共 crate：`cargo new automate-proxy`，把 `proxy/` 整体搬走 + 补 `Cargo.toml` 即可，无需改 proxy 内部代码。
+
+---
+
+## 3. 接口定义（签名级 + 功能约定）
+
+### 3.1 `proxy/mod.rs` —— 私有 seat 入口
+
+```rust
+/// seat 启动配置。所有路径/名称默认动态获取，调用方可覆盖。
+pub struct SeatConfig {
+    /// 私有 WAYLAND_DISPLAY 名（如 "automate-seat"）。缺省动态生成（含 pid/随机后缀避免冲突）。
+    pub socket_name: Option<String>,
+    /// socket 所在目录。缺省读 XDG_RUNTIME_DIR；回退 /me/fakehome（consts::FAKEHOME）。
+    pub runtime_dir: Option<PathBuf>,
+    /// 上游真实 KWin 的 WAYLAND_DISPLAY。缺省继承当前进程 env（wayland-1）。
+    pub upstream_display: Option<String>,
+    /// 接口 allow/deny 策略。缺省用 default_policy()（deny 特权 global，见 3.3）。
+    pub interface_policy: InterfacePolicy,
+}
+
+pub struct ProxySeat { /* Arc<Inner>，线程安全，可跨线程 clone 句柄 */ }
+
+impl ProxySeat {
+    /// 绑定私有 socket、启动 upstream 到真实 KWin 的连接、spawn listener 线程。
+    pub fn start(cfg: SeatConfig) -> Result<ProxySeat, ProxyError>;
+
+    pub fn socket_name(&self) -> &str;
+    pub fn socket_path(&self) -> PathBuf;
+
+    /// 当前已连接的应用列表（app 连入 proxy seat 后登记）。
+    pub fn connected_apps(&self) -> Vec<AppId>;
+
+    /// 注册「新连接」回调：应用（或 bridge）连入 proxy seat 时触发。
+    /// 回调参数 = 对端真实 pid（SO_PEERCRED，见 7.2）+ 新建的 AppId。
+    /// transport 动态观测（detect.rs）靠它拿对端真实 pid。可多次注册（内部 Vec）。
+    pub fn on_new_connection(&self, cb: Box<dyn Fn(u32 /*peer_pid*/, AppId) + Send + Sync>);
+
+    /// 关闭 seat：断开所有 app 连接、停 listener、清 socket 文件。幂等。
+    pub fn shutdown(&self);
+}
+```
+
+**功能约定**：
+- `start` 后 listener 线程 accept 每条新连接 → 为每条连接建一个 `AppConn`（双 backend 转发器）→ 触发所有 `on_new_connection` 回调（带 SO_PEERCRED 对端 pid）。
+- proxy seat 是「per-app-connection」模型：每条 app 连接独立一个 `AppConn`，各自独立转发 + 记账。
+- 线程安全：`ProxySeat` 内部 `Arc<Mutex<..>>` / channel，可跨线程调用。
+
+### 3.2 `proxy/conn.rs` —— 单应用连接句柄
+
+```rust
+pub struct AppConn { /* Arc<ConnInner>，线程安全 */ }
+
+impl AppConn {
+    pub fn app_id(&self) -> AppId;
+    /// 对端真实 pid（SO_PEERCRED 拿到的，即应用本身，与 bwrap spawn 链无关）。
+    pub fn pid(&self) -> u32;
+    /// 该连接走的 transport（直连 proxy = NativeWayland；经 bridge = Xwayland）。
+    pub fn transport(&self) -> Transport;
+
+    // —— 注入（坐标 = surface-local，见 6）——
+    // 内部入队 → 转发线程 drain → 合成 wl_pointer/wl_keyboard 事件直发 app 连接的输入对象。
+    // 任意线程可调；绕过 KWin 焦点路由。
+    pub fn inject_motion(&self, x: f64, y: f64) -> Result<(), ProxyError>;
+    pub fn inject_button(&self, x: f64, y: f64, btn: u32, pressed: bool) -> Result<(), ProxyError>;
+    pub fn inject_click(&self, x: f64, y: f64, btn: u32, count: u32) -> Result<(), ProxyError>;
+    pub fn inject_key(&self, combo: &KeyCombo, pressed: bool) -> Result<(), ProxyError>;
+    pub fn inject_text(&self, text: &str) -> Result<(), ProxyError>;
+    pub fn inject_scroll(&self, dx: i32, dy: i32) -> Result<(), ProxyError>;
+
+    // —— capture ——
+    /// 抓当前帧（RGB，surface-local 尺寸）。选最大 attached shm buffer 为 primary surface。
+    /// 仅当应用用 wl_shm 渲染时有内容；GPU/dmabuf 应用返回 Err(NoShmFrame)。
+    pub fn capture_frame(&self) -> Result<CapturedFrame, ProxyError>;
+
+    // —— 录制 tap 钩子 ——
+    /// 注册输入 tap：app 收到的真实输入（KWin → proxy → app 转发前）回调 sink。
+    /// 录制（record.rs）靠它捕获人工操作。可注册多个 sink。
+    pub fn set_tap(&self, sink: Box<dyn TapSink + Send>);
+
+    // —— 输入闸门（回放过滤人工操作，主人裁定）——
+    /// open=true（默认）：正常转发 KWin 真实输入到 app。
+    /// open=false：关闭真实输入转发，只放行 inject_* 注入的事件。
+    /// 回放前 set_input_gate(false) → 真人动鼠标不干扰应用；回放毕 set_input_gate(true) 恢复。
+    pub fn set_input_gate(&self, open: bool);
+
+    /// 当前 focused surface（应用通过 wl_seat 聚焦的）。无焦点返回 None。
+    pub fn focused_surface(&self) -> Option<SurfaceId>;
+}
+```
+
+**功能约定**：
+- 注入与转发都在该连接的**转发线程**内串行执行（避免并发交错）；`inject_*` 从任意线程调用时入队，转发线程 drain。
+- `set_input_gate(false)` 只拦「KWin → app」方向的真实输入；「inject_* → app」的注入不受影响。
+- `set_tap` 在转发线程内、事件发给 app **之前**同步调用 sink（tap sink 应轻量，避免阻塞转发）。
+
+### 3.3 `proxy/interfaces.rs` —— 接口策略
+
+```rust
+/// 接口 allow/deny 策略。proxy 对 app 暴露 global 时按此过滤。
+pub struct InterfacePolicy {
+    /// deny 名单里的 global 不转发给 app（app  bind 不到）。
+    pub deny: Vec<String>,
+}
+
+impl InterfacePolicy {
+    /// 默认策略：deny 特权/危险接口（app 不应拿到，或 proxy 需自行处理）：
+    ///   zwp_linux_dmabuf_v1        —— 逼 app 用 wl_shm（capture 需要 shm buffer）
+    ///   ext_session_lock_manager_v1
+    ///   ext_foreign_toplevel_list_v1 / ext_foreign_toplevel_manager_v1
+    ///   zwp_input_method_manager_v2 / zwp_text_input_manager_v3（文本输入由 proxy 代管）
+    ///   xdg_activation_v1
+    pub fn default_policy() -> Self;
+    /// 某接口名是否被 deny。
+    pub fn is_denied(&self, interface: &str) -> bool;
+}
+```
+
+**功能约定**：deny 名单里的 global，proxy 在 registry 转发时**不把它交给 app**（app 永远 bind 不到）。`zwp_linux_dmabuf_v1` 被 deny 是为了逼应用走 `wl_shm`（capture 依赖 shm buffer 可读）——这是 agent-seat 同款取舍，代价是 GPU-only 应用无法 capture（但注入/转发不受影响）。
+
+### 3.4 `proxy/types.rs` —— 公共类型
+
+```rust
+/// 应用连接的传输方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport { NativeWayland, Xwayland }
+
+/// 捕获帧（RGB8，surface-local 像素）。
+pub struct CapturedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,          // width*height*3，行主序
+    pub stride: u32,           // shm buffer stride（可能 > width*3，含 padding）
+}
+
+pub type AppId = u64;       // proxy 内部连接 id
+pub type SurfaceId = u64;   // proxy 内部 surface id
+
+/// 键组合（如 ctrl+shift+a）。proxy 内部负责 keysym → keycode 映射（依赖转发的 keymap）。
+#[derive(Debug, Clone)]
+pub struct KeyCombo { pub modifiers: ModMask, pub key: String /* keysym 名或字符 */ }
+
+pub trait TapSink: Send + Sync {
+    /// app 收到真实输入前回调。坐标 = surface-local。
+    fn on_input(&self, ev: &TappedEvent);
+}
+#[derive(Debug, Clone)]
+pub enum TappedEvent {
+    Motion { x: f64, y: f64 },
+    Button { btn: u32, pressed: bool },
+    Key { keycode: u32, pressed: bool },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProxyError {
+    #[error("socket: {0}")] Socket(String),
+    #[error("connection closed")] ConnectionClosed,
+    #[error("no focused surface")] NoFocus,
+    #[error("no shm frame (app renders via dmabuf/gpu?)")] NoShmFrame,
+    #[error("app not bound input objects yet")] NotReady,
+    #[error("x11 bridge: {0}")] X11Bridge(String),
+    #[error("{0}")] Other(String),
+}
+pub type Result<T> = std::result::Result<T, ProxyError>;
+```
+
+### 3.5 `proxy/x11_bridge.rs` —— XWayland bridge
+
+```rust
+/// 独立 Xwayland 进程管理（无认证 + socket 路径管理 + kill）。
+pub struct X11Bridge {
+    child: Option<Child>,
+    display_number: u32,        // -displayfd 回写的 :N
+    socket_path: PathBuf,       // bridge X server 监听的 socket 路径
+    // ... xauth/cookie 无（无认证）
+}
+
+impl X11Bridge {
+    /// 起一个独立 Xwayland：
+    ///   - WAYLAND_DISPLAY=<proxy socket>（bridge 自身是 proxy seat 客户端）
+    ///   - 无 -auth（无认证，主人裁定）
+    ///   - socket 路径见 8.8（fakehome + symlink 方案）
+    ///   - -displayfd 回写 display 号
+    ///   - -terminate 10（proxy seat 断开后 Xwayland 自退）
+    pub fn spawn(proxy: &ProxySeat, socket_dir: &Path) -> Result<X11Bridge, ProxyError>;
+
+    pub fn display_number(&self) -> u32;
+    pub fn display(&self) -> String;          // ":N"
+    pub fn socket_path(&self) -> &Path;
+
+    /// kill bridge 进程 + 清 socket/lock 文件。幂等（Wayland 场景清理用）。
+    pub fn kill(&mut self);
+}
+```
+
+**功能约定**：bridge 是「proxy seat 的 X11 客户端」——它自己用 `WAYLAND_DISPLAY=proxy socket` 连 proxy seat，作为 proxy 的一个普通 app 连接；X11 应用再连 bridge 的 `DISPLAY=:N`。`kill` 后 bridge 到 proxy seat 的连接断开，proxy 侧对应的 `AppConn` 随之清理。
+
+### 3.6 `seat.rs` —— 集成层编排
+
+```rust
+pub struct AutomateSeat {
+    proxy: ProxySeat,
+    bridge: Option<X11Bridge>,          // 双路全开：启动即建
+    apps: Mutex<HashMap<AppId, ControlledApp>>,
+    // ...
+}
+
+impl AutomateSeat {
+    /// 建 proxy seat + bridge（双路全开）。
+    pub fn new(cfg: SeatConfig) -> Result<AutomateSeat, ProxyError>;
+
+    /// launch 编排（见 7.1 时序）：
+    ///   1. detect 前置：无（双路全开不需要预先判 transport）
+    ///   2. env.rs 注入（A 类 gaming 默认 + B 类双路路由 WAYLAND_DISPLAY+DISPLAY+HOME）
+    ///   3. launcher::spawn_target(bwrap) → 返回 bwrap 主进程 pid（B1）
+    ///   4. detect::observe_transport(B1, proxy, bridge) → ObservedTransport（含延迟再确认）
+    ///   5. detect::cleanup_unused_route（Wayland kill bridge / X11 保留 / Both 保留）
+    ///   6. 绑定 AppConn → ControlledApp
+    pub fn launch(&self, cmd: LaunchCmd, opts: LaunchOpts) -> Result<ControlledApp, ProxyError>;
+
+    pub fn shutdown(&self);
+}
+
+pub struct LaunchCmd { pub program: OsString, pub args: Vec<OsString> }
+pub struct LaunchOpts {
+    pub record_path: Option<PathBuf>,    // --record：launch 即开始录制（等价 rec arm）
+    pub gaming_env: bool,                // 是否注入 gaming A 类默认（默认 false = plain env）
+    // 注：无 transport 字段——双路全开不需要预先指定 transport（主人裁定）
+}
+
+pub struct ControlledApp {
+    conn: AppConn,
+    child: Child,
+    bwrap_pid: u32,                      // bwrap 主进程 pid（detect 进程树穿透用）
+    transport: Transport,                // 观测后的实际 transport
+}
+
+impl ControlledApp {
+    pub fn click(&self, x: f64, y: f64, button: PointerButton, count: u32) -> Result<(), ProxyError>;
+    pub fn press_key(&self, combo: &str) -> Result<(), ProxyError>;
+    pub fn type_text(&self, text: &str) -> Result<(), ProxyError>;
+    pub fn scroll(&self, dx: i32, dy: i32) -> Result<(), ProxyError>;
+    pub fn capture(&self) -> Result<CapturedFrame, ProxyError>;
+    /// 录制：把 record::Recorder 接到 conn 的 tap。
+    pub fn attach_recorder(&self, rec: Arc<Mutex<Recorder>>);
+    /// 回放过滤人工操作：转发到 conn.set_input_gate。
+    pub fn set_input_gate(&self, open: bool);
+    pub fn transport(&self) -> Transport;
+    pub fn pid(&self) -> u32;            // 应用真身 pid（SO_PEERCRED），非 bwrap pid
+    pub fn stop(&mut self);              // kill 应用进程树 + 清理
+}
+```
+
+### 3.7 `consts.rs` —— 硬编码常量集中处
+
+主人裁定：**非必要不硬编码**，动态数据一律运行时获取；以下是**必须硬编码**的语义常量，集中此处方便日改：
+
+```rust
+/// 沙箱/游戏配置 HOME（替换真实家目录；gaming 同款 --bind /me/fakehome /home/neutron）。
+pub const FAKEHOME: &str = "/me/fakehome";
+/// 真实家目录（动态读 HOME 失败时的兜底；仅 fallback 用）。
+pub const REAL_HOME: &str = "/home/neutron";
+/// bridge X server socket 目录（沙箱可见；见 8.8 X socket 发现机制）。
+pub const X11_SOCKET_DIR: &str = "/me/fakehome/automate/x11";
+
+/// —— 动态获取（不进 consts）——
+/// 当前用户 HOME：env::var("HOME") 或 getpwuid。
+/// XDG_RUNTIME_DIR：env::var("XDG_RUNTIME_DIR")，回退 /run/user/<uid>。
+/// display 号：Xwayland -displayfd 自动分配。
+/// proxy socket 名：动态生成（pid + 随机后缀）。
+```
+
+### 3.8 `env.rs` —— 环境变量注入策略
+
+主人裁定：**非必要不修改**；A/B 两类严格区分；单独成文件方便日改；**LIBGL_ALWAYS_SOFTWARE 完全不碰**（需要者执行程序前自行 export）。
+
+```rust
+/// A 类：已定义则不改（gaming env() 同款语义）。
+fn env_if_unset(key: &str, value: &str);
+/// B 类：必须覆盖原值。
+fn env_force(key: &str, value: &str);
+
+/// A 类：gaming 基础环境变量清单（参考 gaming/src/main.rs，已定义不覆盖）：
+///   __NV_PRIME_RENDER_OFFLOAD=1
+///   __VK_LAYER_NV_optimus=NVIDIA_only
+///   __GLX_VENDOR_LIBRARY_NAME=nvidia
+///   PROTON_ENABLE_WAYLAND=1
+///   WINEDLLOVERRIDES=winhttp,version=n,b
+///   DXVK_FRAME_RATE=60
+///   PROTON_ENABLE_NVAPI=1
+///   PROTON_USE_STEAM_LINUX_RUNTIME=0
+///   DXVK_HUD=fps,opacity=0.04,scale=3
+///   DXVK_HDR=1
+///   PROTON_ENABLE_HDR=1
+///   PROTON_USE_WOW64=1
+///   PROTON_USE_NTSYNC=1
+///   PROTON_NO_WM_DECORATION=1
+/// 注：opts.gaming_env=false（默认 plain env）时跳过整个 A 类注入。
+pub fn inject_gaming_defaults(args: &[OsString], gaming_env: bool);
+
+/// B 类：强制路由（双路全开，WAYLAND_DISPLAY + DISPLAY 都设）：
+///   WAYLAND_DISPLAY=<proxy socket 名>
+///   DISPLAY=:<bridge display 号>
+///   HOME=consts::FAKEHOME
+///   DOTNET_ROOT=C:\Program Files\dotnet（仅当 args 命中 wine/proton，gaming 同款条件）
+pub fn route_display(wayland_display: &str, xdisplay: u32, args: &[OsString]);
+```
+
+**A/B 区分铁律**：A 类是「锦上添花的默认值」（GPU offload、DXVK 调优等），用户/Steam 已设的不碰；B 类是「proxy 路由必需」（WAYLAND_DISPLAY/DISPLAY 指向 proxy/bridge），必须覆盖，否则应用会连到主人的真实 KWin（`wayland-1`/`:0`）绕过 proxy。
+
+### 3.9 `detect.rs` —— transport 动态观测
+
+主人裁定：**不做静态探测**（不猜程序名、不维护 wrapper 表）；双路全开 + 运行后观测 + 延迟再确认。
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservedTransport { Wayland, X11, Both, Unknown }
+
+/// 观测目标应用实际走了哪条路。pid 问题解法（见 7.2）：
+///   automate spawn 返回的是 bwrap 主进程 pid(B1)，非真身；进程链：
+///   automate → bwrap(B1) → fork+exec(gaming) → gaming spawn bwrap(B2) → fork+exec(真身)
+///
+/// 【技术修正（实测坐实）】unix 连接 socket（connected 端）在 /proc/net/unix 里
+///   没有 Path 列，只有 listener/bound socket 才有路径。故「观测 app fd → inode
+///   对照得 socket 路径 → 判断连了哪条路」对连接 socket 行不通。X11 路观测改用下面策略。
+///
+/// 流程：
+///   1. Wayland 路（主力，可靠）：订阅 proxy.on_new_connection，SO_PEERCRED 拿对端
+///      真实 pid（与 bwrap spawn 链无关）；进程树穿透 B1（递归 /proc/<pid>/task/<pid>/
+///      children 收集全部子孙 pid），peer_pid ∈ 子孙集合 → Wayland 路命中。
+///   2. X11 路（辅助，近似判断）：app 连接 socket 无路径，无法靠路径判。改观测 bridge
+///      X server 进程（/proc/<bridge-pid>/fd）：bridge 接受的 X11 客户端连接是「无路径」
+///      连接 socket（St=03）。双路全开场景（只启动目标 app）bridge 的 X11 客户端唯一
+///      来源就是目标 app → bridge 出现新 X11 连接 + app 进程树存活 → X11 路命中。
+///      （精确连接对匹配需 netlink sock_diag 等，/proc/net/unix 无 pair 字段；先用近似。）
+///   3. 延迟再确认（主人裁定）：首次命中某条路后等 recheck_delay（默认 5s）再查一遍
+///      是否双路混用（应用可能双路 / 启动期渐进切换）→ Both。
+///   4. 超时仍无命中 → Unknown。
+pub fn observe_transport(
+    bwrap_pid: u32,
+    proxy: &ProxySeat,
+    bridge: &X11Bridge,
+    recheck_delay: Duration,
+) -> ObservedTransport;
+
+/// 事后清理（不对称，主人裁定）：
+///   Wayland → bridge.kill()（关闲置 X11 路，短时开启即关省内存）
+///   X11     → 保留 bridge + proxy（应用的 X11 路依赖它们，关不得；本就无额外浪费）
+///   Both / Unknown → 保留双路（保守，不误杀）
+pub fn cleanup_unused_route(observed: ObservedTransport, bridge: &mut Option<X11Bridge>);
+```
+
+**功能约定**：
+- `observe_transport` 是阻塞调用（内部轮询 + 延迟再确认），应在 launch 编排的独立线程跑，不卡主线程。
+- 进程树穿透用 `/proc/<pid>/task/<pid>/children`（内核接口，列出直接子进程 pid），递归收集。
+- 【实测结论】`/proc/net/unix` 格式：`Num RefCount Protocol Flags Type St Inode Path`；inode 第 7 列、Path 第 8 列（abstract socket 以 `@` 开头）。**关键：连接 socket（connected 端）没有 Path 列**，只有 listener/bound socket 才有路径。故 X11 路无法靠「app fd 连的路径」判断，改用 SO_PEERCRED（Wayland 路）+ 观测 bridge X server 已接受连接（X11 路，见流程第 2 步）。
+
+### 3.10 `record.rs` —— 结构化录制/回放
+
+主人裁定：**除图形界面外全做，不兼容旧 M/B-K 格式**（根本没正式录过）。
+
+```rust
+/// 结构化录制（JSON/serde 序列化）。取代旧 M/B/K 平铺行。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Recording {
+    pub version: u32,                    // 格式版本（当前 1）
+    pub events: Vec<RecordEvent>,        // 事件流（时间序）
+    pub pacing: f32,                     // 全局间隔倍率（1.0 = 原速）
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RecordEvent {
+    /// 鼠标移动。interp=true 表示回放时在此事件与下一事件间做平滑插值（主人裁定②）。
+    Motion { x: f64, y: f64, ts_ms: u64, interp: bool },
+    Button { btn: u32, pressed: bool, ts_ms: u64 },
+    Key { combo: KeyCombo, pressed: bool, ts_ms: u64 },
+    /// 循环标记：把此前到上一个 Loop 之间的事件重复 count 次（主人裁定②）。
+    Loop { count: usize },
+    /// 间隔调整标记：把后续事件间隔乘以 factor（主人裁定②「减少点击间隔」）。
+    ScaleGap { factor: f32 },
+}
+
+/// 录制控制指令（控制平面 rec 指令映射；主人裁定①起终点）。
+pub enum RecCommand {
+    /// 进入待录：从第一个真实动作（click/key）才开始记录，忽略开头纯 motion
+    /// （解决「开头那个移动鼠标不想录」）。
+    Arm,
+    /// 手动打起点/终点标记（在事件流插入标记点）。
+    MarkStart,
+    MarkEnd,
+    /// 结束录制，落盘 JSON。
+    Stop,
+}
+
+pub struct Recorder {
+    state: RecState,                     // Idle / Arming / Recording
+    recording: Option<Recording>,
+    path: Option<PathBuf>,
+    // ...
+}
+
+impl Recorder {
+    /// tap 回调（接到 AppConn::set_tap）：按 state 决定是否记录 + 起终点过滤。
+    pub fn on_tap(&mut self, ev: &TappedEvent);
+    pub fn apply(&mut self, cmd: RecCommand);
+    /// 落盘 JSON。
+    pub fn save(&self, path: &Path) -> Result<(), std::io::Error>;
+    /// 结构化导出（主人裁定④：留接口供日后图形界面，现在不实现 UI）。
+    pub fn export_json(&self) -> String;
+}
+
+/// 回放：解析 Recording → 循环展开 + 间隔调整 + motion 插值 → 按时间序注入。
+/// 回放前调 ControlledApp::set_input_gate(false) 过滤人工操作（主人裁定③）。
+pub fn replay(rec: &Recording, app: &ControlledApp) -> Result<(), ReplayError>;
+pub fn parse_recording(path: &Path) -> Result<Recording, ReplayError>;
+```
+
+**起终点语义（主人裁定①）**：
+- `rec arm` 后进入 `Arming` 态：纯 `Motion` 事件**不记录**（忽略开头移动鼠标），直到第一个 `Button`/`Key` 事件才转 `Recording` 态并开始记录（含触发它的那个动作）。
+- `rec mark` 可在 `Recording` 态插入 `MarkStart`/`MarkEnd` 标记点（回放/编辑时可据此裁剪）。
+- `rec stop` 结束并落盘。
+
+**回放输入闸门（主人裁定③）**：`replay` 开始前置 `set_input_gate(false)`（关闭 KWin 真实输入转发），回放注入的事件不受影响；毕后置 `true` 恢复。这样真人同时动鼠标不会干扰应用判断。
+
+### 3.11 `control/` —— 控制平面（复用，改后端）
+
+保留现有 TCP 控制平面 + clicker DSL 结构，改动点：
+
+```rust
+// control/device.rs：AutoDevice/InjectionQueue/Injection 保留；
+// 消费端从「smithay seat handle（仅主线程）」改为「ControlledApp 注入 API」。
+// Injection 映射：Motion{loc} → conn.inject_motion；Button{btn,pressed} → conn.inject_button；
+//                 Key{code,pressed} → conn.inject_key（keycode → KeyCombo）。
+// proxy 句柄线程安全，注入不再受「仅主线程」约束，但保留 InjectionQueue 维持 DSL 执行模型。
+
+// control/mod.rs：新增 rec 指令（接 record::RecCommand）：
+//   rec arm / rec mark start / rec mark end / rec stop / rec replay <path> / rec export
+// 现有 clicker DSL（click/move/key/sleep/interval/label/...）保留。
+```
+
+### 3.12 `launcher.rs` —— bwrap spawn（复用，委托 env）
+
+保留现有 bwrap + subreaper + 退出回收；改动点：
+
+```rust
+/// spawn_target 保留（bwrap --dev-bind / / + --bind FAKEHOME REAL_HOME + --ro-bind /game /game
+/// + uid/gid + process_group + stdio inherit + subreaper + 退出回收）。
+/// 改动：环境变量注入逻辑委托 env.rs（inject_gaming_defaults + route_display），本文件只调用。
+/// 返回值仍是 bwrap 主进程 pid（detect.rs 进程树穿透的根）。
+pub fn spawn_target(
+    args: &[OsString],
+    loop_signal: LoopSignal,
+    wayland_display: &str,      // proxy socket 名
+    xdisplay: u32,              // bridge display 号
+    gaming_env: bool,
+) -> std::io::Result<u32>;
+```
+
+---
+
+## 4. 线程模型约定
+
+| 组件 | 线程 | 说明 |
+|---|---|---|
+| ProxySeat listener | 独立线程 | accept 新连接 → 建 AppConn → 触发 on_new_connection |
+| 每条 AppConn 转发 | 独立转发线程 | 双 backend 消息派发 + Role 记账 + inject 队列 drain + tap 调用 |
+| 注入调用方 | 任意线程 | inject_* 入队（Mutex/channel），转发线程 drain |
+| detect 观测 | 独立线程 | observe_transport 阻塞轮询 + 延迟再确认，不卡主线程 |
+| 控制平面 | 现有 TCP 线程 | 收指令 → push Injection / 调 rec 指令 |
+| 主线程 | calloop / 编排 | launch 编排、事件循环、退出回收 |
+
+**铁律**：
+- `AppConn` / `ProxySeat` 句柄线程安全（内部 Arc + Mutex/channel），可跨线程调用。
+- tap sink 在转发线程内同步调用，sink 实现应轻量（record::Recorder 内部加锁，避免阻塞转发）。
+- 注入与真实输入转发在同一转发线程内串行，避免事件交错。
+
+---
+
+## 5. 错误处理约定
+
+- proxy 层错误统一 `ProxyError`（见 3.4），`Result<T> = std::result::Result<T, ProxyError>`。
+- 注入失败（app 未 bind 输入对象 / 连接断开）→ `ProxyError::NotReady` / `ConnectionClosed`，调用方可重试或放弃。
+- capture 无 shm frame（GPU/dmabuf 应用）→ `ProxyError::NoShmFrame`，不 panic。
+- bridge spawn/kill 失败 → `ProxyError::X11Bridge`，launch 编排可降级为「仅 Wayland 路」（bridge 起不来则 X11 应用无法走，记日志警告）。
+- detect 观测超时 → `ObservedTransport::Unknown`，cleanup 保守保留双路。
+- 集成层（seat/control/record）错误用 `Box<dyn Error>` 或各自 Error 类型，不泄漏 ProxyError 细节到控制平面协议（控制平面返回字符串错误给 TCP 客户端）。
+
+---
+
+## 6. 坐标语义约定
+
+**统一 surface-local / frame-local**（主人裁定）：
+
+- **注入坐标** = 应用目标 surface 的局部像素坐标（不是桌面全局坐标，不是屏幕坐标）。
+- **capture 帧坐标** = surface-local（capture_frame 返回的 rgb 就是该 surface 的像素）。
+- **录制坐标** = tap 捕获的 surface-local 坐标（app 收到的真实输入坐标）。
+- **回放坐标** = 录制时的 surface-local 坐标，直接注入。
+- 四者同坐标系 → **录制/回放 round-trip 一致**（录什么坐标就回放什么坐标）。
+
+**clicker DSL 坐标转换**：现有 clicker DSL 用「嵌套空间逻辑像素」（旧 smithay 嵌套 compositor 的坐标）。proxy 化后改为 surface-local：
+- 控制平面收到 clicker 指令的 (x, y) → 视为「目标应用 surface 的局部坐标」直接注入。
+- 若日后需要「桌面全局坐标 → surface-local」转换，在控制平面层做（需要 surface 在桌面的位置，但 proxy 拿不到 KWin 侧的 surface 位置——这是 proxy 架构的已知限制，见 9）。
+
+---
+
+## 7. 协作时序
+
+### 7.1 启动（双路全开）
+
+```
+main
+  → AutomateSeat::new(SeatConfig)
+      → ProxySeat::start（bind proxy socket，spawn listener，连 upstream KWin）
+      → X11Bridge::spawn（独立 Xwayland，WAYLAND_DISPLAY=proxy socket，无 -auth，socket 见 8.8）
+  → seat.launch(LaunchCmd, LaunchOpts)
+      → env::inject_gaming_defaults（A 类，gaming_env 控制）
+      → env::route_display（B 类：WAYLAND_DISPLAY + DISPLAY + HOME）
+      → launcher::spawn_target（bwrap，返回 bwrap pid B1）
+      → detect::observe_transport(B1, proxy, bridge, 5s)   [独立线程]
+      → detect::cleanup_unused_route（Wayland kill bridge / X11 保留 / Both 保留）
+      → 绑定 AppConn → ControlledApp
+  → 控制平面 ready（TCP listen + 端口落盘）
+```
+
+### 7.2 transport 动态观测（pid 问题解法）
+
+**pid 问题**（已实测确认）：automate spawn 返回 bwrap 主进程 pid(B1)，非真身。进程链：
+```
+automate → bwrap(B1) → fork+exec(gaming) → gaming spawn bwrap(B2) → fork+exec(真身 glxgears 等)
+```
+只盯 B1 的 `/proc/<pid>/fd` 看到的是 bwrap，不是真身。
+
+**解法（双管齐下）**：
+1. **proxy 侧 SO_PEERCRED（Wayland 路，主力）**：应用直连 proxy socket 时，proxy `getsockopt(SO_PEERCRED)` 拿到**实际发起连接进程的 pid**（真身，与 bwrap spawn 链无关）。`on_new_connection(peer_pid, app_id)` 回调暴露它。`peer_pid` ∈ 目标进程树 → Wayland 路。
+2. **进程树穿透（X11 路，辅助）**：X11 路应用连的是 bridge（不是 proxy），proxy 侧看不到。递归 `/proc/B1/task/B1/children` 收集 B1 全部子孙 pid，逐个观测 `/proc/<pid>/fd`（readlink `socket:[inode]` → `/proc/net/unix` 对照路径），命中 bridge X socket 路径 → 该子孙走 X11 路。
+
+**延迟再确认（主人裁定）**：首次命中某条路后**不立刻清理**，等 `recheck_delay`（默认 5s）再查一遍是否双路混用（应用可能双路 / 启动期渐进切换）→ `Both`。
+
+### 7.3 注入（clicker DSL）
+
+```
+TCP 收 "click x y"
+  → control::AutoDevice::click(x, y)
+  → InjectionQueue.push(Injection::Motion) + push(Injection::Button pressed/released)
+  → pipe 唤醒消费线程
+  → 消费线程 drain → ControlledApp::inject_motion / inject_button
+  → AppConn 转发线程合成 wl_pointer 事件直发 app 连接的 pointer 对象（绕过 KWin 焦点）
+  → app 收到
+```
+
+### 7.4 录制
+
+```
+rec arm  → Recorder 进 Arming 态（纯 Motion 不记录）
+app 收到真实输入（KWin → proxy 转发前）
+  → AppConn tap 钩子 → Recorder::on_tap(TappedEvent)
+  → Arming 态遇到第一个 Button/Key → 转 Recording 态，开始记录
+  → Recording 态：每个 TappedEvent 写入 Recording.events（surface-local 坐标 + ts_ms）
+rec mark → 插入 MarkStart/MarkEnd 标记
+rec stop → Recorder::save(JSON)
+```
+
+### 7.5 回放
+
+```
+rec replay <path>
+  → parse_recording(path) → Recording（循环展开 + ScaleGap 间隔调整 + Motion interp 插值）
+  → ControlledApp::set_input_gate(false)   [过滤人工操作：关闭 KWin 真实输入转发]
+  → 按时间序（× pacing）逐事件注入：Motion→inject_motion / Button→inject_button / Key→inject_key
+  → ControlledApp::set_input_gate(true)    [恢复真实输入转发]
+```
+
+### 7.6 capture
+
+```
+TCP 收 "screenshot <path>"
+  → ControlledApp::capture()
+  → AppConn::capture_frame（选最大 attached shm buffer → mmap pool fd → 读 RGB）
+  → CapturedFrame { width, height, rgb }
+  → 编码 PNG（image crate，features=["png"]）→ 存 path
+```
+
+---
+
+## 8. 关键设计决策（主人裁定汇总）
+
+### 8.1 透明 proxy 原则
+proxy 只转发 Wayland/X11 消息，**不修改被代理应用的显示行为**（尺寸/位置/全屏/装饰）。不传 `-fullscreen`。全屏由应用自身请求 + KWin 处理。「盖任务栏」由应用自己发全屏请求 → proxy 透明转发 → KWin 实现。
+
+### 8.2 环境变量注入策略
+A 类 `set_if_unset`（gaming 默认，已定义不覆盖）+ B 类 `env_force`（WAYLAND_DISPLAY/DISPLAY/HOME 必须路由）；集中在 `env.rs`；**LIBGL_ALWAYS_SOFTWARE 完全不碰**。
+
+### 8.3 X11 无认证
+bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端直连，XAUTHORITY 无关。理由：KWin cookie 绑定 `:0`，bridge 是独立 X server 必须用别的 display 号，KWin cookie 过不了校验；无认证最简、与 smithay 一致（本机 X0~X16 已验证）、安全靠 bwrap 隔离 + socket 目录权限。
+
+### 8.4 bridge 独立起，不复用 KWin XWayland
+见 1.2。KWin XWayland 是 KWin 客户端，X11 应用连它绕过 proxy；bridge 必须是 proxy seat 客户端。
+
+### 8.5 transport 双路全开 + 动态观测
+见 3.9 / 7.2。不做静态探测；双路全开 + 应用自己选路 + SO_PEERCRED/进程树穿透观测 + 延迟再确认 + 不对称清理。
+
+### 8.6 结构化录制
+见 3.10。JSON 格式（不兼容 M/B-K）+ arm/mark/stop 起终点 + 循环/间隔/插值编辑 + 回放输入闸门过滤人工操作 + export_json 留接口（图形界面日后做）。
+
+### 8.7 硬编码集中 consts.rs
+见 3.7。动态数据运行时获取；必须硬编码的语义常量（FAKEHOME/REAL_HOME/X11_SOCKET_DIR）集中 consts.rs。
+
+### 8.8 X socket 发现机制（实测结论 + 两方案，待主人定夺）
+
+**实测发现**：automate bwrap 用 `--dev-bind / /`，沙箱内 `/tmp/.X11-unix` **可见**（实测 `bwrap --dev-bind / / ls /tmp/.X11-unix/` 能看到 X0/X1/...）。X 客户端默认找 `/tmp/.X11-unix/X<N>`，**该默认路径在沙箱内可达**。
+
+**两个方案**：
+- **方案 A（X11 约定路径，最简）**：bridge X server socket 直接放 `/tmp/.X11-unix/X<N>`（Xwayland 默认行为或 `-listenfd` 指定）。沙箱内程序按默认路径即可找到，**无需 symlink**。缺点：`/tmp/.X11-unix` 是系统共享目录（1777），socket 可能与其他 X server 冲突/被清理。
+- **方案 B（fakehome + symlink，主人原意）**：socket 放 `consts::X11_SOCKET_DIR`（`/me/fakehome/automate/x11/X<N>`，0700 可控），再 symlink `/tmp/.X11-unix/X<N>` → fakehome socket。满足「放 fakehome、避开 /tmp 共享目录」，但需管理 symlink 创建/清理。
+
+**两方案都满足「沙箱内程序能找到 socket」**（实测 /tmp/.X11-unix 沙箱内可见）。方案 A 最简，方案 B 更可控。**具体选择待主人定夺**（见 9）；无论哪个，bridge socket 权限 0700 + 目录归 neutron，安全靠 bwrap 隔离收敛。
+
+---
+
+## 9. 待确认项（实施中落实）
+
+1. **X socket 发现机制选 A 还是 B**（8.8）：方案 A（/tmp/.X11-unix 约定路径，最简）vs 方案 B（fakehome + symlink，主人原意）。实测两者沙箱内都可达，待主人定。
+2. **SO_PEERCRED 边界**：abstract socket（`@` 开头）连接的 peer pid 获取；bridge X server 作为 proxy 客户端时的 peer pid（是 bridge 进程 pid，非 X11 应用 pid——X11 路靠进程树穿透而非 SO_PEERCRED）。
+3. **进程树穿透竞态**：子孙进程动态 fork/exec 时 `/proc/<pid>/task/<pid>/children` 的时机；真身可能延迟出现（游戏启动慢），观测需轮询足够久。
+4. **toolkit 优先级偏好**：双路全开时 GTK/SDL 等可能偏好某条路（通常偏 Wayland），应用选路可能非「最该用」的——这是「让应用自己选」的透明行为，主人已接受，但 PvZ（wine/ddraw）实测可能仍需 X11 路，Phase 4 验证。
+5. **capture 对 GPU/dmabuf 应用无效**：`zwp_linux_dmabuf_v1` 被 deny 逼 app 走 shm，但某些应用（强制 GPU）可能拒绝无 dmabuf → 无法 capture（注入/转发不受影响）。Phase 3/4 实测边界。
+6. **clicker DSL 坐标转换**：proxy 拿不到 KWin 侧 surface 桌面位置，无法做「桌面全局 → surface-local」转换；clicker 指令坐标直接视为 surface-local（见 6）。若日后需要全局坐标，需额外机制（如 KWin 侧查询，超出 proxy 架构）。
+7. **bridge 起不来的降级**：X11Bridge::spawn 失败时 launch 降级为「仅 Wayland 路」（记日志警告），X11 应用无法走 bridge。
+
+---
+
+## 10. 实施阶段对照（见 M6 任务树）
+
+| Phase | 任务 | 验收 |
+|---|---|---|
+| 0 | git-repo | git init + smithay 分支存档（已完成，commit 4face92） |
+| 1 | design-md | 本文档（已完成） |
+| 2 | support-modules + proxy-core | consts/env + proxy 骨架；test-client（Wayland）窗口现 KWin 桌面 / click 注入变色 / 转发无 panic（**止损点**） |
+| 3 | proxy-input-capture + structured-record | 注入 + capture + tap；结构化录制 round-trip + 回放输入闸门 |
+| 4 | proxy-x11-bridge + dynamic-observe | xterm/glxgears（X11）+ test-client（Wayland）双路；detect 观测 + 延迟再确认 + 清理；PvZ ddraw 链 |
+| 5 | migrate-control | control DSL 改接 + rec 指令 + launcher 调 env + bwrap 沙箱内验证 |
+| 6 | accept | A1~A6 映射 proxy 形态 + PvZ 卡顿对照（原生基线） |
