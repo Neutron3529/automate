@@ -1,22 +1,26 @@
 //! input.rs —— 注入合成（见 DESIGN.md 3.2 / 7.3）。
 //!
-//! 合成 `wl_pointer` / `wl_keyboard` 事件并直发 proxied app 自己的输入对象。
-//! 事件走 app 的连接（不经过 KWin 焦点路由），所以即使主人在别的窗口干活，
-//! agent 也能在 app 里点击/打字。
+//! 合成 `wl_pointer` / `wl_keyboard` / `zwp_text_input_v3` 事件并直发
+//! proxied app 自己的输入对象。事件走 app 的连接（不经过 KWin 焦点路由），
+//! 所以即使主人在别的窗口干活，agent 也能在 app 里点击/打字。
 //!
 //! 机制参考 agent-seat-linux 的 seat/input.rs，自研实现；键码映射用内置
-//! evdev 最小表（不依赖 xkbcommon，保持复用边界干净）。
+//! evdev 最小表 + text-input-v3 协议（任意 Unicode）双路径。
+//!
+//! 非阻塞时序调度（DESIGN.md 4）：注入动作展开成带时间戳的步骤序列
+//! （`InjectStep`），转发线程每轮 poll 后执行到期步骤；hold 等待由时间戳
+//! 控制而非 sleep，转发线程在 hold 期间继续处理 frame callback / app 请求。
 //!
 //! 坐标语义：surface-local（DESIGN.md 6）。
 
-use std::os::fd::RawFd;
+use std::time::{Duration, Instant};
 
 use smallvec::SmallVec;
 use wayland_backend::protocol::Argument;
 use wayland_backend::server::ObjectId as SId;
 
 use super::conn::Conn;
-use super::types::KeyCombo;
+use super::types::{KeyCombo, ModMask};
 
 // wl_pointer 事件 opcode。
 const PTR_ENTER: u16 = 0;
@@ -31,6 +35,11 @@ const PTR_AXIS_DISCRETE: u16 = 8;
 const KBD_ENTER: u16 = 1;
 const KBD_LEAVE: u16 = 2;
 const KBD_KEY: u16 = 3;
+const KBD_MODIFIERS: u16 = 4;
+
+// zwp_text_input_v3 事件 opcode。
+const TI_COMMIT_STRING: u16 = 3;
+const TI_DONE: u16 = 5;
 
 // Linux input-event 按钮码（Phase 3+ 集成层暴露；当前 crate 内未引用）。
 #[allow(dead_code)]
@@ -43,6 +52,12 @@ pub const BTN_MIDDLE: u32 = 0x112;
 // wl_keyboard 键状态。
 const KEY_RELEASED: u32 = 0;
 const KEY_PRESSED: u32 = 1;
+
+// 注入时序常量（agent-seat 同款手感）。
+const CLICK_HOLD_MS: u64 = 45;
+const CLICK_GAP_MS: u64 = 30;
+const TEXT_KEY_GAP_MS: u64 = 20;
+const TEXT_CHAR_GAP_MS: u64 = 25;
 
 /// 逻辑坐标 -> wl 定点数（24.8）。
 fn to_fixed(v: f64) -> i32 {
@@ -59,12 +74,12 @@ fn now_ms() -> u32 {
 /// 发送单个事件给 app。假定调用方已持 conn 锁。
 ///
 /// 注意：`server_handle.send_event` 固定要求 `Argument<SId, RawFd>`；本文件
-/// 注入的事件参数全是 Uint/Fixed/Object/Array（无 fd），所以用 RawFd 占位。
+/// 注入的事件参数全是 Uint/Fixed/Object/Array/Str（无 fd），所以用 RawFd 占位。
 fn send(
     conn: &Conn,
     sender: &SId,
     opcode: u16,
-    args: SmallVec<[Argument<SId, RawFd>; 4]>,
+    args: SmallVec<[Argument<SId, std::os::fd::RawFd>; 4]>,
 ) -> Result<(), String> {
     let msg = wayland_backend::protocol::Message {
         sender_id: sender.clone(),
@@ -93,7 +108,7 @@ fn target_surface(conn: &Conn) -> Option<SId> {
         .map(|(id, _)| id.clone())
 }
 
-/// 确保注入指针聚焦在 surface 上（发 leave/enter）。
+/// 确保注入指针聚焦在 surface 上（发 leave/enter + frame）。
 fn ensure_pointer_focus(conn: &mut Conn, surface: &SId, x: f64, y: f64) -> Result<(), String> {
     let pointer = conn
         .pointer_obj
@@ -148,160 +163,52 @@ fn ensure_keyboard_focus(conn: &mut Conn, surface: &SId) -> Result<(), String> {
     Ok(())
 }
 
-/// 在 surface-local (x, y) 点击。button 是 Linux input 码，count 是点击次数。
-pub(crate) fn inject_click(
-    conn: &mut Conn,
-    x: f64,
-    y: f64,
-    button: u32,
-    count: u32,
-) -> Result<(), String> {
-    let surface =
-        target_surface(conn).ok_or_else(|| "the app has no surface to click in yet".to_string())?;
-    let pointer = conn
-        .pointer_obj
-        .clone()
-        .ok_or_else(|| "the app has not created a wl_pointer yet".to_string())?;
-    if std::env::var("AUTOMATE_PROXY_DEBUG").is_ok() {
-        eprintln!(
-            "automate proxy: inject_click surface={surface:?} pointer={pointer:?} x={x} y={y}"
-        );
-    }
-
-    ensure_pointer_focus(conn, &surface, x, y)?;
-    // 真实 compositor 会把后续按键路由到被点击的 surface；同步私 seat 的焦点。
-    conn.focused_surface = Some(surface.clone());
-
-    // 先移动到点（防止焦点已在别处）。
-    let mut motion = SmallVec::new();
-    motion.push(Argument::Uint(now_ms()));
-    motion.push(Argument::Fixed(to_fixed(x)));
-    motion.push(Argument::Fixed(to_fixed(y)));
-    send(conn, &pointer, PTR_MOTION, motion)?;
-    send(conn, &pointer, PTR_FRAME, SmallVec::new())?;
-
-    for _ in 0..count.max(1) {
-        let serial = next_serial(conn);
-        let t = now_ms();
-        let mut press = SmallVec::new();
-        press.push(Argument::Uint(serial));
-        press.push(Argument::Uint(t));
-        press.push(Argument::Uint(button));
-        press.push(Argument::Uint(KEY_PRESSED));
-        send(conn, &pointer, PTR_BUTTON, press)?;
-        send(conn, &pointer, PTR_FRAME, SmallVec::new())?;
-
-        // 短暂按住，让 toolkit 认成真实点击。
-        std::thread::sleep(std::time::Duration::from_millis(45));
-
-        let serial = next_serial(conn);
-        let t = now_ms();
-        let mut release = SmallVec::new();
-        release.push(Argument::Uint(serial));
-        release.push(Argument::Uint(t));
-        release.push(Argument::Uint(button));
-        release.push(Argument::Uint(KEY_RELEASED));
-        send(conn, &pointer, PTR_BUTTON, release)?;
-        send(conn, &pointer, PTR_FRAME, SmallVec::new())?;
-
-        std::thread::sleep(std::time::Duration::from_millis(30));
-    }
-    Ok(())
-}
-
-/// 注入指针移动（surface-local）。
-pub(crate) fn inject_motion(conn: &mut Conn, x: f64, y: f64) -> Result<(), String> {
-    let surface =
-        target_surface(conn).ok_or_else(|| "the app has no surface to move in".to_string())?;
-    let pointer = conn
-        .pointer_obj
-        .clone()
-        .ok_or_else(|| "the app has not created a wl_pointer yet".to_string())?;
-    ensure_pointer_focus(conn, &surface, x, y)?;
-    let mut motion = SmallVec::new();
-    motion.push(Argument::Uint(now_ms()));
-    motion.push(Argument::Fixed(to_fixed(x)));
-    motion.push(Argument::Fixed(to_fixed(y)));
-    send(conn, &pointer, PTR_MOTION, motion)?;
-    send(conn, &pointer, PTR_FRAME, SmallVec::new())?;
-    Ok(())
-}
-
-/// 注入按钮按下/抬起（surface-local 坐标）。
-pub(crate) fn inject_button(
-    conn: &mut Conn,
-    x: f64,
-    y: f64,
-    button: u32,
-    pressed: bool,
-) -> Result<(), String> {
-    let surface =
-        target_surface(conn).ok_or_else(|| "the app has no surface to click in yet".to_string())?;
-    let pointer = conn
-        .pointer_obj
-        .clone()
-        .ok_or_else(|| "the app has not created a wl_pointer yet".to_string())?;
-    ensure_pointer_focus(conn, &surface, x, y)?;
-    let mut ev = SmallVec::new();
-    ev.push(Argument::Uint(next_serial(conn)));
-    ev.push(Argument::Uint(now_ms()));
-    ev.push(Argument::Uint(button));
-    ev.push(Argument::Uint(if pressed { KEY_PRESSED } else { KEY_RELEASED }));
-    send(conn, &pointer, PTR_BUTTON, ev)?;
-    send(conn, &pointer, PTR_FRAME, SmallVec::new())?;
-    Ok(())
-}
-
-/// 注入滚动（离散格数；正 = 右/下）。
-pub(crate) fn inject_scroll(conn: &mut Conn, dx: i32, dy: i32) -> Result<(), String> {
-    let surface =
-        target_surface(conn).ok_or_else(|| "the app has no surface to scroll in yet".to_string())?;
-    let pointer = conn
-        .pointer_obj
-        .clone()
-        .ok_or_else(|| "the app has not created a wl_pointer yet".to_string())?;
-    ensure_pointer_focus(conn, &surface, 0.0, 0.0)?;
-    let t = now_ms();
-    if dy != 0 {
-        // axis 值：一格 = 10.0（wl_pointer axis 单位）。
-        let mut axis = SmallVec::new();
-        axis.push(Argument::Uint(t));
-        axis.push(Argument::Uint(0)); // 0 = vertical
-        axis.push(Argument::Fixed(to_fixed(f64::from(dy) * 10.0)));
-        send(conn, &pointer, PTR_AXIS, axis)?;
-        let mut disc = SmallVec::new();
-        disc.push(Argument::Uint(0)); // vertical
-        disc.push(Argument::Int(dy));
-        send(conn, &pointer, PTR_AXIS_DISCRETE, disc)?;
-    }
-    if dx != 0 {
-        let mut axis = SmallVec::new();
-        axis.push(Argument::Uint(t));
-        axis.push(Argument::Uint(1)); // 1 = horizontal
-        axis.push(Argument::Fixed(to_fixed(f64::from(dx) * 10.0)));
-        send(conn, &pointer, PTR_AXIS, axis)?;
-        let mut disc = SmallVec::new();
-        disc.push(Argument::Uint(1)); // horizontal
-        disc.push(Argument::Int(dx));
-        send(conn, &pointer, PTR_AXIS_DISCRETE, disc)?;
-    }
-    send(conn, &pointer, PTR_FRAME, SmallVec::new())?;
-    Ok(())
-}
-
 // ------------------------------------------------------------------
 // 键码映射（内置 evdev 最小表；不依赖 xkbcommon）
 // ------------------------------------------------------------------
 
-/// 键名/字符 -> evdev keycode（Linux input-event-codes.h）。
+/// 键名/字符 -> evdev keycode（Linux input-event-codes.h 权威值）。
+///
+/// 注意：字母 keycode **不连续**（QWERTY 三行分布），不能用 `30+(ch-'a')`
+/// 线性算（那会让 b 算成 31=KEY_S、z 算成 55=KEY_KPASTERISK，录 z 回放打 *）。
+/// 权威值来源：input-event-codes.h / agent-2 recording.rs 的 KEYCODE_TO_KEY 表。
 fn keycode_for_key(name: &str) -> Option<u32> {
     let name = name.trim();
     // 单字符：字母/数字/常用符号。
     if name.len() == 1 {
         let ch = name.chars().next().unwrap();
         let code = match ch {
-            'a'..='z' => 30 + (ch as u32 - 'a' as u32), // a=30..z=50 区间
-            '0'..='9' => 2 + (ch as u32 - '0' as u32),  // 1=2..0=11
+            // 字母：evdev 权威 keycode（三行分布，不连续）。
+            'a' => 30,
+            's' => 31,
+            'd' => 32,
+            'f' => 33,
+            'g' => 34,
+            'h' => 35,
+            'j' => 36,
+            'k' => 37,
+            'l' => 38,
+            'q' => 16,
+            'w' => 17,
+            'e' => 18,
+            'r' => 19,
+            't' => 20,
+            'y' => 21,
+            'u' => 22,
+            'i' => 23,
+            'o' => 24,
+            'p' => 25,
+            'z' => 44,
+            'x' => 45,
+            'c' => 46,
+            'v' => 47,
+            'b' => 48,
+            'n' => 49,
+            'm' => 50,
+            // 数字：KEY_1..KEY_9 = 2..10，KEY_0 = 11（'0' 不在连续段，特判）。
+            '1'..='9' => 1 + (ch as u32 - '0' as u32),
+            '0' => 11,
+            // 符号（已核对 input-event-codes.h）。
             '-' => 12,
             '=' => 13,
             '[' => 26,
@@ -351,50 +258,316 @@ fn keycode_for_key(name: &str) -> Option<u32> {
     }
 }
 
-/// 修饰键名 -> evdev keycode（Phase 3+ 组合键注入用；当前未引用）。
-#[allow(dead_code)]
-fn modifier_keycode(name: &str) -> Option<u32> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "shift" => Some(42),
-        "ctrl" | "control" => Some(29),
-        "alt" | "option" => Some(56),
-        "super" | "cmd" | "command" | "meta" => Some(125),
-        _ => None,
+/// 修饰键位 -> evdev keycode。
+fn modifier_bit_keycode(bit: ModMask) -> Option<u32> {
+    if bit == ModMask::SHIFT {
+        Some(42)
+    } else if bit == ModMask::CTRL {
+        Some(29)
+    } else if bit == ModMask::ALT {
+        Some(56)
+    } else if bit == ModMask::SUPER {
+        Some(125)
+    } else {
+        None
     }
 }
 
-/// 按下/抬起单个按键（evdev keycode）。
-fn send_key(conn: &mut Conn, keycode: u32, pressed: bool) -> Result<(), String> {
-    let keyboard = conn
-        .keyboard_obj
-        .clone()
-        .ok_or_else(|| "the app has not created a wl_keyboard yet".to_string())?;
-    let surface = target_surface(conn)
-        .ok_or_else(|| "the app has no surface to receive keyboard input".to_string())?;
-    ensure_keyboard_focus(conn, &surface)?;
-    let mut args = SmallVec::new();
-    args.push(Argument::Uint(next_serial(conn)));
-    args.push(Argument::Uint(now_ms()));
-    args.push(Argument::Uint(keycode));
-    args.push(Argument::Uint(if pressed { KEY_PRESSED } else { KEY_RELEASED }));
-    send(conn, &keyboard, KBD_KEY, args)
+// ------------------------------------------------------------------
+// 注入时序步骤（非阻塞调度）
+// ------------------------------------------------------------------
+
+/// 注入时序步骤：转发线程按时间戳调度发出，hold 等待不阻塞转发。
+#[derive(Debug, PartialEq)]
+pub(crate) enum InjectStep {
+    /// 确保指针聚焦到目标 surface（enter/leave + frame），并记录焦点。
+    PointerFocus { x: f64, y: f64 },
+    /// 指针移动 + frame。
+    Motion { x: f64, y: f64 },
+    /// 按钮按下/抬起 + frame。
+    Button { btn: u32, pressed: bool },
+    /// 单独 frame 事件。
+    Frame,
+    /// 按键（evdev keycode）。
+    Key { keycode: u32, pressed: bool },
+    /// wl_keyboard.modifiers 事件（mods_depressed 更新 + 发送）。
+    Modifiers { mods_depressed: u32 },
+    /// 滚动（离散格数）。
+    Scroll { dx: i32, dy: i32 },
+    /// zwp_text_input_v3 commit_string（任意 Unicode 文本）。
+    CommitString { text: String },
+    /// zwp_text_input_v3 done（结束一次文本提交）。
+    Done,
 }
 
-/// 按下/抬起 KeyCombo（修饰键事件由 Phase 3 的 wl_keyboard.modifiers 补全）。
-pub(crate) fn inject_key(conn: &mut Conn, combo: &KeyCombo, pressed: bool) -> Result<(), String> {
-    let keycode = keycode_for_key(&combo.key)
+/// 入队一个带时间戳的步骤。
+fn push_step(conn: &mut Conn, when: Instant, step: InjectStep) {
+    conn.pending_steps.push_back((when, step));
+}
+
+/// 转发线程 drain：执行所有到期步骤（`when <= now`），未到期留到下一轮。
+///
+/// poll 循环本身是事件驱动（200ms 超时），hold 期间转发线程继续处理
+/// frame callback / app 请求，不被 sleep 卡住（DESIGN.md 4）。
+pub(crate) fn drain_steps(conn: &mut Conn, now: Instant) {
+    while let Some((when, _)) = conn.pending_steps.front() {
+        if *when > now {
+            break;
+        }
+        let (_, step) = conn.pending_steps.pop_front().expect("front checked");
+        if let Err(e) = execute_step(conn, step) {
+            eprintln!("automate proxy: inject step failed: {e}");
+        }
+    }
+}
+
+/// 执行单个注入步骤（无 sleep；失败返回 Err，由 drain_steps 打印警告）。
+fn execute_step(conn: &mut Conn, step: InjectStep) -> Result<(), String> {
+    match step {
+        InjectStep::PointerFocus { x, y } => {
+            let surface = target_surface(conn);
+            match surface {
+                Some(surface) => {
+                    ensure_pointer_focus(conn, &surface, x, y)?;
+                    // 真实 compositor 会把后续按键路由到被点击的 surface；
+                    // 同步私 seat 的焦点。
+                    conn.focused_surface = Some(surface);
+                    Ok(())
+                }
+                None => Err("the app has no surface to inject into".to_string()),
+            }
+        }
+        InjectStep::Motion { x, y } => {
+            let pointer = conn
+                .pointer_obj
+                .clone()
+                .ok_or_else(|| "the app has not created a wl_pointer yet".to_string())?;
+            let mut motion = SmallVec::new();
+            motion.push(Argument::Uint(now_ms()));
+            motion.push(Argument::Fixed(to_fixed(x)));
+            motion.push(Argument::Fixed(to_fixed(y)));
+            send(conn, &pointer, PTR_MOTION, motion)?;
+            send(conn, &pointer, PTR_FRAME, SmallVec::new())
+        }
+        InjectStep::Button { btn, pressed } => {
+            let pointer = conn
+                .pointer_obj
+                .clone()
+                .ok_or_else(|| "the app has not created a wl_pointer yet".to_string())?;
+            let mut ev = SmallVec::new();
+            ev.push(Argument::Uint(next_serial(conn)));
+            ev.push(Argument::Uint(now_ms()));
+            ev.push(Argument::Uint(btn));
+            ev.push(Argument::Uint(if pressed { KEY_PRESSED } else { KEY_RELEASED }));
+            send(conn, &pointer, PTR_BUTTON, ev)?;
+            send(conn, &pointer, PTR_FRAME, SmallVec::new())
+        }
+        InjectStep::Frame => {
+            let pointer = conn
+                .pointer_obj
+                .clone()
+                .ok_or_else(|| "the app has not created a wl_pointer yet".to_string())?;
+            send(conn, &pointer, PTR_FRAME, SmallVec::new())
+        }
+        InjectStep::Key { keycode, pressed } => {
+            let surface = target_surface(conn)
+                .ok_or_else(|| "the app has no surface to receive keyboard input".to_string())?;
+            ensure_keyboard_focus(conn, &surface)?;
+            let keyboard = conn
+                .keyboard_obj
+                .clone()
+                .ok_or_else(|| "the app has not created a wl_keyboard yet".to_string())?;
+            let mut args = SmallVec::new();
+            args.push(Argument::Uint(next_serial(conn)));
+            args.push(Argument::Uint(now_ms()));
+            args.push(Argument::Uint(keycode));
+            args.push(Argument::Uint(if pressed { KEY_PRESSED } else { KEY_RELEASED }));
+            send(conn, &keyboard, KBD_KEY, args)
+        }
+        InjectStep::Modifiers { mods_depressed } => {
+            let keyboard = conn
+                .keyboard_obj
+                .clone()
+                .ok_or_else(|| "the app has not created a wl_keyboard yet".to_string())?;
+            conn.mods_depressed = mods_depressed;
+            let mut args = SmallVec::new();
+            args.push(Argument::Uint(next_serial(conn)));
+            args.push(Argument::Uint(mods_depressed)); // mods_depressed
+            args.push(Argument::Uint(0)); // mods_latched
+            args.push(Argument::Uint(0)); // mods_locked
+            args.push(Argument::Uint(0)); // group
+            send(conn, &keyboard, KBD_MODIFIERS, args)
+        }
+        InjectStep::Scroll { dx, dy } => {
+            let surface = target_surface(conn)
+                .ok_or_else(|| "the app has no surface to scroll in yet".to_string())?;
+            let pointer = conn
+                .pointer_obj
+                .clone()
+                .ok_or_else(|| "the app has not created a wl_pointer yet".to_string())?;
+            ensure_pointer_focus(conn, &surface, 0.0, 0.0)?;
+            let t = now_ms();
+            let mut out = Ok(());
+            if dy != 0 {
+                // axis 值：一格 = 10.0（wl_pointer axis 单位）。
+                let mut axis = SmallVec::new();
+                axis.push(Argument::Uint(t));
+                axis.push(Argument::Uint(0)); // 0 = vertical
+                axis.push(Argument::Fixed(to_fixed(f64::from(dy) * 10.0)));
+                out = send(conn, &pointer, PTR_AXIS, axis);
+                let mut disc = SmallVec::new();
+                disc.push(Argument::Uint(0)); // vertical
+                disc.push(Argument::Int(dy));
+                out = out.and_then(|_| send(conn, &pointer, PTR_AXIS_DISCRETE, disc));
+            }
+            if dx != 0 {
+                let mut axis = SmallVec::new();
+                axis.push(Argument::Uint(t));
+                axis.push(Argument::Uint(1)); // 1 = horizontal
+                axis.push(Argument::Fixed(to_fixed(f64::from(dx) * 10.0)));
+                out = out.and_then(|_| send(conn, &pointer, PTR_AXIS, axis));
+                let mut disc = SmallVec::new();
+                disc.push(Argument::Uint(1)); // horizontal
+                disc.push(Argument::Int(dx));
+                out = out.and_then(|_| send(conn, &pointer, PTR_AXIS_DISCRETE, disc));
+            }
+            out.and_then(|_| send(conn, &pointer, PTR_FRAME, SmallVec::new()))
+        }
+        InjectStep::CommitString { text } => {
+            let text_input = conn
+                .text_input_obj
+                .clone()
+                .ok_or_else(|| "the app has no text-input object".to_string())?;
+            let committed = std::ffi::CString::new(text)
+                .map_err(|_| "text input cannot contain a NUL character".to_string())?;
+            let mut args = SmallVec::new();
+            args.push(Argument::Str(Some(Box::new(committed))));
+            send(conn, &text_input, TI_COMMIT_STRING, args)
+        }
+        InjectStep::Done => {
+            let text_input = conn
+                .text_input_obj
+                .clone()
+                .ok_or_else(|| "the app has no text-input object".to_string())?;
+            let serial = conn.text_input_commit_serial;
+            let mut args = SmallVec::new();
+            args.push(Argument::Uint(serial));
+            send(conn, &text_input, TI_DONE, args)
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// 动作展开：Action -> 带时间戳的步骤序列
+// ------------------------------------------------------------------
+
+/// 转发线程 drain 注入动作：展开成步骤序列入时序队列（不直接发事件）。
+///
+/// 错误不 panic：展开失败（键名无法解析等）打印警告，由调用方决定是否重试。
+pub(crate) fn execute_action(conn: &mut Conn, action: super::conn::Action) {
+    let now = Instant::now();
+    let result = match action {
+        super::conn::Action::Motion { x, y } => {
+            push_step(conn, now, InjectStep::PointerFocus { x, y });
+            push_step(conn, now, InjectStep::Motion { x, y });
+            push_step(conn, now, InjectStep::Frame);
+            Ok(())
+        }
+        super::conn::Action::Button { x, y, btn, pressed } => {
+            push_step(conn, now, InjectStep::PointerFocus { x, y });
+            push_step(conn, now, InjectStep::Button { btn, pressed });
+            Ok(())
+        }
+        super::conn::Action::Click { x, y, btn, count } => {
+            // 序列：enter/motion/frame -> [press/frame -> hold -> release/frame -> gap] x count
+            push_step(conn, now, InjectStep::PointerFocus { x, y });
+            push_step(conn, now, InjectStep::Motion { x, y });
+            push_step(conn, now, InjectStep::Frame);
+            let mut t = now;
+            for _ in 0..count.max(1) {
+                push_step(conn, t, InjectStep::Button { btn, pressed: true });
+                push_step(conn, t, InjectStep::Frame);
+                t += Duration::from_millis(CLICK_HOLD_MS); // hold
+                push_step(conn, t, InjectStep::Button { btn, pressed: false });
+                push_step(conn, t, InjectStep::Frame);
+                t += Duration::from_millis(CLICK_GAP_MS); // 间隔
+            }
+            Ok(())
+        }
+        super::conn::Action::Key { combo, pressed } => expand_key_combo(conn, &combo, pressed, now),
+        super::conn::Action::Text(text) => expand_text(conn, &text, now),
+        super::conn::Action::Scroll { dx, dy } => {
+            push_step(conn, now, InjectStep::PointerFocus { x: 0.0, y: 0.0 });
+            push_step(conn, now, InjectStep::Scroll { dx, dy });
+            Ok(())
+        }
+    };
+    if let Err(e) = result {
+        eprintln!("automate proxy: inject action failed: {e}");
+    }
+}
+
+/// 组合键步骤序列（纯逻辑，供单元测试）：按下/抬起修饰键（含 modifiers 事件）
+/// + 主键。返回 (相对 now 的毫秒偏移, 步骤) 序列。
+///
+/// `mods0` 是调用时的 conn.mods_depressed 历史值：modifiers 步骤携带的
+/// mods_depressed 从它累计（press 置位 / release 清位），execute_step 执行时
+/// 写回 conn，保证跨组合键的修饰状态连续。
+///
+/// 按下序列：每个修饰位（SHIFT/CTRL/ALT/SUPER 序）key(pressed) + modifiers -> 主键。
+/// 抬起序列：主键(released) -> 每个修饰位逆序 key(released) + modifiers。
+fn combo_steps(combo: &KeyCombo, pressed: bool, mods0: u32) -> Result<Vec<(u64, InjectStep)>, String> {
+    let main_keycode = keycode_for_key(&combo.key)
         .ok_or_else(|| format!("unknown key '{}'", combo.key))?;
-    send_key(conn, keycode, pressed)
+    let bits = [ModMask::SHIFT, ModMask::CTRL, ModMask::ALT, ModMask::SUPER];
+    let mut out: Vec<(u64, InjectStep)> = Vec::new();
+    let mut mods = mods0;
+    if pressed {
+        for bit in bits {
+            if combo.modifiers.contains(bit) {
+                let keycode = modifier_bit_keycode(bit)
+                    .ok_or_else(|| format!("unknown modifier bit {bit:?}"))?;
+                out.push((0, InjectStep::Key { keycode, pressed: true }));
+                mods |= bit.bits();
+                out.push((0, InjectStep::Modifiers { mods_depressed: mods }));
+            }
+        }
+        out.push((0, InjectStep::Key { keycode: main_keycode, pressed: true }));
+    } else {
+        out.push((0, InjectStep::Key { keycode: main_keycode, pressed: false }));
+        for bit in bits.iter().rev() {
+            if combo.modifiers.contains(*bit) {
+                let keycode = modifier_bit_keycode(*bit)
+                    .ok_or_else(|| format!("unknown modifier bit {bit:?}"))?;
+                out.push((0, InjectStep::Key { keycode, pressed: false }));
+                mods &= !bit.bits();
+                out.push((0, InjectStep::Modifiers { mods_depressed: mods }));
+            }
+        }
+    }
+    Ok(out)
 }
 
-/// 注入文本：逐字符合成按键（特殊键走专用 keycode）。
-pub(crate) fn inject_text(conn: &mut Conn, text: &str) -> Result<(), String> {
+/// 展开组合键：combo_steps 的步骤入时序队列。
+fn expand_key_combo(conn: &mut Conn, combo: &KeyCombo, pressed: bool, now: Instant) -> Result<(), String> {
+    let steps = combo_steps(combo, pressed, conn.mods_depressed)?;
+    for (offset_ms, step) in steps {
+        push_step(conn, now + Duration::from_millis(offset_ms), step);
+    }
+    Ok(())
+}
+
+/// 文本键表步骤序列（纯逻辑，供单元测试）：evdev 键表逐字符 press/release。
+/// 特殊键（enter/tab/backspace/escape）走专用 keycode；表外字符报错。
+fn text_key_steps(text: &str) -> Result<Vec<(u64, InjectStep)>, String> {
+    let mut out: Vec<(u64, InjectStep)> = Vec::new();
+    let mut t = 0u64;
     for ch in text.chars() {
         let keycode = match ch {
-            '\n' => 28,      // enter
-            '\t' => 15,      // tab
-            '\u{08}' => 14,  // backspace
-            '\u{1b}' => 1,   // escape
+            '\n' => 28,     // enter
+            '\t' => 15,     // tab
+            '\u{08}' => 14, // backspace
+            '\u{1b}' => 1,  // escape
             _ => {
                 let name = ch.to_string();
                 keycode_for_key(&name).ok_or_else(|| {
@@ -402,38 +575,152 @@ pub(crate) fn inject_text(conn: &mut Conn, text: &str) -> Result<(), String> {
                 })?
             }
         };
-        send_key(conn, keycode, true)?;
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        send_key(conn, keycode, false)?;
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        out.push((t, InjectStep::Key { keycode, pressed: true }));
+        t += TEXT_KEY_GAP_MS;
+        out.push((t, InjectStep::Key { keycode, pressed: false }));
+        t += TEXT_CHAR_GAP_MS;
+    }
+    Ok(out)
+}
+
+/// 展开文本注入：
+/// - app 的 text-input 已 enable（zwp_text_input_v3 状态机）-> commit_string + done
+///   （任意 Unicode，layout 无关，compositor 标准路径）；
+/// - 否则 -> evdev 键表逐字符 press/release（ASCII + 常用符号 + 功能键；
+///   表外字符报错，Phase 4 用 keymap 解析补全）。
+fn expand_text(conn: &mut Conn, text: &str, now: Instant) -> Result<(), String> {
+    if conn.text_input_enabled {
+        if conn.text_input_obj.is_some() {
+            push_step(conn, now, InjectStep::CommitString { text: text.to_string() });
+            push_step(conn, now, InjectStep::Done);
+            return Ok(());
+        }
+        // text-input 对象已销毁但状态残留：回退 evdev 路径。
+    }
+
+    let steps = text_key_steps(text)?;
+    for (offset_ms, step) in steps {
+        push_step(conn, now + Duration::from_millis(offset_ms), step);
     }
     Ok(())
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// 转发线程 drain 注入动作（DESIGN.md 3.2 / 4）。
-///
-/// 错误不 panic：注入失败（app 未 bind 输入对象 / 连接断开）打印警告，
-/// 由调用方（record / control 层）决定是否重试。
-pub(crate) fn execute_action(conn: &mut Conn, action: super::conn::Action) {
-    if std::env::var("AUTOMATE_PROXY_DEBUG").is_ok() {
-        eprintln!("automate proxy: drain action: {action:?}");
-        eprintln!(
-            "automate proxy: state pointer={:?} keyboard={:?} surfaces={} focused={:?}",
-            conn.pointer_obj,
-            conn.keyboard_obj,
-            conn.surfaces.len(),
-            conn.focused_surface,
-        );
+    #[test]
+    fn combo_press_sequence() {
+        // ctrl+shift+a：按下序列 = shift key -> modifiers(1) -> ctrl key -> modifiers(3) -> a key
+        let combo = KeyCombo {
+            modifiers: ModMask::CTRL.with(ModMask::SHIFT),
+            key: "a".to_string(),
+        };
+        let steps = combo_steps(&combo, true, 0).unwrap();
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[0], (0, InjectStep::Key { keycode: 42, pressed: true })); // shift
+        assert_eq!(steps[1], (0, InjectStep::Modifiers { mods_depressed: 1 }));
+        assert_eq!(steps[2], (0, InjectStep::Key { keycode: 29, pressed: true })); // ctrl
+        assert_eq!(steps[3], (0, InjectStep::Modifiers { mods_depressed: 3 }));
+        assert_eq!(steps[4], (0, InjectStep::Key { keycode: 30, pressed: true })); // a
     }
-    let result = match action {
-        super::conn::Action::Motion { x, y } => inject_motion(conn, x, y),
-        super::conn::Action::Button { x, y, btn, pressed } => inject_button(conn, x, y, btn, pressed),
-        super::conn::Action::Click { x, y, btn, count } => inject_click(conn, x, y, btn, count),
-        super::conn::Action::Key { combo, pressed } => inject_key(conn, &combo, pressed),
-        super::conn::Action::Text(text) => inject_text(conn, &text),
-        super::conn::Action::Scroll { dx, dy } => inject_scroll(conn, dx, dy),
-    };
-    if let Err(e) = result {
-        eprintln!("automate proxy: inject action failed: {e}");
+
+    #[test]
+    fn combo_release_sequence() {
+        // 抬起序列逆序：a key -> ctrl key -> modifiers(1) -> shift key -> modifiers(0)
+        let combo = KeyCombo {
+            modifiers: ModMask::CTRL.with(ModMask::SHIFT),
+            key: "a".to_string(),
+        };
+        let steps = combo_steps(&combo, false, 3).unwrap();
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[0], (0, InjectStep::Key { keycode: 30, pressed: false })); // a
+        assert_eq!(steps[1], (0, InjectStep::Key { keycode: 29, pressed: false })); // ctrl
+        assert_eq!(steps[2], (0, InjectStep::Modifiers { mods_depressed: 1 })); // 3 & !CTRL = 1
+        assert_eq!(steps[3], (0, InjectStep::Key { keycode: 42, pressed: false })); // shift
+        assert_eq!(steps[4], (0, InjectStep::Modifiers { mods_depressed: 0 })); // 1 & !SHIFT = 0
+    }
+
+    #[test]
+    fn text_key_steps_sequence() {
+        // "ab"：a(30) press@0 -> a release@20 -> b(48) press@45 -> b release@65
+        // 注意 b=48（KEY_B，Z 行），不是线性算的 31（KEY_S）。
+        let steps = text_key_steps("ab").unwrap();
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0], (0, InjectStep::Key { keycode: 30, pressed: true }));
+        assert_eq!(steps[1], (20, InjectStep::Key { keycode: 30, pressed: false }));
+        assert_eq!(steps[2], (45, InjectStep::Key { keycode: 48, pressed: true }));
+        assert_eq!(steps[3], (65, InjectStep::Key { keycode: 48, pressed: false }));
+    }
+
+    /// 非连续字母映射回归测试（Phase 2 遗留 bug：线性算 30+(ch-'a') 会让
+    /// b/z/x/c/v/b/n/m 等算错，如 z->55=KPASTERISK）。权威值见
+    /// input-event-codes.h / agent-2 recording.rs 的 KEYCODE_TO_KEY 表。
+    #[test]
+    fn letter_keycodes_are_authoritative() {
+        // Q 行（16-25）
+        assert_eq!(keycode_for_key("q"), Some(16));
+        assert_eq!(keycode_for_key("w"), Some(17));
+        assert_eq!(keycode_for_key("e"), Some(18));
+        assert_eq!(keycode_for_key("r"), Some(19));
+        assert_eq!(keycode_for_key("t"), Some(20));
+        assert_eq!(keycode_for_key("y"), Some(21));
+        assert_eq!(keycode_for_key("u"), Some(22));
+        assert_eq!(keycode_for_key("i"), Some(23));
+        assert_eq!(keycode_for_key("o"), Some(24));
+        assert_eq!(keycode_for_key("p"), Some(25));
+        // A 行（30-38）
+        assert_eq!(keycode_for_key("a"), Some(30));
+        assert_eq!(keycode_for_key("s"), Some(31));
+        assert_eq!(keycode_for_key("d"), Some(32));
+        assert_eq!(keycode_for_key("f"), Some(33));
+        assert_eq!(keycode_for_key("g"), Some(34));
+        assert_eq!(keycode_for_key("h"), Some(35));
+        assert_eq!(keycode_for_key("j"), Some(36));
+        assert_eq!(keycode_for_key("k"), Some(37));
+        assert_eq!(keycode_for_key("l"), Some(38));
+        // Z 行（44-50）—— 线性算会错的字母重点核对
+        assert_eq!(keycode_for_key("z"), Some(44));
+        assert_eq!(keycode_for_key("x"), Some(45));
+        assert_eq!(keycode_for_key("c"), Some(46));
+        assert_eq!(keycode_for_key("v"), Some(47));
+        assert_eq!(keycode_for_key("b"), Some(48));
+        assert_eq!(keycode_for_key("n"), Some(49));
+        assert_eq!(keycode_for_key("m"), Some(50));
+        // 数字（连续 2-11）
+        assert_eq!(keycode_for_key("1"), Some(2));
+        assert_eq!(keycode_for_key("0"), Some(11));
+    }
+
+    #[test]
+    fn text_special_keys() {
+        // "\n\t"：enter(28) + tab(15)
+        let steps = text_key_steps("\n\t").unwrap();
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0], (0, InjectStep::Key { keycode: 28, pressed: true }));
+        assert_eq!(steps[1], (20, InjectStep::Key { keycode: 28, pressed: false }));
+        assert_eq!(steps[2], (45, InjectStep::Key { keycode: 15, pressed: true }));
+        assert_eq!(steps[3], (65, InjectStep::Key { keycode: 15, pressed: false }));
+    }
+
+    #[test]
+    fn unknown_key_errors() {
+        // 表外字符（emoji）报错，不 panic。
+        let combo = KeyCombo {
+            modifiers: ModMask::EMPTY,
+            key: "\u{1f4a1}".to_string(),
+        };
+        assert!(combo_steps(&combo, true, 0).is_err());
+        assert!(text_key_steps("\u{1f4a1}").is_err());
+    }
+
+    #[test]
+    fn click_sequence_timing() {
+        // Click 展开时序验证（execute_action 的 Click 分支逻辑）：
+        // enter/motion/frame @0 -> press@0/frame -> hold 45ms -> release@45/frame -> gap 30ms
+        // 这里只验证 combo_steps/text_key_steps 的时序常量一致性。
+        assert_eq!(CLICK_HOLD_MS, 45);
+        assert_eq!(CLICK_GAP_MS, 30);
+        assert_eq!(TEXT_KEY_GAP_MS, 20);
+        assert_eq!(TEXT_CHAR_GAP_MS, 25);
     }
 }

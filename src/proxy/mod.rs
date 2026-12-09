@@ -12,7 +12,9 @@ mod capture;
 mod conn;
 mod input;
 mod interfaces;
-mod types;
+/// 公共类型模块（DESIGN.md 3.4）：公开供集成层（recording/seat/control 等）
+/// 引用 KeyCombo/ModMask/TapSink/TappedEvent/ProxyError 等类型。
+pub mod types;
 
 pub mod x11_bridge;
 

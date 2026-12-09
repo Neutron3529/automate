@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use automate::proxy::{AppConn, CapturedFrame, ProxySeat, SeatConfig, Transport};
+use automate::proxy::{AppConn, CapturedFrame, KeyCombo, ModMask, ProxySeat, SeatConfig, Transport};
 
 /// test-client 二进制路径（workspace target 目录）。
 fn test_client_path() -> String {
@@ -90,11 +90,15 @@ fn main() {
     // 后台线程读 test-client stdout，转发打印 + 关键字标记。
     let saw_configure = Arc::new(AtomicBool::new(false));
     let saw_click = Arc::new(AtomicBool::new(false));
+    let saw_key_press = Arc::new(AtomicBool::new(false));
+    let saw_key_z = Arc::new(AtomicBool::new(false));
     let configure_size = Arc::new(Mutex::new(None::<(u32, u32)>));
     {
         let stdout = child.stdout.take().expect("stdout piped");
         let saw_configure = saw_configure.clone();
         let saw_click = saw_click.clone();
+        let saw_key_press = saw_key_press.clone();
+        let saw_key_z = saw_key_z.clone();
         let configure_size = configure_size.clone();
         std::thread::spawn(move || {
             let mut stdout = stdout;
@@ -121,6 +125,15 @@ fn main() {
                             }
                             if line.contains("CLICK button=") {
                                 saw_click.store(true, Ordering::Release);
+                            }
+                            if line.contains("KEY press raw=") {
+                                saw_key_press.store(true, Ordering::Release);
+                            }
+                            // z 键回归验证：utf8=Some("z") 证明字符正确
+                            // （z 的 evdev=44；线性映射 bug 会算成 55=KPASTERISK，
+                            // 那时 utf8 会是 "*"）。
+                            if line.contains("utf8=Some(\"z\")") {
+                                saw_key_z.store(true, Ordering::Release);
                             }
                         }
                     }
@@ -209,6 +222,42 @@ fn main() {
         std::thread::sleep(Duration::from_millis(50));
     }
     println!("[ok] test-client 收到注入的 click（点击变色逻辑已触发）");
+
+    // 6.5 注入按键验证（Phase 3 注入完善 + Phase 2 bug 回归）：
+    // z 键是非连续字母（evdev 44；旧线性映射 30+(ch-'a') 会算成 55=KPASTERISK，
+    // 录 z 回放打 *）。test-client 收到后打印 "KEY press raw=44 utf8=Some("z")"，
+    // utf8=Some("z") 直接证明注入字符正确。
+    let combo = KeyCombo {
+        modifiers: ModMask::EMPTY,
+        key: "z".to_string(),
+    };
+    println!("[smoke] 注入按键: key=z（evdev 44，非连续字母映射回归）");
+    if let Err(e) = app.inject_key(&combo, true) {
+        eprintln!("FAIL: inject_key(z, pressed) 失败: {e}");
+        let _ = child.kill();
+        let _ = child.wait();
+        seat.shutdown();
+        std::process::exit(1);
+    }
+    if let Err(e) = app.inject_key(&combo, false) {
+        eprintln!("FAIL: inject_key(z, released) 失败: {e}");
+        let _ = child.kill();
+        let _ = child.wait();
+        seat.shutdown();
+        std::process::exit(1);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_key_z.load(Ordering::Acquire) {
+        if Instant::now() > deadline {
+            eprintln!("FAIL: 5s 内 test-client 未收到正确的 z 键注入（utf8=Some(\"z\") 未出现）");
+            let _ = child.kill();
+            let _ = child.wait();
+            seat.shutdown();
+            std::process::exit(1);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!("[ok] test-client 收到正确的 z 键注入（非连续字母映射回归通过）");
 
     // 7. （可选）capture 帧：等渲染后抓一帧，存 PPM。
     std::thread::sleep(Duration::from_millis(500));

@@ -207,9 +207,22 @@ pub(crate) struct Conn {
     pub pointer_focus: Option<SId>,
     /// 注入键盘当前聚焦的 surface。
     pub keyboard_focus: Option<SId>,
+    /// 当前按下的修饰键位（wl_keyboard.modifiers 的 mods_depressed）。
+    /// 标准 xkb 布局下 ModMask 位（SHIFT=1/CTRL=2/ALT=4/SUPER=8）与 mod index
+    /// 位一致；非标准布局可能偏差（Phase 4 用 keymap 解析修正）。
+    pub mods_depressed: u32,
+    /// text-input-v3 状态机（app 的 zwp_text_input_v3 对象生命周期）。
+    /// enable(1)/disable(2) 请求置 pending，commit(7) 时生效。
+    pub text_input_pending_enabled: bool,
+    pub text_input_enabled: bool,
+    pub text_input_commit_serial: u32,
 
     // 转发线程 drain 的动作队列。
     pub actions: Vec<Action>,
+    /// 注入时序队列：(发出时刻, 步骤)。转发线程每轮 poll 后执行到期步骤，
+    /// hold 等待不阻塞转发（DESIGN.md 4：注入与真实输入转发同线程串行，
+    /// 但时序间隔由时间戳调度而非 sleep）。
+    pub pending_steps: std::collections::VecDeque<(std::time::Instant, super::input::InjectStep)>,
 
     // tap 钩子（录制用）+ 输入闸门。
     pub taps: Vec<Arc<dyn TapSink + Send>>,
@@ -270,6 +283,9 @@ impl Conn {
         }
         if self.text_input_obj.as_ref() == Some(server) {
             self.text_input_obj = None;
+            self.text_input_pending_enabled = false;
+            self.text_input_enabled = false;
+            self.text_input_commit_serial = 0;
         }
         if self.focused_surface.as_ref() == Some(server) {
             self.focused_surface = None;
@@ -338,6 +354,18 @@ impl Conn {
                     }
                 }
             }
+            // zwp_text_input_v3 状态机：enable(1)/disable(2) 置 pending，
+            // commit(7) 时 pending 生效（inject_text 据此决定走 text-input
+            // 还是 evdev 键表）。
+            Role::TextInput => match msg.opcode {
+                1 => self.text_input_pending_enabled = true,
+                2 => self.text_input_pending_enabled = false,
+                7 => {
+                    self.text_input_commit_serial = self.text_input_commit_serial.wrapping_add(1);
+                    self.text_input_enabled = self.text_input_pending_enabled;
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -1080,7 +1108,12 @@ pub(crate) fn setup(
             next_serial: 1,
             pointer_focus: None,
             keyboard_focus: None,
+            mods_depressed: 0,
+            text_input_pending_enabled: false,
+            text_input_enabled: false,
+            text_input_commit_serial: 0,
             actions: Vec::new(),
+            pending_steps: std::collections::VecDeque::new(),
             taps: Vec::new(),
             input_gate_open: true,
             app_id,
@@ -1290,6 +1323,13 @@ fn run_forward_loop(
                 break;
             }
             super::input::execute_action(&mut guard, action);
+        }
+
+        // 执行到期的注入步骤（非阻塞时序调度：hold 等待由时间戳控制，
+        // 不 sleep 阻塞转发线程，frame callback / app 请求照常处理）。
+        {
+            let mut guard = conn.lock().unwrap();
+            super::input::drain_steps(&mut guard, std::time::Instant::now());
         }
 
         // flush 两个方向。

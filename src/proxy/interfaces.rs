@@ -22,8 +22,15 @@ impl InterfacePolicy {
     /// - `zwp_linux_dmabuf_v1` —— 逼 app 用 wl_shm（capture 需要 shm buffer）
     /// - `ext_session_lock_manager_v1` —— 会话锁（越权）
     /// - `ext_foreign_toplevel_list_v1` / `ext_foreign_toplevel_manager_v1` —— 看别的 toplevel
-    /// - `zwp_input_method_manager_v2` / `zwp_text_input_manager_v3` —— 文本输入由 proxy 代管
+    /// - `zwp_input_method_manager_v2` —— IME 侧接口（proxy 自己就是文本来源，
+    ///   不需要 IME 逻辑；app 也不用它）
     /// - `xdg_activation_v1` —— 激活他人窗口（越权）
+    ///
+    /// 注意：`zwp_text_input_manager_v3` **不 deny**（Phase 3 起 allow）：
+    /// proxy 作为 compositor 提供 text-input global，app bind 后创建
+    /// `zwp_text_input_v3` 对象，inject_text 经由它发 commit_string/done
+    /// （任意 Unicode，layout 无关）。app 未 enable text-input 时回退
+    /// evdev 键表（见 input.rs expand_text）。
     pub fn default_policy() -> Self {
         Self {
             deny: vec![
@@ -32,7 +39,6 @@ impl InterfacePolicy {
                 "ext_foreign_toplevel_list_v1".to_string(),
                 "ext_foreign_toplevel_manager_v1".to_string(),
                 "zwp_input_method_manager_v2".to_string(),
-                "zwp_text_input_manager_v3".to_string(),
                 "xdg_activation_v1".to_string(),
             ],
         }
@@ -107,6 +113,10 @@ registry! {
         wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1::interface(),
     "zwp_primary_selection_device_manager_v1" =>
         wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1::interface(),
+    // text-input-v3：Phase 3 起 allow（inject_text 的 commit_string 路径需要
+    // app 能 bind 此 manager 创建 zwp_text_input_v3 对象）。
+    "zwp_text_input_manager_v3" =>
+        wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3::interface(),
     "zwp_input_timestamps_manager_v1" =>
         wayland_protocols::wp::input_timestamps::zv1::client::zwp_input_timestamps_manager_v1::ZwpInputTimestampsManagerV1::interface(),
     "zwp_pointer_gestures_v1" =>
@@ -143,8 +153,9 @@ mod tests {
         assert!(policy.is_denied("ext_foreign_toplevel_list_v1"));
         assert!(policy.is_denied("ext_foreign_toplevel_manager_v1"));
         assert!(policy.is_denied("zwp_input_method_manager_v2"));
-        assert!(policy.is_denied("zwp_text_input_manager_v3"));
         assert!(policy.is_denied("xdg_activation_v1"));
+        // text-input-v3 自 Phase 3 起 allow（inject_text 走 commit_string 路径）。
+        assert!(!policy.is_denied("zwp_text_input_manager_v3"));
         assert!(!policy.is_denied("wl_compositor"));
         assert!(!policy.is_denied("xdg_wm_base"));
     }
