@@ -24,6 +24,7 @@ pub use types::{
     AppId, CapturedFrame, KeyCombo, ModMask, ProxyError, Result, SurfaceId, TapSink,
     TappedEvent, Transport,
 };
+pub use x11_bridge::X11Bridge;
 
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::PermissionsExt;

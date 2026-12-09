@@ -1,17 +1,741 @@
-//! x11_bridge.rs —— 独立 Xwayland 进程管理（Phase 4 实现，见 DESIGN.md 3.5）。
+//! x11_bridge.rs —— 独立 Xwayland 进程管理（见 DESIGN.md 3.5）。
 //!
 //! 双路全开时 bridge 是「proxy seat 的 X11 客户端」：它自己用
 //! `WAYLAND_DISPLAY=proxy socket` 连 proxy seat，作为 proxy 的一个普通 app
-//! 连接；X11 应用再连 bridge 的 `DISPLAY=:N`。Phase 4（proxy-x11-bridge +
-//! dynamic-observe）才实现，本阶段占位。
+//! 连接；X11 应用再连 bridge 的 `DISPLAY=:N`（DESIGN.md 1.1 / 8.4）。
 //!
-//! 计划接口（DESIGN.md 3.5）：
-//! - `X11Bridge::spawn(proxy: &ProxySeat, socket_dir: &Path) -> Result<X11Bridge>`
-//!   - WAYLAND_DISPLAY=<proxy socket>（bridge 自身是 proxy seat 客户端）
-//!   - 无 -auth（无认证，主人裁定）
-//!   - socket 路径见 DESIGN.md 8.8（fakehome + symlink 方案，待主人定夺）
-//!   - -displayfd 回写 display 号
-//!   - -terminate 10（proxy seat 断开后 Xwayland 自退）
-//! - `display_number() -> u32` / `display() -> String` / `socket_path() -> &Path`
-//! - `kill(&mut self)`：kill bridge 进程 + 清 socket/lock 文件，幂等。
-// TODO(Phase 4): 实现 X11Bridge（spawn/kill/display_number/socket_path）。
+//! 为什么必须独立起（DESIGN.md 8.4）：KWin XWayland（:0）是 KWin 的
+//! Wayland 客户端，X11 应用连它完全绕过 proxy；bridge 用 proxy seat 的
+//! socket 起，proxy 才能 MITM 到它。
+//!
+//! socket 方案 B（DESIGN.md 8.8，主人裁定）：bridge X server 的 socket 实体放
+//! `socket_dir`（如 consts::X11_SOCKET_DIR = /me/fakehome/automate/x11，0700
+//! 归 neutron 可控），再建 symlink `/tmp/.X11-unix/X<N>` -> socket 实体。
+//! X 客户端按默认路径 /tmp/.X11-unix/X<N> 找 socket，symlink 实际指向 fakehome。
+//!
+//! 复用边界：本模块只依赖 wayland-*/libc/std（DESIGN.md 2），不引用 automate
+//! 专属类型；socket_dir 路径由调用方传入，不在 proxy 内读 consts。
+
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::FromRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use super::types::{ProxyError, Result};
+use super::ProxySeat;
+
+/// X11 标准 socket 目录（X 协议约定，非 automate 专属常量，故不引用 consts）。
+const X11_UNIX_DIR: &str = "/tmp/.X11-unix";
+
+/// Xwayland 启动等待超时（-displayfd 回写 + 初始化；实测 2s 内，留足余量）。
+const SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// display 号探测上限（0/1 通常被 KWin XWayland 占用，从 2 开始扫）。
+const MAX_DISPLAY: u32 = 32;
+
+// ------------------------------------------------------------------
+// X 协议「WM 替身」（见 DESIGN.md 3.5 / 8.4；rootless 模式的窗口管理）
+// ------------------------------------------------------------------
+//
+// Xwayland rootless 模式要求 WM 支持（-rootless 的 "requires wm support"）：
+// 1. redirectDraw 管理：X server 创建窗口时 redirectDraw 默认 RedirectDrawNone
+//    （dix/window.c），Xwayland rootless 要求 toplevel 窗口 redirectDraw ==
+//    RedirectDrawManual 才创建 Wayland surface（xwayland-window.c
+//    ensure_surface_for_window）。KWin XWayland 由 KWin 调用
+//    XCompositeRedirectWindow 设置；bridge 无 WM，故本线程承担「WM 替身」
+//    职责：监听 CreateNotify -> XCompositeRedirectWindow（赶在窗口 map 前），
+//    不拦截 SubstructureRedirect（不影响 Xwayland rootless 的窗口管理流程）。
+// 2. 焦点管理：Xwayland rootless 无 WM 时 X server 焦点默认（GetInputFocus =
+//    PointerRoot/None，实测 = 0x1），X11 app 收不到键盘事件。本线程监听
+//    MapNotify -> XSetInputFocus(window, RevertToParent)，窗口销毁时 X server
+//    自动 revert 焦点。
+//
+// 竞态限制（实测结论）：X client 连续 burst（CreateWindow+MapWindow 无间隔）
+// 时，本线程的 redirect 可能晚于 map（X server 单线程按入队顺序处理请求）；
+// 此时 Xwayland 补创建 toplevel surface 但渲染/pointer 链路可能不完整。
+// X client 在 CreateWindow 与 MapWindow 之间有间隔（属性设置/计算等）时正常。
+//
+// X 协议常量（X11 core，值取自 X11/X.h / X11/Xproto.h 权威定义）：
+const X_BYTE_ORDER_LITTLE: u8 = b'l'; // 0x6c，LSB first
+const X_PROTOCOL_MAJOR: u16 = 11;
+const X_PROTOCOL_MINOR: u16 = 0;
+const X_CHANGE_WINDOW_ATTRIBUTES: u8 = 2; // X_ChangeWindowAttributes
+const X_SET_INPUT_FOCUS: u8 = 42; // X_SetInputFocus
+const CW_EVENT_MASK: u32 = 1 << 11; // CWEventMask（X.h）
+const SUBSTRUCTURE_NOTIFY_MASK: u32 = 1 << 19; // SubstructureNotifyMask（X.h）
+const MAP_NOTIFY: u8 = 19; // MapNotify 事件（X.h）
+const CREATE_NOTIFY: u8 = 16; // CreateNotify 事件（X.h）
+const REVERT_TO_PARENT: u32 = 2; // RevertToParent（X.h）
+const CURRENT_TIME: u32 = 0; // CurrentTime（X.h）
+
+// Composite 扩展（redirectDraw 管理，rootless 模式的「WM 替身」核心）。
+//
+// Xwayland rootless 要求 X11 toplevel 窗口 redirectDraw == RedirectDrawManual
+// 才创建 Wayland surface（xwayland-window.c ensure_surface_for_window）；
+// X server 创建窗口时 redirectDraw 默认 RedirectDrawNone（dix/window.c），
+// 需要 WM/compositor 调用 XCompositeRedirectWindow 设置为 Manual（KWin
+// XWayland 由 KWin 做；bridge 无 WM，故本线程承担这个「WM 替身」职责）。
+// 不设置 redirectDrawManual 时 X11 窗口不映射到 KWin 桌面（无 toplevel
+// surface）、pointer 注入不通（enter 事件落到非 toplevel surface）。
+const X_QUERY_EXTENSION: u8 = 98; // X_QueryExtension（Xproto.h）
+const COMPOSITE_REQ_REDIRECT_WINDOW: u8 = 1; // X_CompositeRedirectWindow（compositeproto.h）
+const COMPOSITE_REQ_REDIRECT_SUBWINDOWS: u8 = 2; // X_CompositeRedirectSubwindows
+const COMPOSITE_REDIRECT_MANUAL: u8 = 1; // CompositeRedirectManual（composite.h）
+
+/// 焦点管理线程等待 X server socket 可连接的超时（Xwayland 启动后 socket
+/// 才可用；displayfd 回写 ≠ X server 完全就绪，轮询 connect 兜底）。
+const FOCUS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 焦点管理线程 read 超时（轮询 stop 标志用，避免 read 阻塞无法退出）。
+const FOCUS_READ_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// 独立 Xwayland 进程管理（无认证 + socket 路径管理 + kill，DESIGN.md 3.5）。
+pub struct X11Bridge {
+    /// bridge Xwayland 子进程（kill 后置 None，幂等）。
+    child: Option<Child>,
+    /// -displayfd 回写的 display 号（N；display() = ":N"）。
+    display_number: u32,
+    /// bridge X server 监听的 socket 实体路径（socket_dir/X<N>，0700）。
+    socket_path: PathBuf,
+    /// symlink 路径（/tmp/.X11-unix/X<N> -> socket_path）。
+    symlink_path: PathBuf,
+    /// lock 文件路径（/tmp/.X<N>-lock，我们创建占位防冲突，kill 时清理）。
+    lock_path: PathBuf,
+    /// 焦点管理线程 stop 标志（kill 时置 true，线程 read 超时轮询后退出）。
+    focus_stop: Option<Arc<AtomicBool>>,
+    /// 焦点管理线程句柄（kill 时 join）。
+    focus_thread: Option<JoinHandle<()>>,
+    /// WM 替身就绪标志（connect + 握手 + 监听 + 初始 redirect 完成后置 true）。
+    /// detect 的 X11 路基线采集前等待此标志，确保 WM 替身自身的 X 连接落入
+    /// 基线（不被误判为 X11 客户端连接，见 detect.rs observe_transport）。
+    wm_ready: Arc<AtomicBool>,
+}
+
+impl X11Bridge {
+    /// 起一个独立 Xwayland（DESIGN.md 3.5 + 8.8 方案 B：fakehome socket + symlink）。
+    ///
+    /// - WAYLAND_DISPLAY=<proxy socket 名>（bridge 自身是 proxy seat 客户端）
+    /// - 无 -auth（无认证，DESIGN.md 8.3）
+    /// - -rootless + -listenfd（socket 实体由我们 bind，Xwayland 在此 fd 上 accept）
+    /// - -displayfd 回写 display 号
+    /// - -terminate 10（见下方注释：真实语义是 server reset 延迟退出；Xwayland
+    ///   上游 Wayland 连接断开自退是其内置行为，kill proxy seat 即触发）
+    /// - socket 实体放 socket_dir（0700），symlink /tmp/.X11-unix/X<N> 指向它
+    /// - 失败路径全部清理（socket 实体 / pipe / lock），幂等不残留
+    pub fn spawn(proxy: &ProxySeat, socket_dir: &Path) -> Result<X11Bridge> {
+        // 1. socket_dir：0700 归 neutron（DESIGN.md 8.8）。
+        std::fs::create_dir_all(socket_dir).map_err(|e| {
+            ProxyError::X11Bridge(format!(
+                "could not create socket dir {}: {e}",
+                socket_dir.display()
+            ))
+        })?;
+        std::fs::set_permissions(socket_dir, std::fs::Permissions::from_mode(0o700)).map_err(
+            |e| {
+                ProxyError::X11Bridge(format!(
+                    "could not restrict socket dir {}: {e}",
+                    socket_dir.display()
+                ))
+            },
+        )?;
+
+        // 2. 探测空闲 display 号（Xwayland -displayfd 自动分配可能撞号，
+        //    实测不传 :N 时回写 0 会撞 KWin XWayland，故显式探测 + 显式指定）。
+        let display_number = find_free_display_number()?;
+
+        // 3. bind socket 实体（Xwayland -listenfd 用；X 客户端经 symlink 连接）。
+        let socket_path = socket_dir.join(format!("X{display_number}"));
+        let _ = std::fs::remove_file(&socket_path); // 幂等：残留文件清理。
+        let listener = std::os::unix::net::UnixListener::bind(&socket_path).map_err(|e| {
+            ProxyError::X11Bridge(format!(
+                "could not bind X socket {}: {e}",
+                socket_path.display()
+            ))
+        })?;
+        // socket 权限 0700（DESIGN.md 8.8）。
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o700)).map_err(
+            |e| {
+                let _ = std::fs::remove_file(&socket_path);
+                ProxyError::X11Bridge(format!(
+                    "could not restrict X socket permissions: {e}"
+                ))
+            },
+        )?;
+
+        // 4. displayfd pipe：Xwayland 把 display 号写入 w，我们从 r 读。
+        let mut fds: [RawFd; 2] = [0; 2];
+        // SAFETY: fds 是合法两元素数组，libc::pipe 写回读/写端 fd。
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        if rc != 0 {
+            let _ = std::fs::remove_file(&socket_path);
+            return Err(ProxyError::X11Bridge(format!(
+                "displayfd pipe: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: pipe fd 所有权转移给 OwnedFd（drop 时自动 close）。
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        // 5. spawn Xwayland。
+        //    XDG_RUNTIME_DIR = proxy socket 的父目录：libwayland 解析
+        //    WAYLAND_DISPLAY（非绝对路径）时拼 XDG_RUNTIME_DIR/<name>。
+        let socket_path_tmp = proxy.socket_path();
+        let runtime_dir = socket_path_tmp.parent().ok_or_else(|| {
+            ProxyError::X11Bridge("proxy socket path has no parent dir".into())
+        })?;
+        let mut cmd = Command::new("Xwayland");
+        cmd.arg("-rootless")
+            .arg("-listenfd")
+            .arg(listener.as_fd().as_raw_fd().to_string())
+            .arg("-displayfd")
+            .arg(write_fd.as_fd().as_raw_fd().to_string())
+            .arg(format!(":{display_number}"))
+            .arg("-terminate")
+            .arg("10");
+        cmd.env("WAYLAND_DISPLAY", proxy.socket_name());
+        cmd.env("XDG_RUNTIME_DIR", runtime_dir);
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::inherit());
+        cmd.stderr(Stdio::inherit());
+        // fd 继承：Rust 1.102 无稳定 pass_fds，手动清/恢复 CLOEXEC——spawn 前
+        // 清除 FD_CLOEXEC（fork+exec 时继承给子进程），spawn 后恢复（防止本
+        // 进程内其他 fork 的子进程意外继承）。
+        let inherit_fds = [
+            listener.as_fd().as_raw_fd(),
+            write_fd.as_fd().as_raw_fd(),
+        ];
+        for fd in inherit_fds {
+            // SAFETY: fd 是本函数创建的合法 fd，fcntl 只清/设 FD_CLOEXEC 位。
+            unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+        }
+        let mut child = cmd.spawn().map_err(|e| {
+            for fd in inherit_fds {
+                // SAFETY: 同上，spawn 失败也要恢复 CLOEXEC。
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            }
+            let _ = std::fs::remove_file(&socket_path);
+            ProxyError::X11Bridge(format!("could not spawn Xwayland: {e}"))
+        })?;
+        for fd in inherit_fds {
+            // SAFETY: 同上，spawn 成功后恢复 CLOEXEC。
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+
+        // 6. 等 -displayfd 回写（轮询 + 子进程退出检测）。
+        // SAFETY: 读端 fd 合法，fcntl 只设 O_NONBLOCK 位。
+        let flags = unsafe { libc::fcntl(read_fd.as_fd().as_raw_fd(), libc::F_GETFL) };
+        if flags >= 0 {
+            unsafe { libc::fcntl(read_fd.as_fd().as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        }
+        let mut display: Option<u32> = None;
+        let deadline = Instant::now() + SPAWN_TIMEOUT;
+        while Instant::now() < deadline {
+            let mut buf = [0u8; 32];
+            // SAFETY: buf 合法，read 写入 buf；O_NONBLOCK 下未就绪返回 EAGAIN。
+            let n = unsafe { libc::read(read_fd.as_fd().as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                let text = String::from_utf8_lossy(&buf[..n as usize]);
+                display = text.trim().parse::<u32>().ok();
+                break;
+            } else if n == 0 {
+                // EOF：Xwayland 关闭了写端且没回写。
+                break;
+            }
+            // n < 0：EAGAIN（未就绪）继续等；其他错误也继续（轮询兜底）。
+            if let Ok(Some(status)) = child.try_wait() {
+                let _ = std::fs::remove_file(&socket_path);
+                return Err(ProxyError::X11Bridge(format!(
+                    "Xwayland exited before writing displayfd (status {status})"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let Some(display) = display else {
+            let _ = std::fs::remove_file(&socket_path);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ProxyError::X11Bridge(
+                "Xwayland did not write the display number within the timeout".into(),
+            ));
+        };
+
+        // 7. 回写号校验：Xwayland 换号了（理论不发生，显式指定 :N 时回写 = N）。
+        //    换号则 rename socket 实体 + lock/symlink 用回写号，保证一致。
+        let socket_path = if display == display_number {
+            socket_path
+        } else {
+            let new_path = socket_dir.join(format!("X{display}"));
+            if new_path.exists() {
+                let _ = std::fs::remove_file(&socket_path);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ProxyError::X11Bridge(format!(
+                    "Xwayland allocated display {display} but {} already exists",
+                    new_path.display()
+                )));
+            }
+            if std::fs::rename(&socket_path, &new_path).is_err() {
+                let _ = std::fs::remove_file(&socket_path);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ProxyError::X11Bridge(format!(
+                    "could not rename X socket to {} after displayfd reported {display}",
+                    new_path.display()
+                )));
+            }
+            new_path
+        };
+
+        // 8. lock 文件（/tmp/.X<N>-lock，写 pid 占位；Xwayland 自己创建与否
+        //    取决于版本，实测 rootless -listenfd 模式不创建，我们创建防冲突）。
+        //    注意：必须在 Xwayland 启动成功后创建——启动前创建会被 Xwayland
+        //    的 lock 冲突检查拒绝。
+        let lock_path = PathBuf::from(format!("/tmp/.X{display}-lock"));
+        let _ = std::fs::write(&lock_path, format!("{}", child.id()));
+
+        // 9. symlink（/tmp/.X11-unix/X<N> -> socket 实体）。
+        let symlink_path = Path::new(X11_UNIX_DIR).join(format!("X{display}"));
+        let _ = std::fs::remove_file(&symlink_path); // 幂等：残留 symlink 清理。
+        std::os::unix::fs::symlink(&socket_path, &symlink_path).map_err(|e| {
+            let _ = std::fs::remove_file(&lock_path);
+            let _ = std::fs::remove_file(&socket_path);
+            let _ = child.kill();
+            let _ = child.wait();
+            ProxyError::X11Bridge(format!(
+                "could not create symlink {}: {e}",
+                symlink_path.display()
+            ))
+        })?;
+
+        // 10. WM 替身线程（redirectDraw 管理 + 焦点管理，见模块头注释）。
+        //     线程内部轮询 connect X server socket（Xwayland 启动后 socket 才
+        //     可用），连上后握手 + 监听窗口事件 + 初始 redirect；就绪后置
+        //     wm_ready（detect 基线采集前等待，避免 WM 替身自身连接误判）。
+        let wm_ready = Arc::new(AtomicBool::new(false));
+        let (focus_stop, focus_thread) =
+            spawn_focus_manager(socket_path.clone(), wm_ready.clone());
+
+        Ok(Self {
+            child: Some(child),
+            display_number: display,
+            socket_path,
+            symlink_path,
+            lock_path,
+            focus_stop: Some(focus_stop),
+            focus_thread: Some(focus_thread),
+            wm_ready,
+        })
+    }
+
+    /// display 号（-displayfd 回写的 N）。
+    pub fn display_number(&self) -> u32 {
+        self.display_number
+    }
+
+    /// display 字符串（":N"；应用 env DISPLAY=:N）。
+    pub fn display(&self) -> String {
+        format!(":{}", self.display_number)
+    }
+
+    /// bridge X server 监听的 socket 实体路径（socket_dir/X<N>）。
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// bridge Xwayland 进程 pid（detect.rs 观测 /proc/<pid>/fd 用，
+    /// DESIGN.md 3.9 X11 路；进程已退出返回 0）。
+    pub fn pid(&self) -> u32 {
+        self.child.as_ref().map(|c| c.id()).unwrap_or(0)
+    }
+
+    /// WM 替身是否就绪（connect + 握手 + 监听 + 初始 redirect 完成）。
+    /// detect 的 X11 路基线采集前等待此标志（见 detect.rs）。
+    pub fn wm_ready(&self) -> bool {
+        self.wm_ready.load(Ordering::Acquire)
+    }
+
+    /// kill bridge 进程 + 清 socket/lock 文件（DESIGN.md 3.5，Wayland 场景
+    /// 清理用）。幂等：重复调用不 panic、不残留。
+    pub fn kill(&mut self) {
+        // 0. 先停焦点管理线程（stop 置 true + join；线程 read 超时轮询后退出，
+        //    避免 kill 后线程还连着已关闭的 X server）。
+        if let Some(stop) = self.focus_stop.take() {
+            stop.store(true, Ordering::Release);
+        }
+        if let Some(handle) = self.focus_thread.take() {
+            let _ = handle.join();
+        }
+        // 1. 进程：SIGTERM 优雅退出（Xwayland 会清理 Wayland 连接），
+        //    等最多 2s，仍存活则 SIGKILL 兜底，最后 wait 回收防 zombie。
+        if let Some(mut child) = self.child.take() {
+            // SAFETY: child.id() 是本 bridge 启动的进程 pid，SIGTERM 合法。
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                    Err(_) => break,
+                }
+            }
+            let _ = child.kill(); // SIGKILL 兜底（已退出则无害）。
+            let _ = child.wait(); // 回收（防 zombie）。
+        }
+        // 2. symlink（/tmp/.X11-unix/X<N>）。
+        let _ = std::fs::remove_file(&self.symlink_path);
+        // 3. socket 实体（socket_dir/X<N>）。
+        let _ = std::fs::remove_file(&self.socket_path);
+        // 4. lock（/tmp/.X<N>-lock）。
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
+/// 探测空闲 display 号：扫 /tmp/.X11-unix/X<N>（socket 实体）与 /tmp/.X<N>-lock
+/// （lock 文件），两者都不存在才算空闲。0/1 通常被 KWin XWayland 占用。
+fn find_free_display_number() -> Result<u32> {
+    for n in 2..=MAX_DISPLAY {
+        let socket = Path::new(X11_UNIX_DIR).join(format!("X{n}"));
+        let lock = PathBuf::from(format!("/tmp/.X{n}-lock"));
+        if !socket.exists() && !lock.exists() {
+            return Ok(n);
+        }
+    }
+    Err(ProxyError::X11Bridge(format!(
+        "no free display number in [2, {MAX_DISPLAY}]"
+    )))
+}
+
+// ------------------------------------------------------------------
+// 焦点管理线程实现（X 协议客户端，见模块头注释）
+// ------------------------------------------------------------------
+
+/// spawn「WM 替身」线程（redirectDraw 管理 + 焦点管理）：返回 (stop 标志, 线程句柄)。
+///
+/// 线程逻辑：轮询 connect X server socket（Xwayland 启动后 socket 才可用）→
+/// ConnectAttachment 握手 + 解析 setup 响应拿 root window → X_QueryExtension
+/// ("Composite") → 初始 RedirectSubwindows → 监听 root 的 SubstructureNotify：
+/// CreateNotify -> RedirectWindow、MapNotify -> XSetInputFocus。stop 置 true
+/// 后线程退出。
+fn spawn_focus_manager(
+    socket_path: PathBuf,
+    wm_ready: Arc<AtomicBool>,
+) -> (Arc<AtomicBool>, JoinHandle<()>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = stop.clone();
+    let wm_ready_clone = wm_ready.clone();
+    let handle = std::thread::Builder::new()
+        .name("automate-x11-wm".into())
+        .spawn(move || focus_manager_loop(&socket_path, stop_clone, wm_ready_clone))
+        .expect("could not start the x11 wm替身 thread");
+    (stop, handle)
+}
+
+/// 焦点 + redirectDraw 管理主循环（线程内，「WM 替身」）。任何一步失败都静默
+/// 退出（best-effort：失败时 X11 app 键盘注入退化为「需外部焦点设置」、窗口
+/// 不映射到 KWin 桌面，bridge 本身不受影响）。
+///
+/// 职责（rootless 模式的 WM 替身，见常量区注释）：
+/// 1. ConnectAttachment 握手 + 解析 root window；
+/// 2. X_QueryExtension("Composite") 拿扩展 major opcode；
+/// 3. 对 root 递归 RedirectSubwindows（处理已存在窗口）；
+/// 4. 监听 root 的 SubstructureNotify：
+///    - CreateNotify（新窗口）-> RedirectWindow（赶在 map 前设置 redirectDrawManual，
+///      Xwayland rootless 据此创建 toplevel surface）；
+///    - MapNotify -> XSetInputFocus（无 WM 时 X server 焦点默认 PointerRoot/None，
+///      X11 app 收不到键盘事件）。
+fn focus_manager_loop(
+    socket_path: &Path,
+    stop: Arc<AtomicBool>,
+    wm_ready: Arc<AtomicBool>,
+) {
+    // 1. 等 X server socket 可连接。
+    let mut stream = match wait_x_server(socket_path, &stop) {
+        Some(s) => s,
+        None => return,
+    };
+    // 2. ConnectAttachment 握手 + 解析 setup 响应拿 root window id。
+    let root = match x_handshake(&mut stream) {
+        Some(r) => r,
+        None => return,
+    };
+    // 3. X_QueryExtension("Composite") 拿扩展 major opcode（不存在则跳过
+    //    redirectDraw 管理，只保留焦点管理）。
+    let composite_opcode = x_query_extension(&mut stream, "Composite");
+    // 4. 监听 root 的 SubstructureNotify（X_ChangeWindowAttributes + CWEventMask）。
+    if x_change_window_attributes(&mut stream, root, SUBSTRUCTURE_NOTIFY_MASK).is_err() {
+        return;
+    }
+    // 5. 初始 redirect：对 root 递归 RedirectSubwindows（处理本线程启动前
+    //    已存在的窗口；bridge 场景 X server 刚启动通常无窗口，此步为兜底）。
+    if let Some(opcode) = composite_opcode {
+        let _ = x_composite_redirect(
+            &mut stream,
+            opcode,
+            COMPOSITE_REQ_REDIRECT_SUBWINDOWS,
+            root,
+        );
+    }
+    // 5.5 WM 替身就绪：connect + 握手 + 监听 + 初始 redirect 完成，WM 替身自身
+    //     的 X 连接已建立（bridge 侧 server accept inode 已存在）。detect 的
+    //     X11 路基线采集前等待此标志，确保该连接落入基线不被误判。
+    wm_ready.store(true, Ordering::Release);
+    // 6. 事件循环：CreateNotify -> redirect；MapNotify -> XSetInputFocus。
+    let mut buf = [0u8; 32];
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        match stream.read(&mut buf) {
+            Ok(n) if n >= 12 => {
+                // 事件格式：type(1) + detail(1) + sequence(2) + event(4) + window(4) + ...
+                let event_type = buf[0];
+                let window = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                if event_type == CREATE_NOTIFY {
+                    // 新窗口创建（root 的直接子窗口）：立即 redirect，赶在
+                    // X client 的 MapWindow 之前设置 redirectDrawManual，使
+                    // Xwayland 在窗口 realize 时创建 toplevel surface。
+                    // 竞态说明：X client 连续 burst（CreateWindow+MapWindow 无
+                    // 间隔）时本线程的 redirect 可能晚于 map（X server 单线程
+                    // 按入队顺序处理请求），此时 Xwayland 会补创建 surface 但
+                    // 渲染/pointer 链路可能不完整（实测结论，见 Phase 4 报告）。
+                    if window != 0 {
+                        if let Some(opcode) = composite_opcode {
+                            let _ = x_composite_redirect(
+                                &mut stream,
+                                opcode,
+                                COMPOSITE_REQ_REDIRECT_WINDOW,
+                                window,
+                            );
+                        }
+                    }
+                } else if event_type == MAP_NOTIFY {
+                    // 窗口 map：把键盘焦点给它（无 WM 时 X server 焦点默认
+                    // PointerRoot/None，X11 app 收不到键盘事件）。
+                    if window != 0 {
+                        let _ = x_set_input_focus(&mut stream, window);
+                    }
+                }
+                // 其他事件（DestroyNotify/UnmapNotify/错误响应等）忽略：
+                // XSetInputFocus 用 RevertToParent，窗口销毁时 X server 自动
+                // revert 焦点，无需额外处理。
+            }
+            Ok(_) => {} // 短读（< 12 bytes），忽略等下一轮。
+            Err(e) => {
+                // read 超时（WouldBlock）：回到循环顶检查 stop；
+                // 连接关闭/错误：X server 退出或 stop 后 shutdown，退出。
+                if e.kind() != std::io::ErrorKind::WouldBlock {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// 轮询 connect X server socket（Xwayland 启动后 socket 才可用）。
+/// 超时 / stop 置位 / 连接失败重试耗尽 -> None。
+fn wait_x_server(socket_path: &Path, stop: &AtomicBool) -> Option<UnixStream> {
+    let deadline = Instant::now() + FOCUS_CONNECT_TIMEOUT;
+    while Instant::now() < deadline {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        match UnixStream::connect(socket_path) {
+            Ok(stream) => {
+                let _ = stream.set_read_timeout(Some(FOCUS_READ_TIMEOUT));
+                return Some(stream);
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    None
+}
+
+/// X 协议握手：ConnectAttachment 请求（12 bytes）+ 读 setup 响应 + 解析
+/// root window id（xConnSetupPrefix.length -> ConnectionInfo -> roots[0].windowId）。
+fn x_handshake(stream: &mut UnixStream) -> Option<u32> {
+    // ConnectAttachment 请求（xConnClientPrefix，12 bytes，little-endian）：
+    // byteOrder(1) + pad(1) + majorVersion(u16) + minorVersion(u16)
+    // + nbytesAuthProto(u16) + nbytesAuthString(u16) + pad2(u16)。
+    // 无 auth（DESIGN.md 8.3：bridge 无认证）。
+    let req: [u8; 12] = [
+        X_BYTE_ORDER_LITTLE,
+        0, // pad
+        (X_PROTOCOL_MAJOR & 0xff) as u8,
+        (X_PROTOCOL_MAJOR >> 8) as u8,
+        (X_PROTOCOL_MINOR & 0xff) as u8,
+        (X_PROTOCOL_MINOR >> 8) as u8,
+        0,
+        0, // nbytesAuthProto = 0
+        0,
+        0, // nbytesAuthString = 0
+        0,
+        0, // pad2
+    ];
+    stream.write_all(&req).ok()?;
+    stream.flush().ok()?;
+
+    // 读 setup 响应：xConnSetupPrefix（8 bytes）+ ConnectionInfo（length*4 bytes）。
+    let mut prefix = [0u8; 8];
+    read_exact(stream, &mut prefix).ok()?;
+    if prefix[0] != 1 {
+        return None; // success != 1：握手失败（auth/协议版本等）。
+    }
+    let length = u16::from_le_bytes([prefix[6], prefix[7]]) as usize; // 1/4 单位
+    let mut info = vec![0u8; length * 4];
+    read_exact(stream, &mut info).ok()?;
+    parse_setup_root(&info)
+}
+
+/// 解析 ConnectionInfo（xConnSetup + vendor + formats + roots）拿 root window id。
+///
+/// 布局（X11/Xproto.h 权威定义）：
+/// - xConnSetup（32 bytes）：nbytesVendor @16、numRoots @20、numFormats @21
+/// - vendor 字符串（nbytesVendor bytes，pad 到 4 的倍数）
+/// - pixmap formats（numFormats * 8 bytes）
+/// - roots（numRoots * xWindowRoot）：xWindowRoot.windowId @0 = root window id
+fn parse_setup_root(info: &[u8]) -> Option<u32> {
+    if info.len() < 32 {
+        return None;
+    }
+    let nbytes_vendor = u16::from_le_bytes([info[16], info[17]]) as usize;
+    let num_formats = info[21] as usize;
+    let vendor_pad = (nbytes_vendor + 3) & !3;
+    let roots_offset = 32 + vendor_pad + num_formats * 8;
+    if info.len() < roots_offset + 4 {
+        return None;
+    }
+    // xWindowRoot.windowId（offset 0，little-endian u32）。
+    Some(u32::from_le_bytes([
+        info[roots_offset],
+        info[roots_offset + 1],
+        info[roots_offset + 2],
+        info[roots_offset + 3],
+    ]))
+}
+
+/// X_ChangeWindowAttributes（opcode 2）：给窗口设置事件掩码（等价 Xlib 的
+/// XSelectInput——Xlib 内部就是发 ChangeWindowAttributes + CWEventMask）。
+///
+/// 请求：opcode(1) + unused(1) + length(2) + window(4) + valueMask(4) + eventMask(4)
+fn x_change_window_attributes(
+    stream: &mut UnixStream,
+    window: u32,
+    event_mask: u32,
+) -> std::io::Result<()> {
+    let mut req = Vec::with_capacity(16);
+    req.push(X_CHANGE_WINDOW_ATTRIBUTES);
+    req.push(0); // unused
+    // X 协议 length = 请求总长 / 4（含开头 4 bytes 的 opcode+unused+length，
+    // 与 Xlib _XGetRequest 的 length = len/4 一致；X server 按 length*4 读
+    // 请求边界，填错会读错位导致后续请求解析错乱 BadLength）。
+    req.extend_from_slice(&4u16.to_le_bytes()); // length = 16/4 = 4
+    req.extend_from_slice(&window.to_le_bytes());
+    req.extend_from_slice(&CW_EVENT_MASK.to_le_bytes());
+    req.extend_from_slice(&event_mask.to_le_bytes());
+    stream.write_all(&req)?;
+    stream.flush()
+}
+
+/// X_SetInputFocus（opcode 42）：把键盘焦点设到 window（RevertToParent）。
+///
+/// 请求：opcode(1) + unused(1) + length(2) + focus(4) + revertTo(4) + time(4)
+fn x_set_input_focus(stream: &mut UnixStream, window: u32) -> std::io::Result<()> {
+    let mut req = Vec::with_capacity(16);
+    req.push(X_SET_INPUT_FOCUS);
+    req.push(0); // unused
+    req.extend_from_slice(&4u16.to_le_bytes()); // length = 16/4 = 4
+    req.extend_from_slice(&window.to_le_bytes());
+    req.extend_from_slice(&REVERT_TO_PARENT.to_le_bytes());
+    req.extend_from_slice(&CURRENT_TIME.to_le_bytes());
+    stream.write_all(&req)?;
+    stream.flush()
+}
+
+/// X_QueryExtension（opcode 98）：查询扩展是否存在 + major opcode。
+///
+/// 请求：opcode(1) + pad(1) + length(2) + nbytes(2) + pad(2) + name[nbytes, pad4]
+/// 响应（32 bytes）：type(1)=1 + ... + present(@8) + major_opcode(@9) + ...
+/// 扩展不存在 / present=0 / 读失败 -> None。
+fn x_query_extension(stream: &mut UnixStream, name: &str) -> Option<u8> {
+    let name_bytes = name.as_bytes();
+    let name_pad = (name_bytes.len() + 3) & !3; // name pad 到 4 的倍数
+    // X 协议 length = 请求总长 / 4（含开头 4 bytes）：(8 + name_pad) / 4。
+    let length = ((8 + name_pad) / 4) as u16;
+    let mut req = Vec::with_capacity(8 + name_pad);
+    req.push(X_QUERY_EXTENSION);
+    req.push(0); // pad
+    req.extend_from_slice(&length.to_le_bytes());
+    req.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+    req.push(0); // pad1
+    req.push(0); // pad2
+    req.extend_from_slice(name_bytes);
+    req.resize(8 + name_pad, 0); // name 后的 pad
+    stream.write_all(&req).ok()?;
+    stream.flush().ok()?;
+
+    let mut resp = [0u8; 32];
+    read_exact(stream, &mut resp).ok()?;
+    if resp[0] != 1 {
+        return None; // type != X_Reply（错误响应等）。
+    }
+    if resp[8] == 0 {
+        return None; // present = 0：扩展不存在。
+    }
+    Some(resp[9]) // major_opcode。
+}
+
+/// Composite 扩展请求：X_CompositeRedirectWindow（1）/ X_CompositeRedirectSubwindows（2）。
+///
+/// 设置目标窗口（或递归子窗口）的 redirectDraw 为 RedirectDrawManual，使
+/// Xwayland rootless 在窗口 realize 时创建 toplevel surface。
+///
+/// 请求：opcode(1) + compositeReqType(1) + length(2) + window(4) + update(1) + pad(3)
+fn x_composite_redirect(
+    stream: &mut UnixStream,
+    major_opcode: u8,
+    composite_req: u8,
+    window: u32,
+) -> std::io::Result<()> {
+    let mut req = Vec::with_capacity(12);
+    req.push(major_opcode); // 扩展 major opcode
+    req.push(composite_req); // 扩展内请求序号
+    req.extend_from_slice(&3u16.to_le_bytes()); // length = 12/4 = 3
+    req.extend_from_slice(&window.to_le_bytes());
+    req.push(COMPOSITE_REDIRECT_MANUAL); // update = Manual
+    req.push(0); // pad1
+    req.extend_from_slice(&0u16.to_le_bytes()); // pad2
+    stream.write_all(&req)?;
+    stream.flush()
+}
+
+/// 读满 n 字节（循环 read；read 超时返回 Err，由调用方处理）。
+fn read_exact(stream: &mut UnixStream, buf: &mut [u8]) -> std::io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof")),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+impl Drop for X11Bridge {
+    fn drop(&mut self) {
+        // 防御性清理：调用方漏 kill 时（如 Option<X11Bridge> 被 drop）不残留
+        // 进程 / symlink / socket / lock。kill 幂等，重复调用安全。
+        self.kill();
+    }
+}

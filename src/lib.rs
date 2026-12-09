@@ -16,3 +16,7 @@ pub mod proxy;
 // 新模块，与旧 src/record.rs（M/B-K 格式，smithay 编排回退保险）并存；
 // migrate-control 阶段（Phase 5）main.rs 改接 proxy 编排时再统一。
 pub mod recording;
+
+// Phase 4：transport 动态观测（DESIGN.md 3.9，双路全开 + 运行后观测 + 延迟
+// 再确认 + 不对称清理）。集成层模块，可引用 proxy / consts。
+pub mod detect;
