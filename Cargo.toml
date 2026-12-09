@@ -1,0 +1,28 @@
+[package]
+name = "automate"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+members = ["test-client"]
+
+[dependencies]
+winit = "0.30"
+# smithay 0.7：嵌套 compositor。backend_winit 提供 winit 窗口后端（含 EGL/GlesRenderer），
+# wayland_frontend 提供协议状态机（xdg-shell/seat/selection/dmabuf 等），desktop 提供表面树。
+smithay = { version = "0.7", default-features = false, features = [
+    "wayland_frontend",
+    "desktop",
+    "backend_winit",
+    "renderer_gl",
+    "xwayland",
+    # anvil 的 egl 特性同款组合：系统 libwayland + EGL 导入（bind_wl_display/ImportEgl 需要）。
+    "backend_egl",
+    "use_system_lib",
+] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+bitflags = "2"
+# M2：bwrap launcher 的 prctl/waitid/getuid + clicker DSL 的键名解析。
+libc = "0.2"
+kwin-mouse-loc = { version = "0.0.4", features = ["keyboard"] }
