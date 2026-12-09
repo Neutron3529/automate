@@ -1,0 +1,387 @@
+//! mod.rs —— ProxySeat：私有 Wayland socket 入口（见 DESIGN.md 3.1）。
+//!
+//! proxy 创建私有 Wayland socket（proxy seat），目标应用连入它；proxy 对应用
+//! 扮演 compositor（`wayland_backend::server` 面），对真实 KWin 扮演客户端
+//! （`wayland_backend::client` 面）。每条 app 连接独立一个 `AppConn`（双
+//! backend 转发器），`on_new_connection` 回调暴露对端真实 pid（SO_PEERCRED）。
+//!
+//! 复用边界：本模块只依赖 wayland-client/wayland-backend/wayland-protocols/
+//! libc/thiserror/smallvec（见 DESIGN.md 2），不引用 automate 专属类型。
+
+mod capture;
+mod conn;
+mod input;
+mod interfaces;
+mod types;
+
+pub mod x11_bridge;
+
+pub use conn::AppConn;
+pub use interfaces::InterfacePolicy;
+pub use types::{
+    AppId, CapturedFrame, KeyCombo, ModMask, ProxyError, Result, SurfaceId, TapSink,
+    TappedEvent, Transport,
+};
+
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// seat 启动配置（见 DESIGN.md 3.1）。所有路径/名称默认动态获取，调用方可覆盖。
+pub struct SeatConfig {
+    /// 私有 WAYLAND_DISPLAY 名（如 "automate-seat"）。缺省动态生成（含 pid/随机后缀避免冲突）。
+    pub socket_name: Option<String>,
+    /// socket 所在目录。缺省读 XDG_RUNTIME_DIR；回退 /me/fakehome。
+    pub runtime_dir: Option<PathBuf>,
+    /// 上游真实 KWin 的 WAYLAND_DISPLAY。缺省继承当前进程 env（wayland-1）。
+    pub upstream_display: Option<String>,
+    /// 接口 allow/deny 策略。缺省用 default_policy()（deny 特权 global，见 3.3）。
+    pub interface_policy: InterfacePolicy,
+}
+
+/// listener 线程共享的内部状态（ProxySeat::spawn_accept_loop 构造）。
+struct SeatHandle {
+    #[allow(dead_code)]
+    socket_name: String,
+    upstream_socket: PathBuf,
+    apps: Arc<Mutex<Vec<Arc<AppConn>>>>,
+    callbacks: Arc<Mutex<Vec<Box<dyn Fn(u32, AppId) + Send + Sync>>>>,
+    stopping: Arc<AtomicBool>,
+    next_app_id: Arc<AtomicU64>,
+    policy: InterfacePolicy,
+}
+
+impl Default for SeatConfig {
+    fn default() -> Self {
+        Self {
+            socket_name: None,
+            runtime_dir: None,
+            upstream_display: None,
+            interface_policy: InterfacePolicy::default_policy(),
+        }
+    }
+}
+
+/// 私有 Wayland 代理 seat（见 DESIGN.md 3.1）。
+///
+/// 内部 `Arc<Inner>`，线程安全：listener 线程 accept 每条新连接 → 建一个
+/// `AppConn`（双 backend 转发器）→ 触发所有 `on_new_connection` 回调。
+pub struct ProxySeat {
+    inner: Arc<Inner>,
+}
+
+/// ProxySeat 的共享内部状态。
+struct Inner {
+    socket_name: String,
+    socket_path: PathBuf,
+    upstream_socket: PathBuf,
+    /// 已连接的应用（per-app-connection 模型：每条连接一个 AppConn）。
+    apps: Arc<Mutex<Vec<Arc<AppConn>>>>,
+    /// 「新连接」回调（可多次注册；listener 线程持锁遍历调用，回调应轻量）。
+    callbacks: Arc<Mutex<Vec<Box<dyn Fn(u32, AppId) + Send + Sync>>>>,
+    /// shutdown 标志：listener 线程与转发线程都检查它。
+    stopping: Arc<AtomicBool>,
+    /// accept 线程句柄（shutdown 时 join）。
+    accept_thread: Mutex<Option<JoinHandle<()>>>,
+    /// AppId 自增分配（Arc 共享给 listener 线程）。
+    next_app_id: Arc<AtomicU64>,
+    /// 接口策略（每条连接 setup 时注入）。
+    policy: InterfacePolicy,
+}
+
+impl ProxySeat {
+    /// 绑定私有 socket、启动 upstream 到真实 KWin 的连接、spawn listener 线程。
+    pub fn start(cfg: SeatConfig) -> Result<ProxySeat> {
+        // socket 所在目录：XDG_RUNTIME_DIR 优先，回退 /me/fakehome。
+        let runtime_dir = cfg.runtime_dir.clone().or_else(|| {
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| Some(PathBuf::from("/me/fakehome")))
+        });
+        let runtime_dir = runtime_dir.ok_or_else(|| {
+            ProxyError::Socket("no runtime dir (XDG_RUNTIME_DIR unset and no fallback)".into())
+        })?;
+
+        // upstream（真实 KWin）socket：继承 WAYLAND_DISPLAY 或调用方覆盖。
+        let upstream_display = cfg.upstream_display.clone().or_else(|| {
+            std::env::var("WAYLAND_DISPLAY").ok().filter(|v| !v.is_empty())
+        });
+        let Some(upstream_display) = upstream_display else {
+            return Err(ProxyError::Socket(
+                "no upstream WAYLAND_DISPLAY (run inside a Wayland session or set it explicitly)"
+                    .into(),
+            ));
+        };
+        let upstream_socket = if upstream_display.starts_with('/') {
+            PathBuf::from(&upstream_display)
+        } else {
+            runtime_dir.join(&upstream_display)
+        };
+        if !upstream_socket.exists() {
+            return Err(ProxyError::Socket(format!(
+                "upstream wayland socket does not exist: {}",
+                upstream_socket.display()
+            )));
+        }
+
+        // 私有 socket 名：动态生成（pid + 随机后缀，避免冲突）。
+        let socket_name = cfg.socket_name.clone().unwrap_or_else(|| {
+            let rand: u32 = {
+                // 轻量随机：时间戳低位 + pid 异或（无需 uuid crate，够用）。
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u32)
+                    .unwrap_or(0);
+                nanos ^ (std::process::id() << 8)
+            };
+            format!("automate-seat-{}-{:x}", std::process::id(), rand)
+        });
+        let socket_path = runtime_dir.join(&socket_name);
+        let _ = std::fs::remove_file(&socket_path);
+
+        // 绑定私有 socket（0600，仅本用户可连）。
+        let listener = std::os::unix::net::UnixListener::bind(&socket_path).map_err(|e| {
+            ProxyError::Socket(format!("could not bind the seat socket: {e}"))
+        })?;
+        // SAFETY: set_permissions 只改本 socket 文件权限；失败则清理并报错。
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |e| {
+                let _ = std::fs::remove_file(&socket_path);
+                ProxyError::Socket(format!("could not restrict socket permissions: {e}"))
+            },
+        )?;
+        if let Err(e) = listener.set_nonblocking(true) {
+            let _ = std::fs::remove_file(&socket_path);
+            return Err(ProxyError::Socket(format!(
+                "could not make seat socket nonblocking: {e}"
+            )));
+        }
+
+        let seat = ProxySeat {
+            inner: Arc::new(Inner {
+                socket_name,
+                socket_path,
+                upstream_socket,
+                apps: Arc::new(Mutex::new(Vec::new())),
+                callbacks: Arc::new(Mutex::new(Vec::new())),
+                stopping: Arc::new(AtomicBool::new(false)),
+                accept_thread: Mutex::new(None),
+                next_app_id: Arc::new(AtomicU64::new(1)),
+                policy: cfg.interface_policy,
+            }),
+        };
+        seat.spawn_accept_loop(listener);
+        Ok(seat)
+    }
+
+    /// 私有 socket 的 WAYLAND_DISPLAY 名（应用必须设这个值连入）。
+    pub fn socket_name(&self) -> &str {
+        &self.inner.socket_name
+    }
+
+    /// 私有 socket 的文件路径。
+    pub fn socket_path(&self) -> PathBuf {
+        self.inner.socket_path.clone()
+    }
+
+    /// 当前已连接的应用列表（app 连入 proxy seat 后登记）。
+    pub fn connected_apps(&self) -> Vec<AppId> {
+        self.inner
+            .apps
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|app| app.app_id())
+            .collect()
+    }
+
+    /// 按 AppId 取连接句柄（集成层 seat.rs / smoke 用；DESIGN.md 3.1 的
+    /// connected_apps 只给 id，注入/ capture 需要句柄，故补此扩展方法）。
+    pub fn app(&self, id: AppId) -> Option<Arc<AppConn>> {
+        self.inner
+            .apps
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|app| app.app_id() == id)
+            .cloned()
+    }
+
+    /// 注册「新连接」回调：应用（或 bridge）连入 proxy seat 时触发。
+    ///
+    /// 回调参数 = 对端真实 pid（SO_PEERCRED，见 DESIGN.md 7.2）+ 新建的 AppId。
+    /// transport 动态观测（detect.rs）靠它拿对端真实 pid。可多次注册（内部 Vec）。
+    pub fn on_new_connection(
+        &self,
+        cb: Box<dyn Fn(u32 /*peer_pid*/, AppId) + Send + Sync>,
+    ) {
+        self.inner.callbacks.lock().unwrap().push(cb);
+    }
+
+    /// 关闭 seat：断开所有 app 连接、停 listener、清 socket 文件。幂等。
+    pub fn shutdown(&self) {
+        let dbg = std::env::var("AUTOMATE_PROXY_DEBUG").is_ok();
+        if dbg {
+            eprintln!("automate seat: shutdown begin");
+        }
+        self.inner.stopping.store(true, Ordering::Release);
+        // 先删 socket 文件（幂等：重复删 NotFound 忽略）。
+        let _ = std::fs::remove_file(&self.inner.socket_path);
+
+        // 唤醒并关闭当前所有代理连接（先于 join accept 线程，避免它在
+        // in-flight accept 期间还持有连接）。
+        self.close_active_connections();
+        if dbg {
+            eprintln!("automate seat: shutdown connections closed, joining accept");
+        }
+        if let Some(handle) = self.inner.accept_thread.lock().unwrap().take() {
+            join_thread(handle, "accept");
+        }
+        // accept 线程已退出，不会再有新连接出现。
+        self.close_active_connections();
+        if dbg {
+            eprintln!("automate seat: shutdown joining proxy threads");
+        }
+        let handles = std::mem::take(&mut *self.inner.apps.lock().unwrap());
+        for app in &handles {
+            app.join_thread();
+        }
+        self.inner.apps.lock().unwrap().clear();
+        if dbg {
+            eprintln!("automate seat: shutdown done");
+        }
+    }
+
+    /// spawn listener 线程：accept 新连接 -> SO_PEERCRED -> upstream 连接 -> AppConn -> 回调。
+    fn spawn_accept_loop(&self, listener: std::os::unix::net::UnixListener) {
+        let seat = Arc::new(SeatHandle {
+            socket_name: self.inner.socket_name.clone(),
+            upstream_socket: self.inner.upstream_socket.clone(),
+            apps: self.inner.apps.clone(),
+            callbacks: self.inner.callbacks.clone(),
+            stopping: self.inner.stopping.clone(),
+            next_app_id: self.inner.next_app_id.clone(),
+            policy: self.inner.policy.clone(),
+        });
+        let seat_ref = seat.clone();
+        let handle = std::thread::Builder::new()
+            .name("automate-seat-accept".into())
+            .spawn(move || {
+                listener_loop(&listener, &seat_ref);
+            })
+            .expect("could not start the seat accept loop");
+        *self.inner.accept_thread.lock().unwrap() = Some(handle);
+    }
+
+    fn close_active_connections(&self) {
+        let apps = self.inner.apps.lock().unwrap().clone();
+        for app in apps {
+            app.close();
+        }
+    }
+}
+
+impl Drop for ProxySeat {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// accept 循环：非阻塞 accept + 轮询；每条连接建 AppConn 并触发回调。
+fn listener_loop(listener: &std::os::unix::net::UnixListener, seat: &SeatHandle) {
+    while !seat.stopping.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                // SO_PEERCRED：对端真实 pid（与 bwrap spawn 链无关，DESIGN.md 7.2）。
+                let peer_pid = match peer_pid(&stream) {
+                    Ok(pid) => pid,
+                    Err(e) => {
+                        eprintln!("automate seat: rejected connection: {e}");
+                        continue;
+                    }
+                };
+                // 每条 app 连接独立连一条 upstream（真实 KWin）。
+                let upstream =
+                    match std::os::unix::net::UnixStream::connect(&seat.upstream_socket) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("automate seat: cannot reach compositor: {e}");
+                            continue;
+                        }
+                    };
+                let app_id = seat.next_app_id.fetch_add(1, Ordering::Relaxed);
+                match AppConn::new(
+                    stream,
+                    upstream,
+                    app_id,
+                    peer_pid,
+                    seat.policy.clone(),
+                    seat.stopping.clone(),
+                ) {
+                    Ok(app) => {
+                        seat.apps.lock().unwrap().push(Arc::new(app));
+                        // 触发所有 on_new_connection 回调。回调应轻量（文档约定），
+                        // 持锁遍历调用：回调里不应再调 seat 方法（会死锁）。
+                        let callbacks = seat.callbacks.lock().unwrap();
+                        for cb in callbacks.iter() {
+                            cb(peer_pid, app_id);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("automate seat: proxy setup failed: {e}");
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                eprintln!("automate seat: accept failed: {e}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+/// 内核认证的对端 pid（getsockopt(SOL_SOCKET, SO_PEERCRED)）。
+fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Result<u32> {
+    // SAFETY: libc::ucred 是普通 C 输出结构，全零初始化在 getsockopt 覆写前合法。
+    let mut ucred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: stream fd 存活，ucred 可写且大小正确，len 指向其初始化大小。
+    let ret = unsafe {
+        libc::getsockopt(
+            stream.as_fd().as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut ucred as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if ret != 0 {
+        return Err(ProxyError::Socket(format!(
+            "could not read SO_PEERCRED: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    if len as usize != std::mem::size_of::<libc::ucred>() || ucred.pid <= 0 {
+        return Err(ProxyError::Socket(
+            "SO_PEERCRED returned invalid credentials".to_string(),
+        ));
+    }
+    Ok(ucred.pid as u32)
+}
+
+fn join_thread(handle: JoinHandle<()>, kind: &str) {
+    if handle.thread().id() == std::thread::current().id() {
+        return;
+    }
+    if handle.join().is_err() {
+        eprintln!("automate seat: {kind} thread panicked during shutdown");
+    }
+}

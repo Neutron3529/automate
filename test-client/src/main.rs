@@ -79,6 +79,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let surface = compositor.create_surface(&qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
 
+    // xdg-shell：窗口创建后必须做一次 initial commit（不带 buffer），
+    // compositor 收到 toplevel commit 后才发送 configure（KWin 严格等
+    // commit；smithay 嵌套下旧代码靠提前 draw 充当 initial commit，但那
+    // 违反 buffer-before-configure 规则）。首次绘制由 configure handler 驱动。
+    window.commit();
+
     let mut app = App {
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
@@ -97,8 +103,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         loop_signal: event_loop.get_signal(),
     };
 
-    app.draw(&qh);
-
+    // 注意：xdg-shell 协议要求「第一次 configure 事件之前不得 attach buffer」。
+    // 这里不再提前 draw（旧代码在 event_loop 启动前画一帧，KWin 严格检查会
+    // 报 "attached a buffer before configure event" 并杀连接；smithay 嵌套
+    // compositor 宽容所以之前没暴露）。首次绘制由 configure handler 驱动，
+    // 后续由 frame callback 持续动画。
     event_loop.run(None, &mut app, |_| {})?;
     Ok(())
 }

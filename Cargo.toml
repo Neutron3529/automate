@@ -26,3 +26,10 @@ bitflags = "2"
 # M2：bwrap launcher 的 prctl/waitid/getuid + clicker DSL 的键名解析。
 libc = "0.2"
 kwin-mouse-loc = { version = "0.0.4", features = ["keyboard"] }
+# Phase 2：proxy MITM 模块依赖（复用边界：只 wayland-* / libc / thiserror / smallvec，
+# 不引用 smithay re-export，保证 proxy 模块日后可整体提取为独立 crate，见 DESIGN.md 2）。
+wayland-client = "0.31"
+wayland-backend = "0.3"
+wayland-protocols = { version = "0.32", features = ["client"] }
+thiserror = "2"
+smallvec = "1"
