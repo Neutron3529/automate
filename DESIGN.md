@@ -772,6 +772,27 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 
 **远期**：rootless -wm client 方案解坑后回归 rootless（per-window surface，窗口语义更自然），届时 -geometry/-dpi 可随 rootless 语义调整。
 
+### 8.11 X11 relay 方案调研（主人想法，2026-12-11，原型验证）
+
+**主人想法**：automate **不启动 Xwayland**，只转发 X11 协议到外部 Xwayland——最开始不启动 wayland/xwayland，先接收程序指令；程序宣称自己是 X11 程序（连 automate 监听的 X socket）时转发 X11 协议到外部 Xwayland；宣称是 Wayland 程序时转发 Wayland 协议。
+
+**Wayland 路现状（天然满足延迟）**：现有 proxy 路已是「程序连入 proxy seat 时才连 upstream KWin」（conn.rs 的 upstream_stream 在 AppConn 建立时创建），ProxySeat::start 只检查 upstream socket 存在不立即连接——延迟启动天然成立，无需改。
+
+**X11 路原型**（`src/bin/x11_relay.rs`，2026-12-11）：
+- 监听 abstract X socket（`@/tmp/.X11-unix/X<N>`；Rust std 的 UnixListener::bind 拒绝 interior null byte 不支持 abstract，用 libc 直接 bind + `from_raw_fd` 包装）；
+- 程序经 `DISPLAY=:N` 连入（Xlib 文件 socket 不存在时 fallback abstract socket，实测 KWin Xwayland 用 abstract `@/tmp/.X11-unix/X0` 且沙箱可连）；
+- 握手 MITM：消费程序的 Xconnect 请求（不转发），relay 自己构造带 cookie 的 Xconnect 连上游 Xwayland，把上游 ConnectionSetup 响应转回程序；之后 A<->B 字节透明代理（X11 协议主体纯转发）；
+- 验证结果：**转发机制工作**（程序连接被 relay 消费、上游响应可达可解析）；但 KWin Xwayland 带 `-auth` 认证，拒绝 relay 的授权字段（上游 reason = "Authorization required, but no authorization protocol specified"）——授权字段格式 / cookie 来源待调试（XAUTHORITY 文件格式非标准，常规解析对不上 display/name/data 字段边界）；**窗口显示截图验证被认证阻塞，未做成**。
+
+**结论**：
+- 架构方向**可行**：转发机制验证通过；Wayland 路天然延迟；X11 路握手 MITM 框架已实现（消费程序 Xconnect + 发带 cookie Xconnect + 转 ConnectionSetup + 字节透明代理）。
+- 收益：避开 rootless/rootful 的 WM/redirect/geometry 坑（KWin Xwayland 自带 WM、正常屏幕尺寸/DPI）；延迟启动省开销；「程序连哪个 socket」即「宣称类型」，判定自然可靠（WAYLAND_DISPLAY vs DISPLAY 环境变量决定）。
+- 代价 / 风险：
+  1. X11 路 MITM 能力（注入/录制/capture）在纯字节转发下**不保留**——relay 不解析 X 协议主体，需另设计（如 relay 做最小 X 协议解析 MITM，或保留独立注入通道）；
+  2. 转发到**有认证** Xwayland（KWin 的）需认证握手处理：授权字段格式调试 + cookie 来源（XAUTHORITY 解析非标准格式难题）；
+  3. 「automate 不启动 xwayland」要求 Xwayland **外部提供**：无认证 Xwayland 需主人/系统启动；KWin Xwayland 有认证（拒绝 relay 授权字段）。
+- 建议：X11 路 relay 方案若要落地，先解决认证（无认证 Xwayland 外部提供 / 或调试授权字段格式 + 正确读 cookie）；否则保留现有 bridge Xwayland rootful 方案（已验证可用，见 8.10）作为 X11 路。Wayland 路现状已满足延迟转发，无需改。
+
 ---
 
 ## 9. 待确认项（实施中落实）
