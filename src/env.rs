@@ -26,13 +26,9 @@ fn env_force(key: &str, value: &str) {
 
 /// A 类：gaming 基础环境变量（参考 gaming/src/main.rs 清单，已定义不覆盖）。
 ///
-/// `gaming_env=false`（默认 plain env，主人实测 gaming env 套会让 PvZ 起不来/没声音）
-/// 时跳过整个 A 类注入。
-pub fn inject_gaming_defaults(args: &[OsString], gaming_env: bool) {
-    if !gaming_env {
-        tracing::info!("gaming env skipped (plain env default; gaming_env=true 注入 A 类)");
-        return;
-    }
+/// gaming env 默认注入（env_if_unset 语义：已定义不覆盖，用户直接设 env 即可覆盖默认值）。
+/// 旧注释「gaming 套会让 PvZ 起不来/没声音」实为旧版 automate proxy BUG，gaming 本身正常（主人澄清）。
+pub fn inject_gaming_defaults(args: &[OsString]) {
     tracing::debug!("inject gaming A-class env, target {:?}", args.first());
     // GPU 决策 = NVIDIA（M0 实锤 EGL 落 RTX 5090）：PRIME offload 三件套。
     env_if_unset("__NV_PRIME_RENDER_OFFLOAD", "1");

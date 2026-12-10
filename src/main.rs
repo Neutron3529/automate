@@ -66,7 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("启动 proxy seat（双路全开 MITM）并在 bwrap 沙箱中运行 <command>。");
         println!("  --record <path>  从启动起录制人手输入（等价 rec arm，JSON 落盘）");
         println!("环境变量 RUST_LOG 可调节日志（默认 warn,automate=info）。");
-        println!("AUTOMATE_GAMING_ENV=1 opt-in 注入 gaming A 类环境变量（默认 plain env）。");
+        println!("gaming A 类环境变量默认注入（env_if_unset，用户直接设 env 可覆盖）。");
         return Ok(());
     }
 
@@ -98,9 +98,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let loop_signal = event_loop.get_signal();
 
     // AutomateSeat::new（双路全开：proxy seat + bridge；bridge 失败降级仅 Wayland 路）。
-    // gaming_env：AUTOMATE_GAMING_ENV=1 opt-in（默认 plain env，主人实测 gaming 套
-    // 会让 PvZ 起不来/没声音）。
-    let gaming_env = std::env::var_os("AUTOMATE_GAMING_ENV").is_some();
+    // gaming env 默认注入（env_if_unset 语义：用户直接设 env 可覆盖默认值）。
+    // 旧注释「gaming 套会让 PvZ 起不来」实为旧版 automate proxy BUG（主人澄清），开关已删。
     let seat = AutomateSeat::new(SeatConfig {
         proxy: ProxySeatConfig::default(),
         loop_signal,
@@ -115,7 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             program,
             args,
         },
-        LaunchOpts { record_path, gaming_env },
+        LaunchOpts { record_path },
     )?;
 
     // 录制器：launch 时 record_path 存在已建好 + arm + attach；否则建空 Recorder

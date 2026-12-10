@@ -314,7 +314,6 @@ impl AutomateSeat {
 pub struct LaunchCmd { pub program: OsString, pub args: Vec<OsString> }
 pub struct LaunchOpts {
     pub record_path: Option<PathBuf>,    // --record：launch 即开始录制（等价 rec arm）
-    pub gaming_env: bool,                // 是否注入 gaming A 类默认（默认 false = plain env）
     // 注：无 transport 字段——双路全开不需要预先指定 transport（主人裁定）
 }
 
@@ -385,8 +384,8 @@ fn env_force(key: &str, value: &str);
 ///   PROTON_USE_WOW64=1
 ///   PROTON_USE_NTSYNC=1
 ///   PROTON_NO_WM_DECORATION=1
-/// 注：opts.gaming_env=false（默认 plain env）时跳过整个 A 类注入。
-pub fn inject_gaming_defaults(args: &[OsString], gaming_env: bool);
+/// 注：gaming env 默认注入（env_if_unset 语义：用户直接设 env 可覆盖默认值）。
+pub fn inject_gaming_defaults(args: &[OsString]);
 
 /// B 类：强制路由（双路全开，WAYLAND_DISPLAY + DISPLAY 都设）：
 ///   WAYLAND_DISPLAY=<proxy socket 名>
@@ -542,7 +541,6 @@ pub fn spawn_target(
     loop_signal: LoopSignal,
     wayland_display: &str,      // proxy socket 名
     xdisplay: u32,              // bridge display 号
-    gaming_env: bool,
 ) -> std::io::Result<u32>;
 ```
 
@@ -603,7 +601,7 @@ main
       → ProxySeat::start（bind proxy socket，spawn listener，连 upstream KWin）
       → X11Bridge::spawn（独立 Xwayland，WAYLAND_DISPLAY=proxy socket，无 -auth，socket 见 8.8）
   → seat.launch(LaunchCmd, LaunchOpts)
-      → env::inject_gaming_defaults（A 类，gaming_env 控制）
+      → env::inject_gaming_defaults（A 类，默认注入）
       → env::route_display（B 类：WAYLAND_DISPLAY + DISPLAY + HOME）
       → launcher::spawn_target（bwrap，返回 bwrap pid B1）
       → detect::observe_transport(B1, proxy, bridge, 5s)   [独立线程]

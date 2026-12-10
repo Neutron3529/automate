@@ -2,7 +2,7 @@
 //!
 //! Phase 5（migrate-control）改动（DESIGN.md 3.12）：
 //! - spawn_target 签名按 §3.12：wayland_display（proxy socket 名）+ xdisplay（bridge
-//!   display 号）+ gaming_env（是否注入 A 类）；返回值仍是 bwrap 主进程 pid（detect
+//!   display 号）；返回值仍是 bwrap 主进程 pid（detect
 //!   进程树穿透的根）。
 //! - 环境变量注入逻辑**委托 env.rs**（inject_gaming_defaults + route_display），本文件
 //!   只调用，不自己做 env 注入（A/B 类语义集中在 env.rs，方便日改）。
@@ -63,9 +63,8 @@ pub fn drain_orphaned_descendants() {
 /// - xdisplay：bridge X server 的 display 号（B 类路由，子进程 DISPLAY=:N）；
 ///   bridge 缺失（降级仅 Wayland 路）时传 0，DISPLAY=:0 直连真实 X（X11 路失效，
 ///   符合 DESIGN.md 5「bridge 起不来则 X11 应用无法走」的降级语义）。
-/// - gaming_env：是否注入 A 类 gaming 默认（false = plain env，主人实测默认）。
 ///
-/// env 注入委托 env.rs：A 类 inject_gaming_defaults（gaming_env 控制）+ B 类
+/// env 注入委托 env.rs：A 类 inject_gaming_defaults（默认注入）+ B 类
 /// route_display（WAYLAND_DISPLAY + DISPLAY + HOME 强制路由）。env.rs 用 set_var
 /// 改进程 env，子进程 spawn 时继承（env.rs 注释的单线程假设见 DESIGN.md 3.8）。
 ///
@@ -75,7 +74,6 @@ pub fn spawn_target(
     loop_signal: smithay::reexports::calloop::LoopSignal,
     wayland_display: &str,
     xdisplay: u32,
-    gaming_env: bool,
 ) -> std::io::Result<u32> {
     // 必须在 spawn bwrap 之前启用 subreaper，否则孤儿 drain 退化（gaming 同款警告）。
     if let Err(e) = enable_child_subreaper() {
@@ -84,7 +82,7 @@ pub fn spawn_target(
 
     // env 注入委托 env.rs（DESIGN.md 3.8 / 3.12）：A 类 gaming 默认 + B 类双路路由。
     // set_var 改进程 env，下面 spawn 的子进程继承（不在 Command 上单独 env）。
-    env::inject_gaming_defaults(args, gaming_env);
+    env::inject_gaming_defaults(args);
     env::route_display(wayland_display, xdisplay, args);
 
     // 调试开关：AUTOMATE_NO_BWRAP=1 跳过沙箱直接起目标（隔离「游戏被 bwrap

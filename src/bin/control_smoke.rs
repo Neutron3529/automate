@@ -74,7 +74,7 @@ fn main() {
     let app = seat
         .launch(
             LaunchCmd { program: OsString::from(test_client_path()), args: vec![] },
-            LaunchOpts { record_path: None, gaming_env: false },
+            LaunchOpts { record_path: None },
         )
         .expect("seat.launch test-client");
     println!("[launch] test-client bwrap_pid={} real_pid={} transport={:?}", app.bwrap_pid(), app.pid(), app.transport());

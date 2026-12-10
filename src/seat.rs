@@ -6,7 +6,7 @@
 //!
 //! launch 六步（DESIGN.md 7.1 时序）：
 //!   1. detect 前置：无（双路全开不需要预先判 transport）；
-//!   2. env 注入 A 类（gaming 默认，gaming_env 控制）——委托 launcher::spawn_target；
+//!   2. env 注入 A 类（gaming 默认，默认注入）——委托 launcher::spawn_target；
 //!   3. env 注入 B 类（WAYLAND_DISPLAY + DISPLAY + HOME 强制路由）——同上；
 //!   4. launcher::spawn_target（bwrap）→ 返回 bwrap 主进程 pid（B1）；
 //!   5. detect::observe_transport（独立线程 + 延迟再确认）+ cleanup_unused_route；
@@ -82,8 +82,6 @@ pub struct LaunchOpts {
     /// --record：launch 即开始录制（等价 rec arm：Recorder 进 Arming 态，
     /// 第一个真实 Button/Key 才开始记录）。save 路径即此 path。
     pub record_path: Option<PathBuf>,
-    /// 是否注入 A 类 gaming 默认（false = plain env，主人实测默认）。
-    pub gaming_env: bool,
 }
 
 // ------------------------------------------------------------------
@@ -345,7 +343,6 @@ impl AutomateSeat {
             self.loop_signal.clone(),
             self.proxy.socket_name(),
             xdisplay,
-            opts.gaming_env,
         )
         .map_err(|e| ProxyError::Other(format!("spawn_target failed: {e}")))?;
         info!("launch: {:?} via bwrap, pid={bwrap_pid}", args);

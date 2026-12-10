@@ -95,7 +95,7 @@ fn stage1_wayland(loop_signal: smithay::reexports::calloop::LoopSignal) {
                 program: OsString::from(test_client_path()),
                 args: vec![],
             },
-            LaunchOpts { record_path: None, gaming_env: false },
+            LaunchOpts { record_path: None },
         )
         .expect("seat.launch test-client");
 
@@ -190,7 +190,7 @@ fn stage2_x11(loop_signal: smithay::reexports::calloop::LoopSignal) {
                     OsString::from("seat-smoke-x11"),
                 ],
             },
-            LaunchOpts { record_path: None, gaming_env: false },
+            LaunchOpts { record_path: None },
         )
         .expect("seat.launch xmessage");
 
