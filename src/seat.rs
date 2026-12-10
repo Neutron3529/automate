@@ -43,8 +43,9 @@ use crate::{
     detect::{self, ObservedTransport},
     launcher,
     proxy::{
-        AppConn, AppId, CapturedFrame, KeyCombo, ModMask, ProxyError, ProxySeat, Result,
-        SeatConfig as ProxySeatConfig, TapSink, TappedEvent, Transport, X11Bridge,
+        probe_upstream_output, AppConn, AppId, CapturedFrame, KeyCombo, ModMask, ProxyError,
+        ProxySeat, Result, SeatConfig as ProxySeatConfig, TapSink, TappedEvent, Transport,
+        X11Bridge,
     },
     recording::{Recorder, RecCommand},
 };
@@ -284,7 +285,24 @@ impl AutomateSeat {
         let socket_dir = cfg
             .bridge_socket_dir
             .unwrap_or_else(|| PathBuf::from(consts::X11_SOCKET_DIR));
-        let bridge = match X11Bridge::spawn(&proxy, &socket_dir) {
+        // bridge Xwayland 的 -geometry/-dpi 参数来源（2026-12-10 根因修复，见
+        // probe.rs）：rootful Xwayland 的 screen 尺寸是 fixed output（缺省
+        // 640x480，不受 wl_output 事件影响），X11 应用看到 640x480 屏幕分辨率
+        // 过低。启动前探测 upstream compositor 输出：物理分辨率（-geometry）+
+        // 本机 DPI（-dpi，96 * 缩放比例）。探测失败 fallback 640x480/96（与
+        // Xwayland 缺省一致，行为不回退）。
+        let upstream_socket = proxy.upstream_socket_path();
+        let (geom, dpi) = match probe_upstream_output(&upstream_socket) {
+            Ok(info) => {
+                info!("bridge geometry/dpi probed: {}x{} @ {}dpi", info.phys_width, info.phys_height, info.dpi);
+                ((info.phys_width, info.phys_height), info.dpi)
+            }
+            Err(e) => {
+                warn!("upstream output probe failed, fallback 640x480 @ 96dpi: {e}");
+                ((640, 480), 96)
+            }
+        };
+        let bridge = match X11Bridge::spawn(&proxy, &socket_dir, geom, dpi) {
             Ok(b) => {
                 info!("x11 bridge spawned: display={} pid={}", b.display(), b.pid());
                 Some(b)

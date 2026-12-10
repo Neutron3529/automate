@@ -12,6 +12,8 @@ mod capture;
 mod conn;
 mod input;
 mod interfaces;
+/// upstream 输出探测（bridge Xwayland -geometry/-dpi 参数来源，见 probe.rs）。
+mod probe;
 /// 公共类型模块（DESIGN.md 3.4）：公开供集成层（recording/seat/control 等）
 /// 引用 KeyCombo/ModMask/TapSink/TappedEvent/ProxyError 等类型。
 pub mod types;
@@ -21,11 +23,12 @@ pub mod x11_bridge;
 pub use conn::AppConn;
 pub use input::keycode_for_key;
 pub use interfaces::InterfacePolicy;
+pub use probe::{probe_upstream_output, ProbeInfo};
 pub use types::{
     AppId, CapturedFrame, KeyCombo, ModMask, ProxyError, Result, SurfaceId, TapSink,
     TappedEvent, Transport,
 };
-pub use x11_bridge::X11Bridge;
+pub use x11_bridge::{x_query_screen_info, X11Bridge, XScreenInfo};
 
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::PermissionsExt;
@@ -191,6 +194,14 @@ impl ProxySeat {
     /// 私有 socket 的文件路径。
     pub fn socket_path(&self) -> PathBuf {
         self.inner.socket_path.clone()
+    }
+
+    /// upstream（真实 compositor）socket 的文件路径。
+    ///
+    /// bridge Xwayland `-geometry`/`-dpi` 探测用（seat.rs 起 bridge 前探测
+    /// upstream 输出尺寸，见 probe.rs）。
+    pub fn upstream_socket_path(&self) -> PathBuf {
+        self.inner.upstream_socket.clone()
     }
 
     /// 当前已连接的应用列表（app 连入 proxy seat 后登记）。

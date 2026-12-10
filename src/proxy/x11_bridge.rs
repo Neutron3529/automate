@@ -130,7 +130,17 @@ impl X11Bridge {
     ///   上游 Wayland 连接断开自退是其内置行为，kill proxy seat 即触发）
     /// - socket 实体放 socket_dir（0700），symlink /tmp/.X11-unix/X<N> 指向它
     /// - 失败路径全部清理（socket 实体 / pipe / lock），幂等不残留
-    pub fn spawn(proxy: &ProxySeat, socket_dir: &Path) -> Result<X11Bridge> {
+    ///
+    /// `geom` = Xwayland screen 尺寸（物理分辨率，`-geometry` 参数）；`dpi` =
+    /// 本机 DPI（`-dpi` 参数）。两者由调用方探测 upstream 输出后传入（见
+    /// probe.rs 根因注释：rootful Xwayland 的 screen 尺寸是 fixed output，
+    /// 不受 wl_output 事件影响，缺省 640x480 会让 X11 应用分辨率过低）。
+    pub fn spawn(
+        proxy: &ProxySeat,
+        socket_dir: &Path,
+        geom: (u32, u32),
+        dpi: u32,
+    ) -> Result<X11Bridge> {
         // 1. socket_dir：0700 归 neutron（DESIGN.md 8.8）。
         std::fs::create_dir_all(socket_dir).map_err(|e| {
             ProxyError::X11Bridge(format!(
@@ -205,10 +215,20 @@ impl X11Bridge {
         // 做 redirect（BadAccess），rootless 缺 WM 时窗口永远不显示，详见 DESIGN.md
         // 远期目标节）。rootless -wm client 方案作远期优化方向。
         //
-        // -fullscreen：rootful surface 匹配 wl_output 尺寸（默认 640x480 过小，
-        // X 窗口大于它会被裁剪；fullscreen 让 surface 跟屏幕同尺寸，X 窗口完整
-        // 可见，是 rootful Xwayland 的标准放置模式）。
-        cmd.arg("-fullscreen")
+        // 分辨率/DPI（2026-12-10 根因修复，见 probe.rs）：rootful Xwayland 的
+        // screen 尺寸由 -geometry 决定（fixed output，Xwayland 源码
+        // xwl_screen_init_randr_fixed；缺省 640x480，且 apply_output_change 在
+        // fixed output 下不会用 wl_output/zxdg_output 事件更新 screen 尺寸）。
+        // 不用 -fullscreen：fullscreen 只是设标志，Xwayland 用 viewport 把
+        // 640x480 的 root window surface 缩放到 output 逻辑尺寸显示，X server
+        // 报告的 screen 尺寸仍是 640x480 → X11 应用（wine/PvZ）看到 640x480
+        // 屏幕分辨率过低，且 viewport 缩放会让画面模糊。改用 -geometry 直接设
+        // 物理分辨率 + -dpi 设本机 DPI（96 * 缩放比例，如 125% → 120），X11
+        // 应用即可正确看到屏幕尺寸并自行应用 DPI。
+        cmd.arg("-geometry")
+            .arg(format!("{}x{}", geom.0, geom.1))
+            .arg("-dpi")
+            .arg(dpi.to_string())
             .arg("-listenfd")
             .arg(listener.as_fd().as_raw_fd().to_string())
             .arg("-displayfd")
@@ -620,9 +640,9 @@ fn wait_x_server(socket_path: &Path, stop: &AtomicBool) -> Option<UnixStream> {
     None
 }
 
-/// X 协议握手：ConnectAttachment 请求（12 bytes）+ 读 setup 响应 + 解析
-/// root window id（xConnSetupPrefix.length -> ConnectionInfo -> roots[0].windowId）。
-fn x_handshake(stream: &mut UnixStream) -> Option<u32> {
+/// X 协议握手：ConnectAttachment 请求（12 bytes）+ 读 setup 响应，返回
+/// ConnectionInfo 字节流（xConnSetupPrefix.length * 4）。失败返回 None。
+fn x_connect_setup(stream: &mut UnixStream) -> Option<Vec<u8>> {
     // ConnectAttachment 请求（xConnClientPrefix，12 bytes，little-endian）：
     // byteOrder(1) + pad(1) + majorVersion(u16) + minorVersion(u16)
     // + nbytesAuthProto(u16) + nbytesAuthString(u16) + pad2(u16)。
@@ -653,7 +673,58 @@ fn x_handshake(stream: &mut UnixStream) -> Option<u32> {
     let length = u16::from_le_bytes([prefix[6], prefix[7]]) as usize; // 1/4 单位
     let mut info = vec![0u8; length * 4];
     read_exact(stream, &mut info).ok()?;
+    Some(info)
+}
+
+/// X 协议握手：ConnectAttachment + 读 setup + 解析 root window id。
+fn x_handshake(stream: &mut UnixStream) -> Option<u32> {
+    let info = x_connect_setup(stream)?;
     parse_setup_root(&info)
+}
+
+/// X 屏幕信息（Setup 响应 roots[0]）：像素尺寸 + 毫米尺寸。
+///
+/// DPI = pixWidth * 25.4 / mmWidth（X11 惯例：mm 是屏幕物理尺寸，毫米）。
+/// bridge `-geometry`/`-dpi` 参数生效验证用（见 x11_bridge_smoke）。
+#[derive(Debug, Clone, Copy)]
+pub struct XScreenInfo {
+    /// root window 宽（像素）。
+    pub pix_width: u16,
+    /// root window 高（像素）。
+    pub pix_height: u16,
+    /// 屏幕物理宽（毫米）。
+    pub mm_width: u16,
+    /// 屏幕物理高（毫米）。
+    pub mm_height: u16,
+}
+
+/// 连 X socket 握手 + 解析 Setup 的 root 屏幕信息（尺寸/DPI 验证用）。
+///
+/// xWindowRoot 布局（X11/Xproto.h）：windowId@0 / defaultColormap@4 /
+/// whitePixel@8 / blackPixel@12 / currentInputMask@16 / pixWidth@20 /
+/// pixHeight@22 / mmWidth@24 / mmHeight@26（roots 区起点 = parse_setup_root
+/// 的 roots_offset）。
+pub fn x_query_screen_info(socket_path: &Path) -> Option<XScreenInfo> {
+    let mut stream = UnixStream::connect(socket_path).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let info = x_connect_setup(&mut stream)?;
+    if info.len() < 32 {
+        return None;
+    }
+    let nbytes_vendor = u16::from_le_bytes([info[16], info[17]]) as usize;
+    let num_formats = info[21] as usize;
+    let vendor_pad = (nbytes_vendor + 3) & !3;
+    let roots_offset = 32 + vendor_pad + num_formats * 8;
+    // roots[0] 的 pixWidth@20 / pixHeight@22 / mmWidth@24 / mmHeight@26。
+    if info.len() < roots_offset + 28 {
+        return None;
+    }
+    Some(XScreenInfo {
+        pix_width: u16::from_le_bytes([info[roots_offset + 20], info[roots_offset + 21]]),
+        pix_height: u16::from_le_bytes([info[roots_offset + 22], info[roots_offset + 23]]),
+        mm_width: u16::from_le_bytes([info[roots_offset + 24], info[roots_offset + 25]]),
+        mm_height: u16::from_le_bytes([info[roots_offset + 26], info[roots_offset + 27]]),
+    })
 }
 
 /// 解析 ConnectionInfo（xConnSetup + vendor + formats + roots）拿 root window id。

@@ -65,6 +65,7 @@ automate/src/
 │   ├── input.rs        # 注入：合成 wl_pointer/wl_keyboard 直发 app 连接
 │   ├── capture.rs      # wl_shm capture：mmap pool fd 读像素
 │   ├── x11_bridge.rs   # X11Bridge：独立 Xwayland 进程（无 -auth + socket 路径管理 + kill）
+│   ├── probe.rs        # upstream 输出探测：wl_output.mode 物理分辨率 + zxdg_output logical_size 算本机 DPI（bridge -geometry/-dpi 参数来源）
 │   └── types.rs        # 公共类型：Transport / CapturedFrame / AppId / SurfaceId / KeyCombo / ProxyError
 ├── seat.rs             # AutomateSeat + ControlledApp + LaunchCmd/LaunchOpts（集成层编排）
 ├── consts.rs           # 必须硬编码的语义常量集中处
@@ -275,7 +276,11 @@ impl X11Bridge {
     ///   - socket 路径见 8.8（fakehome + symlink 方案）
     ///   - -displayfd 回写 display 号
     ///   - -terminate 10（proxy seat 断开后 Xwayland 自退）
-    pub fn spawn(proxy: &ProxySeat, socket_dir: &Path) -> Result<X11Bridge, ProxyError>;
+    ///   - -geometry <物理分辨率> + -dpi <本机 DPI>（2026-12-10 分辨率修复，
+    ///     见 8.10 / probe.rs：rootful Xwayland 的 screen 尺寸是 fixed output，
+    ///     缺省 640x480 会让 X11 应用分辨率过低；不用 -fullscreen，viewport
+    ///     缩放不改 X server 报告的分辨率且会让画面模糊）
+    pub fn spawn(proxy: &ProxySeat, socket_dir: &Path, geom: (u32, u32), dpi: u32) -> Result<X11Bridge, ProxyError>;
 
     pub fn display_number(&self) -> u32;
     pub fn display(&self) -> String;          // ":N"
@@ -747,7 +752,18 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 
 **rootful 附带发现（WM 替身坏请求干扰）**：rootless 时代的 WM 替身线程（redirectDraw 管理 + 焦点管理）发出的 `XCompositeRedirectWindow`（BadAccess）/ `XSetInputFocus`（BadLength）坏请求会干扰 X server 请求处理——rootful 模式 X server 合成正常（XGetImage 读 root window / X 窗口均有内容）但 Xwayland 提交给 surface 的 buffer 内容全黑（capture 读回全黑）。禁用 WM 替身线程后齿轮正常显示。rootful 模式已移除 WM 替身线程（spawn 不再 spawn_focus_manager，wm_ready 直接 true，focus_stop/focus_thread=None；spawn_focus_manager / focus_manager_loop 保留为 `#[allow(dead_code)]` 作 rootless 远期参考）。
 
-**rootful 局限（远期改进点）**：root window 默认 640x480（`-fullscreen` 让 Wayland surface 匹配 wl_output 尺寸，但 X server root window 尺寸不变），X 窗口大于 640x480 区域会被裁剪；大窗口 X 应用需 `-geometry` 匹配屏幕逻辑尺寸，或待 rootless -wm client 方案解坑后回归 rootless（per-window surface，窗口语义更自然）。
+**rootful 分辨率修复（2026-12-10，主人裁定，已落地）**：原「rootful 局限」——root window 默认 640x480（`-fullscreen` 只设 fullscreen 标志，Xwayland 用 viewport 把 640x480 的 root window surface 缩放到 output 逻辑尺寸显示，但 **X server 报告的 screen 尺寸仍是 640x480**，fixed output 模式下 `apply_output_change` 不会用 wl_output/zxdg_output 事件更新 screen 尺寸，见 Xwayland 24.1.15 源码 `xwl_screen_init_randr_fixed` / `apply_output_change`）。后果：X11 应用（wine/PvZ）看到 640x480 屏幕，分辨率过低（PvZ 黑屏/异常诱因之一），且 viewport 缩放会让画面模糊。
+
+**修复**（x11_bridge.rs + probe.rs）：
+1. **去掉 `-fullscreen`**（主人裁定：fullscreen 不改 X server 报告的分辨率，viewport 缩放会让游戏模糊）；
+2. **`-geometry <物理分辨率>`**：rootful Xwayland 的 screen 尺寸由 -geometry 决定（fixed output），直接设物理分辨率（如 2560x1600），X11 应用看到正确屏幕尺寸；
+3. **`-dpi <本机 DPI>`**：X server 报告本机 DPI（96 * 缩放比例，如 125% → 120），游戏可自行正确应用 DPI；
+4. **不响应 wayland 的逻辑缩放**（主人裁定：在 Xwayland 里响应 wayland DPI 会让画面模糊）；
+5. **尺寸/DPI 来源 = `probe.rs` 探测 upstream**：连 upstream compositor socket，收 wl_output.mode（物理分辨率，-geometry 用）+ zxdg_output_v1.logical_size（逻辑分辨率，算 DPI = round(96 * 物理宽 / 逻辑宽)）。探测失败 fallback 640x480/96（与 Xwayland 缺省一致，行为不回退）。
+
+**验证**（x11_bridge_smoke 阶段 2.5 + x_query_screen_info）：bridge 屏幕 Setup 响应 root = 2560x1600 px、mm=542x339 → DPI = 2560*25.4/542 = 120.0；capture 读回 2560x1600（原 640x480）；X11 注入链路通；五 smoke + lib 单测全绿。
+
+**远期**：rootless -wm client 方案解坑后回归 rootless（per-window surface，窗口语义更自然），届时 -geometry/-dpi 可随 rootless 语义调整。
 
 ---
 

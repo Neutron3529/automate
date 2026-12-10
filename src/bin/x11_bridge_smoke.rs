@@ -70,7 +70,17 @@ fn main() {
     }
 
     let socket_dir = Path::new(consts::X11_SOCKET_DIR);
-    let mut bridge = match X11Bridge::spawn(&seat, socket_dir) {
+    // bridge -geometry/-dpi 参数（与 seat.rs 同款探测，见 probe.rs）。
+    let upstream_socket = seat.upstream_socket_path();
+    let (geom, dpi) = match automate::proxy::probe_upstream_output(&upstream_socket) {
+        Ok(info) => ((info.phys_width, info.phys_height), info.dpi),
+        Err(e) => {
+            eprintln!("WARN: upstream probe failed, fallback 640x480 @ 96dpi: {e}");
+            ((640, 480), 96)
+        }
+    };
+    println!("[bridge] geometry={}x{} dpi={}", geom.0, geom.1, dpi);
+    let mut bridge = match X11Bridge::spawn(&seat, socket_dir, geom, dpi) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("FAIL: X11Bridge::spawn 失败: {e}");
@@ -106,6 +116,41 @@ fn main() {
         .ok()
         .map(|m| m.permissions().mode());
     println!("[ok?] socket_dir {} mode={:o}", socket_dir.display(), dir_mode.unwrap_or(0));
+
+    // ---- 阶段 2.5：bridge 屏幕尺寸/DPI 验证（-geometry/-dpi 生效，见 probe.rs）----
+    // rootful Xwayland 的 screen 尺寸由 -geometry 决定（fixed output，缺省
+    // 640x480）；-dpi 设 X server 报告的 DPI。验证 Setup 响应的 root 尺寸 =
+    // 探测的物理分辨率，并打印 DPI（pix*25.4/mm）供人工核对。
+    match automate::proxy::x_query_screen_info(&socket_path) {
+        Some(s) => {
+            let dpi = if s.mm_width > 0 {
+                (s.pix_width as f64 * 25.4 / s.mm_width as f64).round() as u32
+            } else {
+                0
+            };
+            println!(
+                "[ok?] bridge 屏幕: {}x{} px, mm={}x{} -> DPI≈{}",
+                s.pix_width, s.pix_height, s.mm_width, s.mm_height, dpi
+            );
+            // -geometry 生效验证：root 尺寸 = 探测的物理分辨率。
+            if s.pix_width != geom.0 as u16 || s.pix_height != geom.1 as u16 {
+                eprintln!(
+                    "FAIL: bridge 屏幕尺寸 {}x{} != -geometry {}x{}",
+                    s.pix_width, s.pix_height, geom.0, geom.1
+                );
+                bridge.kill();
+                seat.shutdown();
+                std::process::exit(1);
+            }
+            println!(
+                "[ok] bridge -geometry 生效（root {}x{} = 物理分辨率，期望 DPI≈{}）",
+                s.pix_width, s.pix_height, dpi
+            );
+        }
+        None => {
+            eprintln!("WARN: 无法查询 bridge 屏幕信息（X 握手失败）");
+        }
+    }
 
     if !(socket_ok && link_ok && lock_ok) {
         eprintln!("FAIL: socket 方案 B 验证未通过（socket 实体 / symlink / lock）");
@@ -294,7 +339,8 @@ fn main() {
     println!("[ok] kill 清理完成 + 幂等重复 kill 无 panic");
 
     // ---- 阶段 8：Wayland 路 detect（重建 bridge + test-client）----
-    let mut bridge2 = match X11Bridge::spawn(&seat, socket_dir) {
+    // bridge2 复用阶段 1 探测的 geometry/dpi（同一 upstream，结果一致）。
+    let mut bridge2 = match X11Bridge::spawn(&seat, socket_dir, geom, dpi) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("FAIL: X11Bridge::spawn（bridge2）失败: {e}");
