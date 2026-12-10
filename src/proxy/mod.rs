@@ -19,6 +19,7 @@ pub mod types;
 pub mod x11_bridge;
 
 pub use conn::AppConn;
+pub use input::keycode_for_key;
 pub use interfaces::InterfacePolicy;
 pub use types::{
     AppId, CapturedFrame, KeyCombo, ModMask, ProxyError, Result, SurfaceId, TapSink,

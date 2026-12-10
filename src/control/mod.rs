@@ -548,14 +548,10 @@ impl std::fmt::Debug for Command {
     }
 }
 
-/// 键名 -> evdev 码（clicker 同款 kwin-mouse-loc::device::parse；0 = 未知键名）。
+/// 键名 -> evdev 码（复用 proxy::input::keycode_for_key 权威映射；None = 未知键名）。
+/// 原 kwin-mouse-loc::device::parse 已移除（M2 遗留鼠标控制器 crate，有鼠标控制副作用）。
 fn parse_key(name: &str) -> Option<u32> {
-    let code = kwin_mouse_loc::device::parse(name);
-    if code == 0 {
-        None
-    } else {
-        Some(code)
-    }
+    crate::proxy::keycode_for_key(name)
 }
 
 // ---------------------------------------------------------------- 注入消费线程

@@ -172,7 +172,7 @@ fn ensure_keyboard_focus(conn: &mut Conn, surface: &SId) -> Result<(), String> {
 /// 注意：字母 keycode **不连续**（QWERTY 三行分布），不能用 `30+(ch-'a')`
 /// 线性算（那会让 b 算成 31=KEY_S、z 算成 55=KEY_KPASTERISK，录 z 回放打 *）。
 /// 权威值来源：input-event-codes.h / agent-2 recording.rs 的 KEYCODE_TO_KEY 表。
-fn keycode_for_key(name: &str) -> Option<u32> {
+pub fn keycode_for_key(name: &str) -> Option<u32> {
     let name = name.trim();
     // 单字符：字母/数字/常用符号。
     if name.len() == 1 {
