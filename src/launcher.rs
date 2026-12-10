@@ -20,7 +20,7 @@ use std::{
 
 use tracing::{info, warn};
 
-use crate::env;
+use crate::{debug, env};
 
 /// 把 automate 设为孤儿改挂的 subreaper（PR_SET_CHILD_SUBREAPER，Linux >= 3.15）。
 /// bwrap 退出后，游戏及其全部后代会被内核改挂到 automate 名下，从而可以被
@@ -86,8 +86,9 @@ pub fn spawn_target(
     env::route_display(wayland_display, xdisplay, args);
 
     // 调试开关：AUTOMATE_NO_BWRAP=1 跳过沙箱直接起目标（隔离「游戏被 bwrap
-    // 挂载/uid 搞坏」这类问题）；默认走 bwrap 沙箱。
-    let no_sandbox = std::env::var_os("AUTOMATE_NO_BWRAP").is_some();
+    // 挂载/uid 搞坏」这类问题）；默认走 bwrap 沙箱。feature gate 隔离：
+    // --features debug 时生效，默认（release）恒 false（debug.rs）。
+    let no_sandbox = debug::no_bwrap();
     let mut cmd = if no_sandbox {
         let mut c = Command::new(&args[0]);
         c.args(&args[1..]);
@@ -126,10 +127,8 @@ pub fn spawn_target(
         // 游戏链一个 grace（默认 3s，AUTOMATE_EXIT_GRACE）收尾，然后整组
         // SIGKILL（独立进程组）兜住 srt supervisor/wineserver 这类不死 daemon，
         // 最后停事件循环。不再阻塞等孤儿（drain 会永远等下去）。
-        let grace: u64 = std::env::var("AUTOMATE_EXIT_GRACE")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3);
+        // feature gate 隔离：--features debug 时生效，默认（release）恒 3（debug.rs）。
+        let grace: u64 = debug::exit_grace();
         std::thread::sleep(std::time::Duration::from_secs(grace));
         unsafe {
             libc::kill(-(pid as libc::pid_t), libc::SIGKILL);

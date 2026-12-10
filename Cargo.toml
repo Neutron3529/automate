@@ -3,6 +3,13 @@ name = "automate"
 version = "0.1.0"
 edition = "2024"
 
+# feature gate（见 DESIGN.md 8.9）：debug feature 默认关（release 二进制不含
+# debug env 读取代码），`cargo build --features debug` / `cargo test --features
+# debug` 时开启（debug/test 场景）。
+[features]
+default = []
+debug = []
+
 [workspace]
 members = ["test-client"]
 

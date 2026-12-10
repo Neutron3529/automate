@@ -229,7 +229,7 @@ impl ProxySeat {
 
     /// 关闭 seat：断开所有 app 连接、停 listener、清 socket 文件。幂等。
     pub fn shutdown(&self) {
-        let dbg = std::env::var("AUTOMATE_PROXY_DEBUG").is_ok();
+        let dbg = proxy_debug_enabled();
         if dbg {
             eprintln!("automate seat: shutdown begin");
         }
@@ -387,5 +387,20 @@ fn join_thread(handle: JoinHandle<()>, kind: &str) {
     }
     if handle.join().is_err() {
         eprintln!("automate seat: {kind} thread panicked during shutdown");
+    }
+}
+
+/// AUTOMATE_PROXY_DEBUG 读取（feature gate 隔离，见 DESIGN.md 8.9）：feature 开
+/// （--features debug）时读 env；默认（release）恒 false，读取代码不编译进二进制。
+/// proxy 内部 debug 日志统一入口——放 proxy 模块内自含，不破坏「proxy 提取公共
+/// crate 无需改 proxy 内部代码」的复用边界（DESIGN.md 2），提取时随模块带走。
+pub(crate) fn proxy_debug_enabled() -> bool {
+    #[cfg(feature = "debug")]
+    {
+        std::env::var_os("AUTOMATE_PROXY_DEBUG").is_some()
+    }
+    #[cfg(not(feature = "debug"))]
+    {
+        false
     }
 }

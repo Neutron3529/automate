@@ -45,6 +45,7 @@ use device::{AutoDevice, Injection, InjectionQueue, parse_dur};
 use tracing::{info, warn};
 
 use crate::{
+    debug,
     proxy::{KeyCombo, ModMask},
     recording::{self, Recorder, RecCommand},
     seat::ControlledApp,
@@ -83,10 +84,10 @@ pub fn spawn_server(
 }
 
 /// 端口/pid/wayland socket 信息落盘，供外部自动化客户端发现。
+/// AUTOMATE_PORT_DIR 覆盖目录（feature gate 隔离：--features debug 时生效；
+/// 默认/release 落 PORT_FILE_DIR，见 debug.rs）。
 pub fn port_dir() -> PathBuf {
-    std::env::var_os("AUTOMATE_PORT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(PORT_FILE_DIR))
+    debug::port_dir().unwrap_or_else(|| PathBuf::from(PORT_FILE_DIR))
 }
 
 pub fn write_port_files(port: u16) -> std::io::Result<()> {
@@ -99,7 +100,7 @@ pub fn write_port_files(port: u16) -> std::io::Result<()> {
         format!(
             "{{\"port\": {port}, \"pid\": {}, \"build_time\": \"{}\", \"wayland_display\": \"{}\"}}\n",
             std::process::id(),
-            env!("AUTOMATE_BUILD_TIME"),
+            debug::BUILD_TIME,
             std::env::var("WAYLAND_DISPLAY").unwrap_or_default()
         ),
     )?;

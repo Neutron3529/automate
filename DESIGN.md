@@ -68,6 +68,7 @@ automate/src/
 │   └── types.rs        # 公共类型：Transport / CapturedFrame / AppId / SurfaceId / KeyCombo / ProxyError
 ├── seat.rs             # AutomateSeat + ControlledApp + LaunchCmd/LaunchOpts（集成层编排）
 ├── consts.rs           # 必须硬编码的语义常量集中处
+├── debug.rs            # debug env 统一访问入口（feature gate 隔离，默认关时读取代码不编译进二进制，见 8.9）
 ├── env.rs              # 环境变量注入策略（A 类 set_if_unset + B 类 env_force）
 ├── detect.rs           # transport 动态观测（SO_PEERCRED + 进程树穿透 + 延迟再确认 + 清理）
 ├── record.rs           # 结构化录制/回放（JSON + arm/mark/stop + 输入闸门 + 导出）
@@ -87,6 +88,7 @@ automate/src/
 - proxy 对集成层只暴露：连接事件回调（`on_new_connection`）、注入 API、capture API、tap 钩子、输入闸门。
 - 集成层（`seat.rs` 等）负责把 proxy 接到 automate 的 control / record / launcher。
 - 日后提取公共 crate：`cargo new automate-proxy`，把 `proxy/` 整体搬走 + 补 `Cargo.toml` 即可，无需改 proxy 内部代码。
+- debug 相关读取随模块自含：proxy 的 `proxy_debug_enabled()`（AUTOMATE_PROXY_DEBUG，feature gate）在 `proxy/mod.rs` 内自含，提取公共 crate 时随模块带走；其余 debug env 集中在集成层 `src/debug.rs`（不属 proxy 复用边界）。
 
 ---
 
@@ -707,6 +709,27 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 - **方案 B（fakehome + symlink，主人原意）**：socket 放 `consts::X11_SOCKET_DIR`（`/me/fakehome/automate/x11/X<N>`，0700 可控），再 symlink `/tmp/.X11-unix/X<N>` → fakehome socket。满足「放 fakehome、避开 /tmp 共享目录」，但需管理 symlink 创建/清理。
 
 **两方案都满足「沙箱内程序能找到 socket」**（实测 /tmp/.X11-unix 沙箱内可见）。方案 A 最简，方案 B 更可控。**Phase 4 已落地方案 B**（主人此前裁定 fakehome 可控；agent-3 实现：socket 实体放 X11_SOCKET_DIR + symlink /tmp/.X11-unix/X<N>，kill 清 symlink+lock 幂等，x11_bridge_smoke 验证）。bridge socket 权限 0700 + 目录归 neutron，安全靠 bwrap 隔离收敛。
+
+### 8.9 debug 代码 feature gate 隔离（主人指令）
+
+**目标**：debug 环境变量驱动的代码用 Cargo feature `debug` 隔离——默认关（release 二进制不含这些读取路径与 env 名字符串），`cargo build --features debug` / `cargo test --features debug` 时开启（debug/test 场景）。
+
+**实现**：所有 debug env 读取集中在 `src/debug.rs`（feature 关时对应函数直接返回默认值，读取代码不编译进二进制）；proxy 内部开关 `AUTOMATE_PROXY_DEBUG` 在 `proxy/mod.rs` 的 `proxy_debug_enabled()` 自含（不破坏 proxy 复用边界，见 2）。`AUTOMATE_BUILD_TIME` 是编译期 env，由 build.rs 读 `CARGO_FEATURE_DEBUG` 决定是否注入（关时不注入，`debug::BUILD_TIME` 兜底 "unknown"）。
+
+**被隔离的 env 清单与 feature 关时默认行为**：
+
+| env | 用途 | feature 关（默认）行为 |
+| --- | --- | --- |
+| AUTOMATE_LOG_FILE | 日志落盘（Steam 启动场景 stderr 被吞） | 不落盘，日志走 stderr |
+| AUTOMATE_NO_BWRAP | 跳过 bwrap 沙箱直接起目标 | 永远走 bwrap 沙箱 |
+| AUTOMATE_EXIT_GRACE | 目标退出后整组 SIGKILL 前 grace 秒数 | 恒 3 |
+| AUTOMATE_PORT_DIR | 控制平面端口落盘目录覆盖 | 落默认 PORT_FILE_DIR（/me/fakehome/automate） |
+| AUTOMATE_PROXY_DEBUG | proxy 转发/注入/桥接调试日志 | 不产生（proxy_debug_enabled 恒 false） |
+| AUTOMATE_BUILD_TIME | 构建时间戳（编译期 env，build.rs 注入） | 启动日志/info.json 打印 "unknown" |
+
+**已移除/不在编译范围的 env**：AUTOMATE_GAMING_ENV（517ef6c 移除，gaming env 默认注入）；AUTOMATE_DESKTOP / AUTOMATE_HUG / AUTOMATE_BORDERS / AUTOMATE_DEBUG_CLEAR 仅存在于 smithay 分支残留的 `src/winit.rs`（lib.rs 未导出，不在编译范围），无需 feature gate。
+
+**验证**：`cargo build`（默认关）后 `strings target/debug/automate | grep AUTOMATE_` 不含被隔离 env 名；`cargo build --features debug` 后含；回归（lib 9 单测 + proxy/record/x11_bridge/seat/control smoke）在两种 build 下全绿。
 
 ---
 

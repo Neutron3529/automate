@@ -507,7 +507,7 @@ fn focus_manager_loop(
                 // 事件格式：type(1) + detail(1) + sequence(2) + event(4) + window(4) + ...
                 let event_type = buf[0];
                 let window = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
-                if std::env::var_os("AUTOMATE_PROXY_DEBUG").is_some() {
+                if super::proxy_debug_enabled() {
                     if event_type == 0 && n >= 12 {
                         // X 错误响应（xError）：type(0) + errorCode(1) + sequence(2)
                         // + resourceID(4) + minorCode(CARD16) + majorCode(CARD8) + pad。

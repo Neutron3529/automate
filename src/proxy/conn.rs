@@ -715,7 +715,7 @@ fn forward_request(
     let upstream_sender = conn.s2u.get(&msg.sender_id)?.clone();
     let desc = info.interface.requests.get(msg.opcode as usize);
 
-    if std::env::var_os("AUTOMATE_PROXY_DEBUG").is_some() {
+    if super::proxy_debug_enabled() {
         eprintln!(
             "automate proxy: [req] {} op={} args={:?}",
             info.interface.name,
@@ -919,7 +919,7 @@ fn forward_event(
     let info = conn.upstream.info(msg.sender_id.clone()).ok()?;
     let desc = info.interface.events.get(msg.opcode as usize);
 
-    if std::env::var_os("AUTOMATE_PROXY_DEBUG").is_some() {
+    if super::proxy_debug_enabled() {
         eprintln!(
             "automate proxy: [ev] {} op={} args={:?}",
             info.interface.name,
@@ -1496,7 +1496,7 @@ fn run_forward_loop(
     stopping: &AtomicBool,
     notify_r: RawFd,
 ) {
-    let dbg = std::env::var("AUTOMATE_PROXY_DEBUG").is_ok();
+    let dbg = super::proxy_debug_enabled();
     let upstream = conn.lock().unwrap().upstream.clone();
     let server_fd = server.poll_fd().as_raw_fd();
     let upstream_fd = upstream.poll_fd().as_raw_fd();

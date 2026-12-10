@@ -87,7 +87,7 @@ fn send(
         args,
     };
     let result = conn.server_handle.send_event(msg);
-    if std::env::var_os("AUTOMATE_PROXY_DEBUG").is_some() {
+    if super::proxy_debug_enabled() {
         match &result {
             Ok(()) => eprintln!("automate proxy: [send] opcode={opcode} ok"),
             Err(e) => eprintln!("automate proxy: [send] opcode={opcode} FAIL: {e}"),
@@ -375,8 +375,8 @@ fn execute_step(conn: &mut Conn, step: InjectStep) -> Result<(), String> {
             send(conn, &pointer, PTR_FRAME, SmallVec::new())
         }
         InjectStep::Key { keycode, pressed } => {
-            if std::env::var_os("AUTOMATE_PROXY_DEBUG").is_some() {
-                let mut details: Vec<String> = conn
+            if super::proxy_debug_enabled() {
+                let details: Vec<String> = conn
                     .surfaces
                     .iter()
                     .map(|(id, st)| {

@@ -13,6 +13,9 @@
 //! 验证 bin（`src/bin/proxy_smoke.rs` 等）用本 lib 独立验证各机制。
 
 pub mod consts;
+// debug env 统一访问入口（feature gate 隔离，见 DESIGN.md 8.9；默认关时对应
+// 读取代码不编译进二进制）。
+pub mod debug;
 pub mod env;
 // Phase 2 proxy-core：应用级 MITM Wayland 代理（DESIGN.md 2/3，独立于编排后端）。
 pub mod proxy;

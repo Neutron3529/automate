@@ -29,6 +29,7 @@ use tracing_subscriber::EnvFilter;
 use automate::{
     control,
     control::device::InjectionQueue,
+    debug,
     proxy::SeatConfig as ProxySeatConfig,
     recording::Recorder,
     seat::{AutomateSeat, LaunchCmd, LaunchOpts, SeatConfig},
@@ -38,16 +39,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("warn,automate=info"));
     // 调试开关：AUTOMATE_LOG_FILE=<path> 把日志落到文件（Steam 启动场景下
-    // stderr 被 Steam 吞掉，主人/人家都要能读日志）。
-    let log_file = std::env::var("AUTOMATE_LOG_FILE").ok().and_then(|p| {
-        match std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-            Ok(f) => Some(f),
-            Err(e) => {
-                eprintln!("AUTOMATE_LOG_FILE open failed: {e}");
-                None
-            }
-        }
-    });
+    // stderr 被 Steam 吞掉，主人/人家都要能读日志）。feature gate 隔离：
+    // --features debug 时生效，默认（release）恒 None 走 stderr（debug.rs）。
+    let log_file = debug::open_log_file();
     if let Some(file) = log_file {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
@@ -60,7 +54,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .init();
     }
 
-    info!("automate build: {}", env!("AUTOMATE_BUILD_TIME"));
+    // 构建时间戳：feature 关（默认/release）打印 "unknown"（debug::BUILD_TIME）。
+    info!("automate build: {}", debug::BUILD_TIME);
     if let Some("--help" | "-h") = std::env::args().nth(1).as_deref() {
         println!("usage: automate [--record <path>] [--] <command> [args...]\n");
         println!("启动 proxy seat（双路全开 MITM）并在 bwrap 沙箱中运行 <command>。");

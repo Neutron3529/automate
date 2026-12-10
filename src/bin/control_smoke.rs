@@ -46,6 +46,8 @@ fn test_client_path() -> String {
 }
 
 /// 临时端口落盘目录（避免污染 /me/fakehome/automate，验证后清理）。
+/// feature gate 隔离（DESIGN.md 8.9）：仅 --features debug 构建引用。
+#[cfg(feature = "debug")]
 fn tmp_port_dir() -> String {
     format!("/tmp/automate-control-smoke-{}", std::process::id())
 }
@@ -84,9 +86,16 @@ fn main() {
     println!("[ok] test-client 渲染就绪: {}x{}", frame0.width, frame0.height);
 
     // ---- 2. 控制平面 spawn_server + write_port_files + 注入消费线程 ----
+    // feature gate 隔离（DESIGN.md 8.9）：--features debug 时 AUTOMATE_PORT_DIR
+    // 生效（验证 tmp 目录）；默认（release）不读取（落默认目录 PORT_FILE_DIR，
+    // 与 automate 正常运行行为一致，测试残留无害）。
+    #[cfg(feature = "debug")]
     let port_dir = tmp_port_dir();
+    #[cfg(feature = "debug")]
     // Safety: 单线程初始化阶段（spawn_server 之前）设环境变量。
     unsafe { std::env::set_var("AUTOMATE_PORT_DIR", &port_dir) };
+    #[cfg(not(feature = "debug"))]
+    let port_dir = control::PORT_FILE_DIR.to_string();
 
     let queue = std::sync::Arc::new(InjectionQueue::new());
     let loc = std::sync::Arc::new(std::sync::Mutex::new((0.0f64, 0.0f64)));
@@ -218,6 +227,10 @@ fn main() {
     let mut app = app;
     app.stop();
     seat.shutdown();
+    // feature 开：清理 tmp 目录；feature 关（默认/release）：port_dir 是 automate
+    // 正常运行目录（/me/fakehome/automate），不删（写入的 port/pid/info.json 属
+    // 正常运行产物，删掉反而破坏其他工具发现端口）。
+    #[cfg(feature = "debug")]
     let _ = std::fs::remove_dir_all(&port_dir);
     let _ = std::fs::remove_dir_all(&rec_dir);
     println!("== control_smoke 全部通过：控制平面 TCP + DSL + 注入后端 ControlledApp + rec 指令成立 ==");
@@ -278,5 +291,4 @@ fn wait_for_frame(app: &automate::seat::ControlledApp) -> CapturedFrame {
         }
     }
 }
-
 
