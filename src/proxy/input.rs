@@ -400,6 +400,22 @@ fn execute_step(conn: &mut Conn, step: InjectStep) -> Result<(), String> {
             }
             let surface = target_surface(conn)
                 .ok_or_else(|| "the app has no surface to receive keyboard input".to_string())?;
+            // X11 路（bridge Xwayland）键盘分发修复（Phase 7 后续根因排查）：
+            // Xwayland rootless 模式下 X server 键盘焦点默认 PointerRoot，键盘
+            // 事件分发给「指针 sprite 所在窗口」（sprite 更新依赖指针 enter/
+            // motion 链路）。glamor 渲染模式下 Xwayland 启动时序导致指针 sprite
+            // 停在 root window（RandR layoutChanged 在 root window 创建前被
+            // RRTellChanged 跳过，无人处理，详见根因分析报告），X11 注入的按键
+            // 事件因此分发到 root 而非 X 客户端窗口（注入断）。注入键盘前先
+            // 确保指针 enter 目标 surface：Xwayland pointer_handle_enter 会
+            // SetCursorPosition + 更新 sprite 到该窗口，使后续键盘事件分发到
+            // X 客户端窗口。best-effort：app 无 wl_pointer 时跳过（纯键盘 app
+            // 仍可注入，不阻断键盘事件发送）。
+            if let Err(e) = ensure_pointer_focus(conn, &surface, 0.0, 0.0) {
+                if super::proxy_debug_enabled() {
+                    eprintln!("automate proxy: [inject] pointer focus skipped: {e}");
+                }
+            }
             ensure_keyboard_focus(conn, &surface)?;
             let keyboard = conn
                 .keyboard_obj

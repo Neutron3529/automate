@@ -192,7 +192,11 @@ impl X11Bridge {
         let runtime_dir = socket_path_tmp.parent().ok_or_else(|| {
             ProxyError::X11Bridge("proxy socket path has no parent dir".into())
         })?;
-        let mut cmd = Command::new("Xwayland");
+        let mut cmd = Command::new(
+            // 调试开关：AUTOMATE_XWAYLAND_BIN 覆盖 bridge Xwayland 二进制路径
+            // （默认 "Xwayland" 走 PATH；调试期可指向带符号编译版，gdb 分析用）。
+            std::env::var("AUTOMATE_XWAYLAND_BIN").unwrap_or_else(|_| "Xwayland".to_string()),
+        );
         cmd.arg("-rootless")
             .arg("-listenfd")
             .arg(listener.as_fd().as_raw_fd().to_string())
@@ -203,14 +207,29 @@ impl X11Bridge {
             .arg("10");
         cmd.env("WAYLAND_DISPLAY", proxy.socket_name());
         cmd.env("XDG_RUNTIME_DIR", runtime_dir);
-        // Xwayland 强制软件渲染（Phase 7 workaround）：dmabuf allow 后 Xwayland
-        // 走 glamor/dmabuf 渲染时，X11 路键盘注入断（Xwayland 收到合成
-        // KBD_KEY 但不分发到 X 窗口；glamor 渲染影响键盘分发的源码层根因
-        // 未定位）。XWAYLAND_NO_GLAMOR=1 强制软件渲染恢复注入（x11_bridge_smoke /
-        // seat_smoke 回归依赖）。代价：Xwayland 软件渲染，GLX 应用（glxgears）
-        // 画面走软件路径——glxgears 画面本就全黑（独立 GLX 渲染问题），不额外
-        // 恶化。详见收尾报告。
-        cmd.env("XWAYLAND_NO_GLAMOR", "1");
+        // Xwayland 渲染模式（Phase 7 后续根因排查后更新）：
+        //
+        // 历史 workaround：dmabuf allow 后 bridge Xwayland 走 glamor（GPU）渲染
+        // 时 X11 路键盘注入断，曾强制 XWAYLAND_NO_GLAMOR=1 软件渲染恢复注入。
+        //
+        // 根因已定位（详见收尾报告）：Xwayland rootless 模式下 X server 键盘焦点
+        // 默认 PointerRoot，键盘事件分发给「指针 sprite 所在窗口」。glamor 渲染
+        // 模式下 Xwayland 启动时序导致指针 sprite 停在 root window（RandR
+        // layoutChanged 在 root window 创建前被 RRTellChanged 跳过，无人处理），
+        // X11 注入的按键事件分发到 root 而非 X 客户端窗口（注入断）；软件渲染
+        // 模式下启动时序不同（root 先创建），指针 warp 链路正常，故注入恢复。
+        //
+        // 修复：proxy 注入键盘前先发 pointer enter（input.rs 的 InjectStep::Key），
+        // 触发 Xwayland pointer_handle_enter -> SetCursorPosition 更新 sprite 到
+        // 目标窗口，键盘事件即可分发到 X 客户端。glamor 渲染 + 注入验证通过
+        // （x11_glamor_debug / x11_bridge_smoke），故默认走 glamor（GPU 渲染，
+        // 性能恢复）。
+        //
+        // 回退开关：AUTOMATE_X11_NO_GLAMOR=1 时强制软件渲染（保留原行为，供
+        // 排查/回退用；默认不设 = glamor 渲染）。
+        if std::env::var("AUTOMATE_X11_NO_GLAMOR").ok().as_deref() == Some("1") {
+            cmd.env("XWAYLAND_NO_GLAMOR", "1");
+        }
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::inherit());
         cmd.stderr(Stdio::inherit());
