@@ -16,10 +16,10 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use automate::proxy::types::TappedEvent;
+use automate::recording::RecTappedEvent as TappedEvent;
 use automate::recording::{
-    parse_recording, replay, RecCommand, RecState, Recorder, Recording, RecordEvent, ReplayError,
-    ReplayTarget,
+    parse_recording, replay, RecCommand, RecKeyCombo, RecState, Recorder, Recording, RecordEvent,
+    ReplayError, ReplayTarget,
 };
 
 /// test-client / 真实注入用的按钮码（Linux input 码 BTN_LEFT）。
@@ -66,7 +66,7 @@ impl ReplayTarget for MockReplayTarget {
         Ok(())
     }
 
-    fn inject_key(&self, combo: &automate::proxy::KeyCombo, pressed: bool) -> Result<(), ReplayError> {
+    fn inject_key(&self, combo: &RecKeyCombo, pressed: bool) -> Result<(), ReplayError> {
         self.calls
             .lock()
             .unwrap()

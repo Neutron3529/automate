@@ -1,0 +1,188 @@
+//! 录制格式类型（serde JSON，见 DESIGN.md 3.10）。
+//!
+//! 从 automate/src/recording.rs 抽出成独立 crate（主人裁定：录制/回放功能独立成
+//! crate 方便其他程序复用）。本模块**不依赖 proxy / automate 内部类型**：自带
+//! ModMask/KeyCombo/TappedEvent 简化版，宿主程序（automate 等）负责把自己的
+//! 输入类型转换过来。
+//!
+//! JSON 格式与旧 recording.rs 完全兼容（KeyCombo modifiers 仍为 "ctrl+shift"
+//! 字符串、RecordEvent 默认 serde tag、Recording 默认 serde）。
+
+use serde::{Deserialize, Serialize};
+
+/// 当前录制格式版本（Recording.version；不兼容旧 M/B-K 格式）。
+pub const RECORDING_VERSION: u32 = 1;
+
+// ------------------------------------------------------------------
+// 修饰键 / 组合键（自含实现，不依赖外部 bitflags；与 proxy/types.rs 位定义一致）
+// ------------------------------------------------------------------
+
+/// 修饰键位掩码（供 KeyCombo 使用）。
+///
+/// 位定义：SHIFT=bit0、CTRL=bit1、ALT=bit2、SUPER=bit3。
+/// 自含实现（不依赖 bitflags crate），保持复用边界干净。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModMask(u32);
+
+impl ModMask {
+    pub const SHIFT: ModMask = ModMask(1 << 0);
+    pub const CTRL: ModMask = ModMask(1 << 1);
+    pub const ALT: ModMask = ModMask(1 << 2);
+    pub const SUPER: ModMask = ModMask(1 << 3);
+
+    /// 空掩码。
+    pub const EMPTY: ModMask = ModMask(0);
+
+    /// 原始位。
+    pub fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// 是否包含某修饰位。
+    pub fn contains(self, other: ModMask) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// 加入某修饰位（链式）。
+    pub fn with(self, other: ModMask) -> ModMask {
+        ModMask(self.0 | other.0)
+    }
+}
+
+/// 键组合（如 ctrl+shift+a）。宿主程序负责 keysym → keycode 映射。
+///
+/// `key` 为 keysym 名（如 "a"、"enter"、"f1"）或单个字符；`modifiers` 为修饰位掩码。
+/// JSON 编码：`{"modifiers":"ctrl+shift","key":"a"}`（与旧 recording.rs 兼容）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeyCombo {
+    /// 修饰位掩码（JSON 序列化为 "ctrl+shift" 字符串，见 mods_serde）。
+    #[serde(with = "mods_serde")]
+    pub modifiers: ModMask,
+    /// keysym 名/字符。
+    pub key: String,
+}
+
+/// ModMask 的 JSON 编解码：序列化为 "ctrl+shift" 字符串（与旧 key_combo_serde 等价）。
+mod mods_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::ModMask;
+
+    pub fn serialize<S: Serializer>(m: &ModMask, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&mods_to_str(*m))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ModMask, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(str_to_mods(&s))
+    }
+
+    /// ModMask -> "ctrl+shift" 形式（顺序：shift/ctrl/alt/super）。
+    fn mods_to_str(m: ModMask) -> String {
+        let mut parts: Vec<&'static str> = Vec::with_capacity(4);
+        if m.contains(ModMask::SHIFT) {
+            parts.push("shift");
+        }
+        if m.contains(ModMask::CTRL) {
+            parts.push("ctrl");
+        }
+        if m.contains(ModMask::ALT) {
+            parts.push("alt");
+        }
+        if m.contains(ModMask::SUPER) {
+            parts.push("super");
+        }
+        parts.join("+")
+    }
+
+    /// "ctrl+shift" 形式 -> ModMask（未知位忽略）。
+    fn str_to_mods(s: &str) -> ModMask {
+        let mut m = ModMask::EMPTY;
+        for part in s.split('+') {
+            match part.trim().to_ascii_lowercase().as_str() {
+                "shift" => m = m.with(ModMask::SHIFT),
+                "ctrl" | "control" => m = m.with(ModMask::CTRL),
+                "alt" | "option" => m = m.with(ModMask::ALT),
+                "super" | "cmd" | "command" | "meta" => m = m.with(ModMask::SUPER),
+                _ => {}
+            }
+        }
+        m
+    }
+}
+
+// ------------------------------------------------------------------
+// 输入事件（宿主 tap 回调输入，简化版）
+// ------------------------------------------------------------------
+
+/// tap 捕获到的输入事件（宿主程序把自己的输入类型转换过来后喂 Recorder）。
+///
+/// 坐标语义（DESIGN.md 6）：surface-local（录什么坐标回放什么坐标）。
+#[derive(Debug, Clone)]
+pub enum TappedEvent {
+    /// 指针移动（surface-local 坐标）。
+    Motion { x: f64, y: f64 },
+    /// 按钮按下/抬起。
+    Button { btn: u32, pressed: bool },
+    /// 按键按下/抬起（evdev keycode）。
+    Key { keycode: u32, pressed: bool },
+}
+
+// ------------------------------------------------------------------
+// 录制事件 / 录制结构（serde JSON，见 DESIGN.md 3.10）
+// ------------------------------------------------------------------
+
+/// 结构化录制（JSON/serde 序列化，取代旧 M/B/K 平铺行）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Recording {
+    /// 格式版本（当前 1）。
+    pub version: u32,
+    /// 事件流（时间序）。
+    pub events: Vec<RecordEvent>,
+    /// 全局间隔倍率（1.0 = 原速；>1 放慢，<1 加速）。
+    pub pacing: f32,
+}
+
+/// 录制事件（见 DESIGN.md 3.10）。
+///
+/// `interp` 只在 Motion 上出现：回放时在此事件与「下一个 Motion 事件」之间做
+/// 平滑插值（主人裁定②）。Loop/ScaleGap 是编辑指令标记，回放展开时消费掉。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RecordEvent {
+    /// 鼠标移动（surface-local 坐标）。
+    Motion { x: f64, y: f64, ts_ms: u64, interp: bool },
+    /// 按钮按下/抬起（btn 为 Linux input 码，如 BTN_LEFT）。
+    /// 无坐标字段：回放用「最近 Motion 事件」维护的光标坐标（见 replay）。
+    Button { btn: u32, pressed: bool, ts_ms: u64 },
+    /// 按键（KeyCombo：modifiers + keysym 名/字符；宿主内部 keysym -> keycode）。
+    Key {
+        combo: KeyCombo,
+        pressed: bool,
+        ts_ms: u64,
+    },
+    /// 循环标记：把此前到上一个 Loop 之间的事件重复 count 次（主人裁定②）。
+    /// 展开语义：原段本身算 1 次，重复段 ts 加偏移保证时间单调。
+    Loop { count: usize },
+    /// 间隔调整标记：把后续事件间隔乘以 factor（主人裁定②「减少点击间隔」）。
+    ScaleGap { factor: f32 },
+    /// 起终点标记（RecCommand::MarkStart/MarkEnd 插入；回放忽略，编辑/裁剪用）。
+    Mark { start: bool, ts_ms: u64 },
+}
+
+impl RecordEvent {
+    /// 事件时间戳（Loop/ScaleGap 无 ts，返回 0）。
+    pub fn ts_ms(&self) -> u64 {
+        match self {
+            RecordEvent::Motion { ts_ms, .. }
+            | RecordEvent::Button { ts_ms, .. }
+            | RecordEvent::Key { ts_ms, .. }
+            | RecordEvent::Mark { ts_ms, .. } => *ts_ms,
+            RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. } => 0,
+        }
+    }
+
+    /// 是否带时间戳（Loop/ScaleGap 标记无 ts）。
+    pub fn has_ts(&self) -> bool {
+        !matches!(self, RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. })
+    }
+}

@@ -11,7 +11,7 @@ default = []
 debug = []
 
 [workspace]
-members = ["test-client"]
+members = ["test-client", "crates/rec-core", "crates/rec-gui"]
 
 [dependencies]
 # calloop：主循环骨架（EventLoop/LoopSignal）。原经 smithay::reexports::calloop，
@@ -35,6 +35,8 @@ wayland-backend = "0.3"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 thiserror = "2"
 smallvec = "1"
-# Phase 3：结构化录制/回放（recording.rs；serde JSON 序列化，不兼容旧 M/B-K 格式）。
+# Phase 3：结构化录制/回放（rec-core crate 独立逻辑；宿主薄层 src/recording.rs
+# re-export + proxy 适配；serde JSON 序列化，不兼容旧 M/B-K 格式）。
+rec-core = { path = "crates/rec-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

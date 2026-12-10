@@ -1,0 +1,272 @@
+//! 录制控制（RecCommand / Recorder，见 DESIGN.md 3.10 起终点语义）。
+//!
+//! 从 automate/src/recording.rs 抽出（状态机逻辑不变，事件类型换成
+//! rec_core::TappedEvent / RecordEvent）。
+
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+use crate::keycode::{keycode_to_key, modifier_bit};
+use crate::types::{KeyCombo, ModMask, RecordEvent, Recording, RECORDING_VERSION, TappedEvent};
+
+/// 录制状态机（Idle / Arming / Recording）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RecState {
+    /// 未开始录制（on_tap 忽略）。
+    #[default]
+    Idle,
+    /// 待录：纯 Motion 不记录（忽略开头移动鼠标），第一个 Button/Key 才转 Recording。
+    Arming,
+    /// 录制中：每个 TappedEvent 写入事件流。
+    Recording,
+}
+
+/// 录制控制指令（宿主控制平面 rec 指令映射；主人裁定①起终点）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecCommand {
+    /// 进入待录：从第一个真实动作（click/key）才开始记录，忽略开头纯 motion。
+    Arm,
+    /// 手动打起点标记（Recording 态在事件流插入标记点）。
+    MarkStart,
+    /// 手动打终点标记。
+    MarkEnd,
+    /// 结束录制（事件流保留，仍可 save/export_json）。
+    Stop,
+}
+
+/// 结构化录制器：tap 回调驱动（宿主把自己的输入事件转换后喂 on_tap）。
+///
+/// 起终点语义（主人裁定①）：
+/// - `apply(Arm)` 后进入 Arming 态：纯 Motion 不记录，直到第一个 Button/Key
+///   才转 Recording 并开始记录（含触发它的那个动作）。
+/// - `apply(MarkStart/MarkEnd)` 在 Recording 态插入标记点（回放忽略，编辑用）。
+/// - `apply(Stop)` 结束录制；事件流保留，可 save/export_json。
+///
+/// 修饰键处理：ctrl/shift/alt/super 的按下/抬起事件不单独记录（它们是组合的
+/// 一部分，单独记录回放会错乱），只用于把后续普通键记录成组合键 KeyCombo。
+pub struct Recorder {
+    state: RecState,
+    events: Vec<RecordEvent>,
+    /// 录制起点（第一个记录事件时刻，ts_ms 相对基准）。
+    start: Option<Instant>,
+    /// 最近一次 Motion 坐标（Arming 态 Motion 不记录，但坐标仍跟踪）。
+    last_motion: (f64, f64),
+    /// 事件流里最近一次已记录 Motion 的坐标（Button 前是否需要补 Motion 用）。
+    last_recorded_motion: Option<(f64, f64)>,
+    /// 当前按下的修饰键（组合键 KeyCombo 用）。
+    mods: Vec<ModMask>,
+}
+
+impl Recorder {
+    /// 新建（Idle 态）。
+    pub fn new() -> Self {
+        Self {
+            state: RecState::Idle,
+            events: Vec::new(),
+            start: None,
+            last_motion: (0.0, 0.0),
+            last_recorded_motion: None,
+            mods: Vec::new(),
+        }
+    }
+
+    /// 当前状态（查询用）。
+    pub fn state(&self) -> RecState {
+        self.state
+    }
+
+    /// 当前事件流（查询用）。
+    pub fn events(&self) -> &[RecordEvent] {
+        &self.events
+    }
+
+    /// 当前事件流可变引用（编辑用：GUI 直接改 events 后 save）。
+    pub fn events_mut(&mut self) -> &mut Vec<RecordEvent> {
+        &mut self.events
+    }
+
+    /// 当前 pacing（查询用；录制端固定 1.0，编辑后可改）。
+    pub fn pacing(&self) -> f32 {
+        1.0
+    }
+
+    /// tap 回调（宿主把自己的输入事件转换后转调）：
+    /// 按 state 决定是否记录 + 起终点过滤。
+    pub fn on_tap(&mut self, ev: &TappedEvent) {
+        match self.state {
+            RecState::Idle => {}
+            RecState::Arming => match ev {
+                TappedEvent::Motion { x, y } => {
+                    // 纯 Motion 不记录（忽略开头移动鼠标），但坐标仍跟踪
+                    // （Button 回放光标基准兜底）。
+                    self.last_motion = (*x, *y);
+                }
+                TappedEvent::Button { .. } => {
+                    self.start_recording();
+                    self.record(ev);
+                }
+                TappedEvent::Key { keycode, pressed } => {
+                    if modifier_bit(*keycode).is_some() {
+                        // 修饰键按下是组合的一部分：转 Recording 态但不记录。
+                        self.start_recording();
+                        self.apply_modifier(*keycode, *pressed);
+                    } else {
+                        self.start_recording();
+                        self.record(ev);
+                    }
+                }
+            },
+            RecState::Recording => self.record(ev),
+        }
+    }
+
+    /// 应用控制指令（见 RecCommand）。
+    pub fn apply(&mut self, cmd: RecCommand) {
+        match cmd {
+            RecCommand::Arm => {
+                // 仅 Idle 态可 Arm（非 Idle 忽略：需重录先 stop 再 arm）。
+                if self.state == RecState::Idle {
+                    self.state = RecState::Arming;
+                    self.events.clear();
+                    self.start = None;
+                    self.last_motion = (0.0, 0.0);
+                    self.last_recorded_motion = None;
+                    self.mods.clear();
+                }
+            }
+            RecCommand::MarkStart | RecCommand::MarkEnd => {
+                if self.state == RecState::Recording {
+                    self.events.push(RecordEvent::Mark {
+                        start: matches!(cmd, RecCommand::MarkStart),
+                        ts_ms: self.now_ms(),
+                    });
+                }
+                // 非 Recording 态忽略。
+            }
+            RecCommand::Stop => {
+                // 结束录制；事件流保留（stop 后仍可 save/export_json）。
+                self.state = RecState::Idle;
+            }
+        }
+    }
+
+    /// 落盘 JSON（serde 序列化 Recording；文件写失败透传 io::Error）。
+    pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let json = serde_json::to_string_pretty(&self.recording_view())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        std::fs::write(path, json)
+    }
+
+    /// 结构化导出（留接口供图形界面）。
+    pub fn export_json(&self) -> String {
+        serde_json::to_string_pretty(&self.recording_view())
+            .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+    }
+
+    /// 紧凑单行导出（控制平面 rec export 用：TCP 协议每行一条响应，单行友好）。
+    pub fn export_json_compact(&self) -> String {
+        serde_json::to_string(&self.recording_view())
+            .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+    }
+
+    /// Arming 态第一个动作到达：转 Recording 态 + 记录起点（ts_ms 基准）。
+    fn start_recording(&mut self) {
+        if self.state != RecState::Recording {
+            self.state = RecState::Recording;
+            self.start = Some(Instant::now());
+        }
+    }
+
+    /// Recording 态记录一个 TappedEvent（起终点过滤已在外层完成）。
+    fn record(&mut self, ev: &TappedEvent) {
+        match ev {
+            TappedEvent::Motion { x, y } => {
+                self.last_motion = (*x, *y);
+                self.events.push(RecordEvent::Motion {
+                    x: *x,
+                    y: *y,
+                    ts_ms: self.now_ms(),
+                    interp: false,
+                });
+            }
+            TappedEvent::Button { btn, pressed } => {
+                // Button 无坐标字段：若事件流里最近记录的 Motion 坐标与当前
+                // 光标不一致（或从未记录过 Motion），先补一个 Motion 作回放
+                // 光标基准——否则回放 Button 坐标 (0,0) 错位。Arming 态纯
+                // Motion 不记录，补的正是「触发点击时鼠标所在处」。
+                if self.last_recorded_motion != Some(self.last_motion) {
+                    self.events.push(RecordEvent::Motion {
+                        x: self.last_motion.0,
+                        y: self.last_motion.1,
+                        ts_ms: self.now_ms(),
+                        interp: false,
+                    });
+                    self.last_recorded_motion = Some(self.last_motion);
+                }
+                self.events.push(RecordEvent::Button {
+                    btn: *btn,
+                    pressed: *pressed,
+                    ts_ms: self.now_ms(),
+                });
+            }
+            TappedEvent::Key { keycode, pressed } => {
+                // 普通键（非修饰键）：记成组合键（modifiers = 当前按下的修饰键）。
+                let combo = KeyCombo {
+                    modifiers: self.combo_mods(),
+                    key: keycode_to_key(*keycode),
+                };
+                self.events.push(RecordEvent::Key {
+                    combo,
+                    pressed: *pressed,
+                    ts_ms: self.now_ms(),
+                });
+            }
+        }
+    }
+
+    /// 修饰键按下/抬起：维护当前按下的修饰键集合（不产生事件）。
+    fn apply_modifier(&mut self, keycode: u32, pressed: bool) {
+        let Some(bit) = modifier_bit(keycode) else {
+            return;
+        };
+        if pressed {
+            if !self.mods.contains(&bit) {
+                self.mods.push(bit);
+            }
+        } else {
+            self.mods.retain(|m| *m != bit);
+        }
+    }
+
+    /// 当前修饰键集合 -> ModMask（从 EMPTY 逐位 with 构造）。
+    fn combo_mods(&self) -> ModMask {
+        let mut m = ModMask::EMPTY;
+        for &b in &self.mods {
+            m = m.with(b);
+        }
+        m
+    }
+
+    /// 相对录制起点的毫秒（未开始时为 0）。
+    fn now_ms(&self) -> u64 {
+        self.start
+            .map(|s| s.elapsed().as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// 组装待序列化的 Recording（pacing 录制端固定 1.0，编辑/图形界面日后改）。
+    fn recording_view(&self) -> Recording {
+        Recording {
+            version: RECORDING_VERSION,
+            events: self.events.clone(),
+            pacing: 1.0,
+        }
+    }
+}
+
+impl Default for Recorder {
+    fn default() -> Self {
+        Self::new()
+    }
+}

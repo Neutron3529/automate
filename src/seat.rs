@@ -226,7 +226,9 @@ struct SharedRecorderTap {
 impl TapSink for SharedRecorderTap {
     fn on_input(&self, ev: &TappedEvent) {
         // lock 不会失败：on_input 不重入、无 panic 路径（毒锁不可能出现）。
-        self.rec.lock().unwrap().on_tap(ev);
+        // proxy::TappedEvent -> rec_core::TappedEvent 转换后喂 Recorder。
+        let rec_ev = crate::recording::tap_to_rec(ev);
+        self.rec.lock().unwrap().on_tap(&rec_ev);
     }
 }
 

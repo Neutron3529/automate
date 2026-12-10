@@ -1,0 +1,14 @@
+[package]
+name = "rec-gui"
+version = "0.1.0"
+edition = "2024"
+description = "automate 录制图形界面（iced）：连接控制平面 / 录制命令 / 编辑录制结果 / 重放"
+
+# 主人裁定（2026-12-11）：图形界面开新 crate（负责连接端口/发送各种录制命令/
+# 编辑录制结果/重放录制结果），日后可能尝试多种图形界面——本 crate 只依赖
+# rec-core（录制/回放/编辑逻辑）+ iced，与 automate 解耦（走 TCP 控制平面协议）。
+
+[dependencies]
+iced = "0.14"
+rec-core = { path = "../rec-core" }
+serde_json = "1"

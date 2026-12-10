@@ -1,0 +1,568 @@
+//! rec-gui —— automate 录制图形界面（iced）。
+//!
+//! 主人中期目标「编辑录制内容的图形界面」交付物（2026-12-11）：
+//! - 连接控制平面（host/port 输入 + 端口文件发现 + 测试连接）；
+//! - 发送录制命令（rec arm / mark start / mark end / stop / export）；
+//! - 编辑录制结果（加载 JSON -> 事件列表 -> 删除/interp/移动/插入/Loop/ScaleGap/
+//!   pacing/按 Mark 裁剪 -> 保存）；
+//! - 重放录制结果（rec replay <path> [speed]，经控制平面注入）。
+//!
+//! 架构：只依赖 rec-core（录制/回放/编辑逻辑）+ iced；与 automate 解耦（TCP 控制
+//! 平面协议，见 control.rs）。日后换图形界面框架（slint/gpui/tauri）只需重写本
+//! crate，rec-core 与 automate 不动。
+//!
+//! 用法：cargo run -p rec-gui
+
+mod control;
+mod editor;
+
+use iced::widget::{button, column, container, row, scrollable, text, text_input};
+use iced::{Element, Task};
+
+use rec_core::{KeyCombo, ModMask, RecordEvent, Recording};
+
+fn main() -> iced::Result {
+    iced::application(App::new, App::update, view).run()
+}
+
+// ------------------------------------------------------------------ 状态
+
+struct App {
+    // 连接
+    host: String,
+    port: String,
+    port_dir: String,
+    log: Vec<String>,
+    connected: bool,
+    // 录制编辑
+    rec_path: String,
+    recording: Option<Recording>,
+    selected: Option<usize>,
+    // 输入缓冲
+    custom_cmd: String,
+    replay_speed: String,
+    loop_count: String,
+    gap_factor: String,
+    pacing: String,
+    new_key: String,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    HostChanged(String),
+    PortChanged(String),
+    PortDirChanged(String),
+    CustomCmdChanged(String),
+    RecPathChanged(String),
+    ReplaySpeedChanged(String),
+    LoopCountChanged(String),
+    GapFactorChanged(String),
+    PacingChanged(String),
+    NewKeyChanged(String),
+    DiscoverPort,
+    TestConnect,
+    /// 发送固定 rec 命令（arm / mark start / mark end / stop / export）。
+    SendRec(&'static str),
+    SendCustom,
+    SendReplay,
+    LoadRecording,
+    SaveRecording,
+    SelectEvent(usize),
+    DeleteSelected,
+    ToggleInterp,
+    MoveSelectedUp,
+    MoveSelectedDown,
+    InsertMotion,
+    InsertButton,
+    InsertKey,
+    /// 应用参数输入（loop count / gap factor / pacing）。
+    ApplyParams,
+    /// 按 Mark 起终点裁剪。
+    TrimToMarks,
+    ConnectDone(Result<Vec<String>, String>),
+    CmdDone(Result<String, String>),
+}
+
+impl App {
+    fn new() -> Self {
+        let port_dir = control::DEFAULT_PORT_DIR.to_string();
+        // 启动即发现端口（端口文件存在则填入）。
+        let port = control::discover_port(&port_dir).unwrap_or_default();
+        Self {
+            host: "127.0.0.1".to_string(),
+            port,
+            port_dir,
+            log: vec!["rec-gui 启动（连接控制平面 -> 录制命令 -> 编辑 -> 重放）".to_string()],
+            connected: false,
+            rec_path: "/me/fakehome/automate/recording.json".to_string(),
+            recording: None,
+            selected: None,
+            custom_cmd: String::new(),
+            replay_speed: "1".to_string(),
+            loop_count: "2".to_string(),
+            gap_factor: "1".to_string(),
+            pacing: "1".to_string(),
+            new_key: "a".to_string(),
+        }
+    }
+
+    fn log(&mut self, line: impl Into<String>) {
+        self.log.push(line.into());
+        if self.log.len() > 500 {
+            let drop = self.log.len() - 500;
+            self.log.drain(..drop);
+        }
+    }
+
+    fn update(&mut self, msg: Message) -> Task<Message> {
+        match msg {
+            Message::HostChanged(v) => self.host = v,
+            Message::PortChanged(v) => self.port = v,
+            Message::PortDirChanged(v) => self.port_dir = v,
+            Message::CustomCmdChanged(v) => self.custom_cmd = v,
+            Message::RecPathChanged(v) => self.rec_path = v,
+            Message::ReplaySpeedChanged(v) => self.replay_speed = v,
+            Message::LoopCountChanged(v) => self.loop_count = v,
+            Message::GapFactorChanged(v) => self.gap_factor = v,
+            Message::PacingChanged(v) => self.pacing = v,
+            Message::NewKeyChanged(v) => self.new_key = v,
+            Message::DiscoverPort => {
+                match control::discover_port(&self.port_dir) {
+                    Ok(port) => {
+                        self.port = port.clone();
+                        self.log(format!("发现端口: {port}（{}）", self.port_dir));
+                    }
+                    Err(e) => self.log(format!("发现端口失败: {e}")),
+                }
+            }
+            Message::TestConnect => {
+                let host = self.host.clone();
+                let port = self.port.clone();
+                return Task::perform(async move { control::test_connect(&host, &port) }, Message::ConnectDone);
+            }
+            Message::ConnectDone(res) => match res {
+                Ok(banner) => {
+                    self.connected = true;
+                    self.log(format!("连接成功: {}", banner.join(" | ")));
+                }
+                Err(e) => {
+                    self.connected = false;
+                    self.log(format!("连接失败: {e}"));
+                }
+            },
+            Message::SendRec(kind) => {
+                let cmd = match kind {
+                    "arm" => "rec arm",
+                    "mark start" => "rec mark start",
+                    "mark end" => "rec mark end",
+                    "stop" => "rec stop",
+                    "export" => "rec export",
+                    _ => return Task::none(),
+                };
+                return self.send(cmd);
+            }
+            Message::SendCustom => {
+                let cmd = self.custom_cmd.trim().to_string();
+                if cmd.is_empty() {
+                    self.log("自定义命令为空");
+                    return Task::none();
+                }
+                return self.send(&cmd);
+            }
+            Message::SendReplay => {
+                let path = self.rec_path.trim().to_string();
+                let speed = self.replay_speed.trim().to_string();
+                let cmd = if speed.is_empty() {
+                    format!("rec replay {path}")
+                } else {
+                    format!("rec replay {path} {speed}")
+                };
+                return self.send(&cmd);
+            }
+            Message::LoadRecording => {
+                let path = self.rec_path.trim().to_string();
+                match editor::load_recording(&path) {
+                    Ok(rec) => {
+                        self.log(format!(
+                            "加载录制: {} 事件（pacing={}）",
+                            rec.events.len(),
+                            rec.pacing
+                        ));
+                        self.recording = Some(rec);
+                        self.selected = None;
+                        self.pacing = self.recording.as_ref().map(|r| r.pacing.to_string()).unwrap_or_else(|| "1".to_string());
+                    }
+                    Err(e) => self.log(format!("加载失败: {e}")),
+                }
+            }
+            Message::SaveRecording => {
+                let path = self.rec_path.trim().to_string();
+                match self.recording.as_ref() {
+                    Some(rec) => match editor::save_recording(&path, rec) {
+                        Ok(()) => self.log(format!("保存录制: {path}")),
+                        Err(e) => self.log(format!("保存失败: {e}")),
+                    },
+                    None => self.log("没有可保存的录制（先加载）"),
+                }
+            }
+            Message::SelectEvent(idx) => {
+                self.selected = Some(idx);
+                if let Some(rec) = &self.recording {
+                    self.log(editor::event_line(rec, idx));
+                }
+            }
+            Message::DeleteSelected => {
+                if let (Some(rec), Some(idx)) = (self.recording.as_mut(), self.selected) {
+                    if rec_core::edit::delete_event(rec, idx) {
+                        self.log(format!("删除事件 {idx}"));
+                        self.selected = None;
+                    } else {
+                        self.log(format!("删除失败: 下标 {idx} 越界"));
+                    }
+                }
+            }
+            Message::ToggleInterp => {
+                if let (Some(rec), Some(idx)) = (self.recording.as_mut(), self.selected) {
+                    if rec_core::edit::set_interp(rec, idx, !matches!(rec.events.get(idx), Some(RecordEvent::Motion { interp: true, .. }))) {
+                        self.log(format!("切换 interp @ {idx}"));
+                    } else {
+                        self.log(format!("interp 切换失败: 事件 {idx} 不是 Motion"));
+                    }
+                }
+            }
+            Message::MoveSelectedUp => {
+                if let (Some(rec), Some(idx)) = (self.recording.as_mut(), self.selected) {
+                    if idx > 0 && rec_core::edit::move_event(rec, idx, idx - 1) {
+                        self.selected = Some(idx - 1);
+                        self.log(format!("移动事件 {idx} -> {}", idx - 1));
+                    }
+                }
+            }
+            Message::MoveSelectedDown => {
+                if let (Some(rec), Some(idx)) = (self.recording.as_mut(), self.selected) {
+                    if rec_core::edit::move_event(rec, idx, idx + 1) {
+                        self.selected = Some(idx + 1);
+                        self.log(format!("移动事件 {idx} -> {}", idx + 1));
+                    }
+                }
+            }
+            Message::InsertMotion => {
+                if let Some(rec) = self.recording.as_mut() {
+                    let idx = self.selected.unwrap_or(rec.events.len());
+                    rec_core::edit::insert_event(
+                        rec,
+                        idx,
+                        RecordEvent::Motion { x: 0.0, y: 0.0, ts_ms: 0, interp: false },
+                    );
+                    self.selected = Some(idx);
+                    self.log(format!("插入 Motion @ {idx}"));
+                }
+            }
+            Message::InsertButton => {
+                if let Some(rec) = self.recording.as_mut() {
+                    let idx = self.selected.unwrap_or(rec.events.len());
+                    rec_core::edit::insert_event(
+                        rec,
+                        idx,
+                        RecordEvent::Button { btn: 0x110, pressed: true, ts_ms: 0 },
+                    );
+                    self.selected = Some(idx);
+                    self.log(format!("插入 Button(BTN_LEFT) @ {idx}"));
+                }
+            }
+            Message::InsertKey => {
+                if let Some(rec) = self.recording.as_mut() {
+                    let key = self.new_key.trim().to_string();
+                    if key.is_empty() {
+                        self.log("插入 Key 失败: 键名为空");
+                        return Task::none();
+                    }
+                    let idx = self.selected.unwrap_or(rec.events.len());
+                    rec_core::edit::insert_event(
+                        rec,
+                        idx,
+                        RecordEvent::Key {
+                            combo: KeyCombo { modifiers: ModMask::EMPTY, key },
+                            pressed: true,
+                            ts_ms: 0,
+                        },
+                    );
+                    self.selected = Some(idx);
+                    self.log(format!("插入 Key @ {idx}"));
+                }
+            }
+            Message::ApplyParams => {
+                // 先收集日志消息（避免 as_mut 借用期间调 self.log 双重借用）。
+                let mut msgs: Vec<String> = Vec::new();
+                if let Some(rec) = self.recording.as_mut() {
+                    // pacing（全局）。
+                    if let Ok(p) = self.pacing.trim().parse::<f32>() {
+                        rec_core::edit::set_pacing(rec, p);
+                        msgs.push(format!("pacing = {p}"));
+                    }
+                    // 选中事件：Loop count / ScaleGap factor。
+                    if let Some(idx) = self.selected {
+                        if let Ok(c) = self.loop_count.trim().parse::<usize>() {
+                            if rec_core::edit::set_loop_count(rec, idx, c) {
+                                msgs.push(format!("Loop count = {c} @ {idx}"));
+                            }
+                        }
+                        if let Ok(f) = self.gap_factor.trim().parse::<f32>() {
+                            if rec_core::edit::set_scale_gap(rec, idx, f) {
+                                msgs.push(format!("ScaleGap factor = {f} @ {idx}"));
+                            }
+                        }
+                    }
+                }
+                for m in msgs {
+                    self.log(m);
+                }
+            }
+            Message::TrimToMarks => {
+                if let Some(rec) = self.recording.as_mut() {
+                    // 找 Mark start/end 的 ts，按 [start, end] 裁剪。
+                    let marks: Vec<(bool, u64)> = rec
+                        .events
+                        .iter()
+                        .filter_map(|ev| match ev {
+                            RecordEvent::Mark { start, ts_ms } => Some((*start, *ts_ms)),
+                            _ => None,
+                        })
+                        .collect();
+                    let start = marks.iter().find(|(s, _)| !*s).map(|(_, t)| *t).unwrap_or(0);
+                    let end = marks.iter().find(|(s, _)| *s).map(|(_, t)| *t).unwrap_or(u64::MAX);
+                    if start > end {
+                        self.log("裁剪失败: Mark 顺序不对（start 应 < end）");
+                        return Task::none();
+                    }
+                    rec_core::edit::trim(rec, start, end);
+                    self.selected = None;
+                    self.log(format!("按 Mark 裁剪: [{start}, {end}]ms"));
+                }
+            }
+            Message::CmdDone(res) => match res {
+                Ok(resp) => self.log(format!("> {resp}")),
+                Err(e) => self.log(format!("命令失败: {e}")),
+            },
+        }
+        Task::none()
+    }
+
+    /// 发送命令（短连接，异步 Task）。
+    fn send(&mut self, cmd: &str) -> Task<Message> {
+        let host = self.host.clone();
+        let port = self.port.clone();
+        let cmd = cmd.to_string();
+        self.log(format!("-> {cmd}"));
+        Task::perform(async move { control::send_cmd(&host, &port, &cmd) }, Message::CmdDone)
+    }
+}
+
+// ------------------------------------------------------------------ 视图
+
+fn view(app: &App) -> Element<'_, Message> {
+    let header = text("automate 录制 GUI（rec-gui）").size(18);
+
+    // 连接区
+    let conn = row![
+        text("host"),
+        text_input("127.0.0.1", &app.host)
+            .on_input(Message::HostChanged)
+            .width(120),
+        text("port"),
+        text_input("端口", &app.port)
+            .on_input(Message::PortChanged)
+            .width(80),
+        text("端口目录"),
+        text_input("/me/fakehome/automate", &app.port_dir)
+            .on_input(Message::PortDirChanged)
+            .width(200),
+        button("发现端口").on_press(Message::DiscoverPort),
+        button("测试连接").on_press(Message::TestConnect),
+        text(if app.connected { "[已连接]" } else { "[未连接]" }),
+    ]
+    .spacing(8);
+
+    // 录制命令区
+    let rec_cmds = row![
+        button("rec arm").on_press(Message::SendRec("arm")),
+        button("mark start").on_press(Message::SendRec("mark start")),
+        button("mark end").on_press(Message::SendRec("mark end")),
+        button("stop").on_press(Message::SendRec("stop")),
+        button("export").on_press(Message::SendRec("export")),
+    ]
+    .spacing(8);
+
+    // 自定义命令 + 重放
+    let custom = row![
+        text_input("任意命令（clicker DSL）", &app.custom_cmd)
+            .on_input(Message::CustomCmdChanged)
+            .on_submit(Message::SendCustom)
+            .width(280),
+        button("发送").on_press(Message::SendCustom),
+        text("speed"),
+        text_input("1", &app.replay_speed)
+            .on_input(Message::ReplaySpeedChanged)
+            .width(60),
+        button("重放").on_press(Message::SendReplay),
+    ]
+    .spacing(8);
+
+    // 编辑区：路径 + 加载/保存
+    let edit_path = row![
+        text_input("录制文件路径", &app.rec_path)
+            .on_input(Message::RecPathChanged)
+            .width(320),
+        button("加载").on_press(Message::LoadRecording),
+        button("保存").on_press(Message::SaveRecording),
+    ]
+    .spacing(8);
+
+    // 事件列表（点击选中）
+    let event_list: Element<'_, Message> = match &app.recording {
+        Some(rec) => {
+            let mut col = column![].spacing(2);
+            for (idx, ev) in rec.events.iter().enumerate() {
+                let selected = app.selected == Some(idx);
+                let line = format!("{} {}", if selected { ">" } else { " " }, rec_core::edit::event_summary(ev));
+                let btn = button(text(line).size(13)).on_press(Message::SelectEvent(idx));
+                col = col.push(btn);
+            }
+            scrollable(col).height(iced::Length::Fixed(220.0)).into()
+        }
+        None => text("（未加载录制：输入路径后点「加载」）").into(),
+    };
+
+    // 编辑操作
+    let edit_ops = row![
+        button("删除").on_press(Message::DeleteSelected),
+        button("interp").on_press(Message::ToggleInterp),
+        button("上移").on_press(Message::MoveSelectedUp),
+        button("下移").on_press(Message::MoveSelectedDown),
+        button("插入 Motion").on_press(Message::InsertMotion),
+        button("插入 Button").on_press(Message::InsertButton),
+        text_input("key", &app.new_key)
+            .on_input(Message::NewKeyChanged)
+            .width(70),
+        button("插入 Key").on_press(Message::InsertKey),
+        button("按 Mark 裁剪").on_press(Message::TrimToMarks),
+    ]
+    .spacing(8);
+
+    // 参数编辑
+    let params = row![
+        text("loop"),
+        text_input("count", &app.loop_count)
+            .on_input(Message::LoopCountChanged)
+            .width(60),
+        text("gap"),
+        text_input("factor", &app.gap_factor)
+            .on_input(Message::GapFactorChanged)
+            .width(60),
+        text("pacing"),
+        text_input("pacing", &app.pacing)
+            .on_input(Message::PacingChanged)
+            .width(60),
+        button("应用参数").on_press(Message::ApplyParams),
+    ]
+    .spacing(8);
+
+    // 日志区
+    let log: Element<'_, Message> = {
+        let mut col = column![].spacing(1);
+        for line in app.log.iter().rev() {
+            col = col.push(text(line.clone()).size(12));
+        }
+        scrollable(col).height(iced::Length::Fixed(160.0)).into()
+    };
+
+    container(
+        column![
+            header,
+            conn,
+            rec_cmds,
+            custom,
+            edit_path,
+            event_list,
+            edit_ops,
+            params,
+            log,
+        ]
+        .spacing(10)
+        .padding(12),
+    )
+    .into()
+}
+
+// ------------------------------------------------------------------ 测试（editor 逻辑 + 编辑操作）
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// load/save round-trip：保存的录制加载回来结构一致。
+    #[test]
+    fn load_save_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("rec-gui-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rec.json");
+        let rec = Recording {
+            version: rec_core::RECORDING_VERSION,
+            events: vec![
+                RecordEvent::Motion { x: 1.0, y: 2.0, ts_ms: 0, interp: true },
+                RecordEvent::Button { btn: 0x110, pressed: true, ts_ms: 100 },
+            ],
+            pacing: 1.5,
+        };
+        editor::save_recording(path.to_str().unwrap(), &rec).unwrap();
+        let loaded = editor::load_recording(path.to_str().unwrap()).unwrap();
+        assert_eq!(loaded, rec);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 编辑操作：interp / loop count / delete / pacing / trim（Mark 裁剪）。
+    #[test]
+    fn edit_ops() {
+        let mut rec = Recording {
+            version: rec_core::RECORDING_VERSION,
+            events: vec![
+                RecordEvent::Motion { x: 1.0, y: 2.0, ts_ms: 0, interp: false },
+                RecordEvent::Button { btn: 0x110, pressed: true, ts_ms: 100 },
+                RecordEvent::Loop { count: 2 },
+            ],
+            pacing: 1.0,
+        };
+        // interp 切换。
+        assert!(rec_core::edit::set_interp(&mut rec, 0, true));
+        assert!(matches!(rec.events[0], RecordEvent::Motion { interp: true, .. }));
+        // loop count。
+        assert!(rec_core::edit::set_loop_count(&mut rec, 2, 5));
+        // 删除 Button。
+        assert!(rec_core::edit::delete_event(&mut rec, 1));
+        assert_eq!(rec.events.len(), 2);
+        // pacing。
+        rec_core::edit::set_pacing(&mut rec, 2.0);
+        assert_eq!(rec.pacing, 2.0);
+        // Mark 裁剪：加 Mark(50)/Mark(200)，trim(0, 150) 后 Motion/Loop/Mark(50) 保留，Mark(200) 删。
+        rec.events.push(RecordEvent::Mark { start: true, ts_ms: 50 });
+        rec.events.push(RecordEvent::Mark { start: false, ts_ms: 200 });
+        rec_core::edit::trim(&mut rec, 0, 150);
+        assert_eq!(rec.events.len(), 3);
+        // 校验通过。
+        assert!(rec_core::validate(&rec).is_empty());
+    }
+
+    /// validate 报错：版本非法 / pacing 非法。
+    #[test]
+    fn validate_bad() {
+        let mut rec = Recording {
+            version: 999,
+            events: vec![],
+            pacing: 1.0,
+        };
+        assert!(!rec_core::validate(&rec).is_empty());
+        rec.version = rec_core::RECORDING_VERSION;
+        rec.pacing = -1.0;
+        assert!(!rec_core::validate(&rec).is_empty());
+    }
+}
