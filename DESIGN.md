@@ -731,6 +731,24 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 
 **验证**：`cargo build`（默认关）后 `strings target/debug/automate | grep AUTOMATE_` 不含被隔离 env 名；`cargo build --features debug` 后含；回归（lib 9 单测 + proxy/record/x11_bridge/seat/control smoke）在两种 build 下全绿。
 
+### 8.10 bridge Xwayland rootful 模式裁定 + rootless 远期目标（主人裁定）
+
+**当前裁定（rootful）**：bridge Xwayland 不带 `-rootless`、带 `-fullscreen` 启动（x11_bridge.rs spawn）。rootful 模式下 Xwayland 自身创建 root window 的全屏 Wayland surface（xdg_toplevel），X 窗口在 root window 内由 X server 合成渲染，**Xwayland 自身即 WM**——不需要外部 XWM，也不需要 Composite redirect。参考 agent-seat-linux 架构：X11 应用启动独立私有 rootful Xwayland 当兼容层。验证：glxgears 齿轮弹出可见（截图）、FPS≈282（vsync 节奏）、xmessage 注入链路通、capture 读回非全黑、五 smoke + lib 单测全绿。
+
+**rootless 为什么是远期目标**（排查结论，证据链完整）：
+
+1. rootless 模式 `ensure_surface_for_window`（xwayland-window.c）要求 `window->redirectDraw == RedirectDrawManual` 才为 X 窗口创建 per-window Wayland surface，否则 return NULL 不创建；
+2. redirectDraw 要靠 Composite 扩展的 `XCompositeRedirectWindow` / `RedirectSubwindows` 设置；
+3. **Xwayland 拒绝普通 X 客户端做 redirect**：compext.c 的 `VERIFY_WINDOW(..., DixSetAttrAccess|DixManageAccess|DixBlendAccess)` 权限检查 → 一律 BadAccess（code=10）。实验验证：新建窗口、别人的窗口、root、抢 SubstructureRedirect 之后、:0 KWin XWayland 上同样 BadAccess；
+4. redirect 权限只跟 **-wm client 身份**绑定（Xwayland 启动参数 `-wm <fd>` 指定的连接，KWin XWayland 靠这个让 KWin 当 WM 做 redirect）；
+5. 原「WM 替身」设计（bridge 内外部客户端发 redirect）从根本上被 Xwayland 权限拒绝 → rootless 缺 WM 时 X 窗口永远不显示（redirectDraw 停在 None，Xwayland 不发 xdg_surface/xdg_toplevel 请求）。
+
+**rootless -wm client 方案（远期优化方向）**：Xwayland 带 `-wm <fd>` 启动 + WM client 线程经 socketpair 连接做 `RedirectSubwindows(root)`，实验验证有 redirect 权限（普通客户端 BadAccess，-wm client 成功）。**但存在深层坑未解**：-wm client 连接存在时，后续 X 客户端（xmessage 等）连接/窗口创建异常——xmessage 能连上（有 socket fd）但卡在 `poll_schedule_timeout`、窗口不创建（root 子窗口=0）；第二个连接 XOpenDisplay 握手超时；对比无 -wm 时 xmessage 窗口正常创建；WM client 做完 redirect 后断开连接再放行 xmessage 仍超时。疑似 Xwayland 内部问题（AddClientOnOpenFD 的 -wm client 进入事件循环后影响后续连接处理），strace 被 Yama `ptrace_scope=1` 限制无法看堆栈，根因未定位。做 rootless 前须先解此坑。
+
+**rootful 附带发现（WM 替身坏请求干扰）**：rootless 时代的 WM 替身线程（redirectDraw 管理 + 焦点管理）发出的 `XCompositeRedirectWindow`（BadAccess）/ `XSetInputFocus`（BadLength）坏请求会干扰 X server 请求处理——rootful 模式 X server 合成正常（XGetImage 读 root window / X 窗口均有内容）但 Xwayland 提交给 surface 的 buffer 内容全黑（capture 读回全黑）。禁用 WM 替身线程后齿轮正常显示。rootful 模式已移除 WM 替身线程（spawn 不再 spawn_focus_manager，wm_ready 直接 true，focus_stop/focus_thread=None；spawn_focus_manager / focus_manager_loop 保留为 `#[allow(dead_code)]` 作 rootless 远期参考）。
+
+**rootful 局限（远期改进点）**：root window 默认 640x480（`-fullscreen` 让 Wayland surface 匹配 wl_output 尺寸，但 X server root window 尺寸不变），X 窗口大于 640x480 区域会被裁剪；大窗口 X 应用需 `-geometry` 匹配屏幕逻辑尺寸，或待 rootless -wm client 方案解坑后回归 rootless（per-window surface，窗口语义更自然）。
+
 ---
 
 ## 9. 待确认项（实施中落实）

@@ -197,7 +197,18 @@ impl X11Bridge {
             // （默认 "Xwayland" 走 PATH；调试期可指向带符号编译版，gdb 分析用）。
             std::env::var("AUTOMATE_XWAYLAND_BIN").unwrap_or_else(|_| "Xwayland".to_string()),
         );
-        cmd.arg("-rootless")
+        // rootful 模式（主人裁定，见 DESIGN.md 3.5 / 8.8）：不带 -rootless，Xwayland
+        // 自身创建 root window 的全屏 Wayland surface（xdg_toplevel），X 窗口在 root
+        // window 内由 X server 合成渲染，Xwayland 自身即 WM——不需要外部 XWM，也
+        // 不需要 Composite redirect（rootless 模式 ensure_surface_for_window 要求
+        // redirectDraw==Manual 才建 per-window surface，而 Xwayland 拒绝普通客户端
+        // 做 redirect（BadAccess），rootless 缺 WM 时窗口永远不显示，详见 DESIGN.md
+        // 远期目标节）。rootless -wm client 方案作远期优化方向。
+        //
+        // -fullscreen：rootful surface 匹配 wl_output 尺寸（默认 640x480 过小，
+        // X 窗口大于它会被裁剪；fullscreen 让 surface 跟屏幕同尺寸，X 窗口完整
+        // 可见，是 rootful Xwayland 的标准放置模式）。
+        cmd.arg("-fullscreen")
             .arg("-listenfd")
             .arg(listener.as_fd().as_raw_fd().to_string())
             .arg("-displayfd")
@@ -343,13 +354,16 @@ impl X11Bridge {
             ))
         })?;
 
-        // 10. WM 替身线程（redirectDraw 管理 + 焦点管理，见模块头注释）。
-        //     线程内部轮询 connect X server socket（Xwayland 启动后 socket 才
-        //     可用），连上后握手 + 监听窗口事件 + 初始 redirect；就绪后置
-        //     wm_ready（detect 基线采集前等待，避免 WM 替身自身连接误判）。
-        let wm_ready = Arc::new(AtomicBool::new(false));
-        let (focus_stop, focus_thread) =
-            spawn_focus_manager(socket_path.clone(), wm_ready.clone());
+        // 10. rootful 模式不启动 WM 替身线程：Xwayland rootful 自身即 WM
+        //     （root window 全屏 surface，X 窗口由 X server 合成渲染），
+        //     不需要 rootless 时代的 redirectDraw 管理 / 焦点管理 workaround。
+        //     实验证实 WM 替身发出的 XCompositeRedirectWindow(BadAccess) /
+        //     XSetInputFocus(BadLength) 坏请求会干扰 X server 请求处理，导致
+        //     rootful 模式画面全黑（禁用后齿轮正常显示）。rootless -wm client
+        //     方案作远期优化方向，见 DESIGN.md 8.8。
+        //     wm_ready 直接置 true：rootful 无 WM 替身连接，detect 基线采集
+        //     无需等待 WM 替身就绪。
+        let wm_ready = Arc::new(AtomicBool::new(true));
 
         Ok(Self {
             child: Some(child),
@@ -357,8 +371,8 @@ impl X11Bridge {
             socket_path,
             symlink_path,
             lock_path,
-            focus_stop: Some(focus_stop),
-            focus_thread: Some(focus_thread),
+            focus_stop: None,
+            focus_thread: None,
             wm_ready,
         })
     }
@@ -452,6 +466,7 @@ fn find_free_display_number() -> Result<u32> {
 /// ("Composite") → 初始 RedirectSubwindows → 监听 root 的 SubstructureNotify：
 /// CreateNotify -> RedirectWindow、MapNotify -> XSetInputFocus。stop 置 true
 /// 后线程退出。
+#[allow(dead_code)] // rootful 模式不调用；rootless 远期目标参考（DESIGN.md 8.8）
 fn spawn_focus_manager(
     socket_path: PathBuf,
     wm_ready: Arc<AtomicBool>,
@@ -479,6 +494,7 @@ fn spawn_focus_manager(
 ///      Xwayland rootless 据此创建 toplevel surface）；
 ///    - MapNotify -> XSetInputFocus（无 WM 时 X server 焦点默认 PointerRoot/None，
 ///      X11 app 收不到键盘事件）。
+#[allow(dead_code)] // rootful 模式不调用；rootless 远期目标参考（DESIGN.md 8.8）
 fn focus_manager_loop(
     socket_path: &Path,
     stop: Arc<AtomicBool>,
