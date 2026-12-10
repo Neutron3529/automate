@@ -90,6 +90,26 @@ const COMPOSITE_REQ_REDIRECT_WINDOW: u8 = 1; // X_CompositeRedirectWindow（comp
 const COMPOSITE_REQ_REDIRECT_SUBWINDOWS: u8 = 2; // X_CompositeRedirectSubwindows
 const COMPOSITE_REDIRECT_MANUAL: u8 = 1; // CompositeRedirectManual（composite.h）
 
+// 放置 WM client 用（rootful 模式的客户窗口放置，见 spawn_placement_wm 注释）。
+//
+// rootful Xwayland 自身创建 root window 的全屏 Wayland surface（合成/redirect
+// 由 Xwayland 自己做），但**客户窗口的放置/最大化/移动仍需要 WM client**：
+// 无 WM 时 X11 客户窗口（PvZ/glxgears/xmessage）停在默认几何（root 左上角 +
+// 应用请求尺寸），bridge root 其余黑（主人反馈 PvZ 只显示左上角一块的根因）。
+// 放置 WM 只做 MapRequest -> XConfigureWindow(0,0,W,H) 放置，**不做**
+// Composite redirect / XSetInputFocus（agent-10 实测坏请求干扰 X server 致黑屏，
+// 见 spawn 注释）。
+const X_QUERY_TREE: u8 = 15; // X_QueryTree（Xproto.h）
+const X_CONFIGURE_WINDOW: u8 = 12; // X_ConfigureWindow（Xproto.h）
+const X_MAP_WINDOW: u8 = 8; // X_MapWindow（Xproto.h）
+const SUBSTRUCTURE_REDIRECT_MASK: u32 = 1 << 20; // SubstructureRedirectMask（X.h）
+const MAP_REQUEST_EVENT: u8 = 20; // MapRequest 事件 type（X.h）
+// ConfigureWindow 的 value mask 位（X.h：CWX/CWY/CWWidth/CWHeight）。
+const CW_X: u16 = 1 << 0;
+const CW_Y: u16 = 1 << 1;
+const CW_WIDTH: u16 = 1 << 2;
+const CW_HEIGHT: u16 = 1 << 3;
+
 /// 焦点管理线程等待 X server socket 可连接的超时（Xwayland 启动后 socket
 /// 才可用；displayfd 回写 ≠ X server 完全就绪，轮询 connect 兜底）。
 const FOCUS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -109,12 +129,12 @@ pub struct X11Bridge {
     symlink_path: PathBuf,
     /// lock 文件路径（/tmp/.X<N>-lock，我们创建占位防冲突，kill 时清理）。
     lock_path: PathBuf,
-    /// 焦点管理线程 stop 标志（kill 时置 true，线程 read 超时轮询后退出）。
+    /// 放置 WM client 线程 stop 标志（kill 时置 true，线程 read 超时轮询后退出）。
     focus_stop: Option<Arc<AtomicBool>>,
-    /// 焦点管理线程句柄（kill 时 join）。
+    /// 放置 WM client 线程句柄（kill 时 join）。
     focus_thread: Option<JoinHandle<()>>,
-    /// WM 替身就绪标志（connect + 握手 + 监听 + 初始 redirect 完成后置 true）。
-    /// detect 的 X11 路基线采集前等待此标志，确保 WM 替身自身的 X 连接落入
+    /// 放置 WM client 就绪标志（connect + 握手 + 接管 + 初始扫描完成后置 true）。
+    /// detect 的 X11 路基线采集前等待此标志，确保 WM 自身的 X 连接落入
     /// 基线（不被误判为 X11 客户端连接，见 detect.rs observe_transport）。
     wm_ready: Arc<AtomicBool>,
 }
@@ -209,11 +229,21 @@ impl X11Bridge {
         );
         // rootful 模式（主人裁定，见 DESIGN.md 3.5 / 8.8）：不带 -rootless，Xwayland
         // 自身创建 root window 的全屏 Wayland surface（xdg_toplevel），X 窗口在 root
-        // window 内由 X server 合成渲染，Xwayland 自身即 WM——不需要外部 XWM，也
-        // 不需要 Composite redirect（rootless 模式 ensure_surface_for_window 要求
-        // redirectDraw==Manual 才建 per-window surface，而 Xwayland 拒绝普通客户端
-        // 做 redirect（BadAccess），rootless 缺 WM 时窗口永远不显示，详见 DESIGN.md
-        // 远期目标节）。rootless -wm client 方案作远期优化方向。
+        // window 内由 X server 合成渲染——不需要外部 WM 做 Composite redirect
+        // （rootless 模式 ensure_surface_for_window 要求 redirectDraw==Manual 才建
+        // per-window surface，而 Xwayland 拒绝普通客户端做 redirect（BadAccess），
+        // rootless 缺 WM 时窗口永远不显示，详见 DESIGN.md 远期目标节）。
+        //
+        // -fullscreen（2026-12-10 根因修复加回，见 probe.rs / spawn_placement_wm）：
+        // rootful Xwayland 的 root window surface 尺寸 = -geometry（物理分辨率，
+        // 如 2560x1600），但 KWin 的逻辑屏幕是缩放后的逻辑分辨率（125% 缩放下
+        // 2048x1280）。不带 -fullscreen 时 surface 逻辑尺寸 = buffer 尺寸
+        // （2560x1600）> 屏幕逻辑（2048x1280）：surface 超出屏幕被裁（X server
+        // 右下区域看不到）、KWin 当普通窗口放（任务栏盖住底部）。带 -fullscreen
+        // 后 Xwayland 请求 KWin 全屏：surface 全屏（盖住任务栏）+ buffer 1:1 映射
+        // 屏幕物理尺寸（X server 的 2560x1600 内容完整显示）。实测（主人确认）：
+        // -geometry 物理 + -dpi + -fullscreen 三者组合下 glxgears 填满屏幕、
+        // 任务栏被盖住、X server 屏幕尺寸保持物理分辨率。
         //
         // 分辨率/DPI（2026-12-10 根因修复，见 probe.rs）：rootful Xwayland 的
         // screen 尺寸由 -geometry 决定（fixed output，Xwayland 源码
@@ -261,6 +291,11 @@ impl X11Bridge {
         if std::env::var("AUTOMATE_X11_NO_GLAMOR").ok().as_deref() == Some("1") {
             cmd.env("XWAYLAND_NO_GLAMOR", "1");
         }
+        // -fullscreen（无条件，见上方注释）：rootful surface 全屏化（盖住任务栏 +
+        // buffer 1:1 映射屏幕物理）。7435784 曾去掉 -fullscreen（当时 -geometry
+        // 640x480 + -fullscreen 的 viewport 缩放问题），现 -geometry 物理分辨率
+        // 下 -fullscreen 是正确组合（2026-12-10 实验 E 验证）。
+        cmd.arg("-fullscreen");
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::inherit());
         cmd.stderr(Stdio::inherit());
@@ -374,16 +409,19 @@ impl X11Bridge {
             ))
         })?;
 
-        // 10. rootful 模式不启动 WM 替身线程：Xwayland rootful 自身即 WM
-        //     （root window 全屏 surface，X 窗口由 X server 合成渲染），
-        //     不需要 rootless 时代的 redirectDraw 管理 / 焦点管理 workaround。
-        //     实验证实 WM 替身发出的 XCompositeRedirectWindow(BadAccess) /
-        //     XSetInputFocus(BadLength) 坏请求会干扰 X server 请求处理，导致
-        //     rootful 模式画面全黑（禁用后齿轮正常显示）。rootless -wm client
-        //     方案作远期优化方向，见 DESIGN.md 8.8。
-        //     wm_ready 直接置 true：rootful 无 WM 替身连接，detect 基线采集
-        //     无需等待 WM 替身就绪。
-        let wm_ready = Arc::new(AtomicBool::new(true));
+        // 10. 启动「放置 WM client」线程（rootful 模式的客户窗口放置）：
+        //     Xwayland rootful 自身做合成/redirect（不需要 WM 做 redirectDraw
+        //     管理），但客户窗口的放置/最大化/移动仍需要 WM client——无 WM 时
+        //     X11 客户窗口（PvZ/glxgears/xmessage）停在默认几何（root 左上角 +
+        //     应用请求尺寸），bridge root 其余黑（主人反馈 PvZ 只显示左上角一块
+        //     的根因，2026-12-10 实验确认：glxgears 800x600 停 0,0，root 2560x1600）。
+        //     放置 WM 只做 MapRequest -> XConfigureWindow(0,0,W,H) 放置，**不做**
+        //     Composite redirect / XSetInputFocus（agent-10 实测坏请求干扰 X server
+        //     致黑屏；rootful 下 Xwayland 自身做 redirect/焦点管理）。
+        //     wm_ready 初始 false：放置 WM 线程 connect + 握手 + 接管 + 初始扫描
+        //     完成后置 true，detect 基线采集前等待（确保 WM 自身 X 连接落入基线）。
+        let wm_ready = Arc::new(AtomicBool::new(false));
+        let (wm_stop, wm_thread) = spawn_placement_wm(socket_path.clone(), geom, wm_ready.clone());
 
         Ok(Self {
             child: Some(child),
@@ -391,8 +429,8 @@ impl X11Bridge {
             socket_path,
             symlink_path,
             lock_path,
-            focus_stop: None,
-            focus_thread: None,
+            focus_stop: Some(wm_stop),
+            focus_thread: Some(wm_thread),
             wm_ready,
         })
     }
@@ -861,6 +899,226 @@ fn read_exact(stream: &mut UnixStream, buf: &mut [u8]) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+// ------------------------------------------------------------------
+// 放置 WM client 实现（rootful 模式的客户窗口放置，见 spawn 第 10 步）
+// ------------------------------------------------------------------
+
+/// spawn「放置 WM client」线程：返回 (stop 标志, 线程句柄)。
+///
+/// 线程逻辑：轮询 connect X server socket -> ConnectAttachment 握手 + 解析
+/// root window -> ChangeWindowAttributes(root, SubstructureRedirect |
+/// SubstructureNotify) 接管 MapRequest -> wm_ready 置 true -> 初始扫描
+/// （QueryTree 已存在窗口 -> ConfigureWindow 全屏放置）-> 事件循环
+/// （MapRequest -> ConfigureWindow 全屏放置）。
+fn spawn_placement_wm(
+    socket_path: PathBuf,
+    geom: (u32, u32),
+    wm_ready: Arc<AtomicBool>,
+) -> (Arc<AtomicBool>, JoinHandle<()>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = stop.clone();
+    let wm_ready_clone = wm_ready.clone();
+    let handle = std::thread::Builder::new()
+        .name("automate-x11-wm".into())
+        .spawn(move || placement_wm_loop(&socket_path, geom, stop_clone, wm_ready_clone))
+        .expect("could not start the x11 placement wm thread");
+    (stop, handle)
+}
+
+/// 放置 WM 主循环（线程内）。任何一步失败都静默退出（best-effort：失败时
+/// X11 客户窗口退化为默认放置（root 左上角 + 应用请求尺寸），bridge 本身
+/// 不受影响）。
+///
+/// 职责（rootful 模式的客户窗口放置）：
+/// 1. ConnectAttachment 握手 + 解析 root window；
+/// 2. ChangeWindowAttributes(root, CWEventMask, SubstructureRedirect |
+///    SubstructureNotify) 接管 MapRequest（X 协议无独立 SelectInput opcode，
+///    Xlib 的 XSelectInput 内部即 ChangeWindowAttributes + CWEventMask）；
+/// 3. 初始扫描：QueryTree(root) 已存在窗口 -> ConfigureWindow 全屏放置；
+/// 4. 事件循环：MapRequest -> ConfigureWindow(0,0,W,H) 全屏放置。
+///
+/// MapRequest 处理必须「configure + XMapWindow」两步：X 协议规则——Substructure-
+/// Redirect 被 WM 接管后，客户 app 的 XMapWindow 不再直接映射窗口，而是发
+/// MapRequest 给 WM，**WM 必须自己调 XMapWindow 真正映射**；只 configure 不 map
+/// 时窗口停在 IsUnmapped（map_state=0），画面全黑（2026-12-10 实测：repro_fixed
+/// glxgears map_state=0 黑屏，加 XMapWindow 后恢复）。
+///
+/// **不做** Composite redirect / XSetInputFocus：rootful 下 Xwayland 自身做
+/// 合成/redirect/焦点管理，agent-10 实测 WM 替身的 redirect/focus 坏请求
+/// （XCompositeRedirectWindow BadAccess / XSetInputFocus BadLength）干扰 X
+/// server 请求处理致画面全黑（见 spawn 注释）。
+fn placement_wm_loop(
+    socket_path: &Path,
+    geom: (u32, u32),
+    stop: Arc<AtomicBool>,
+    wm_ready: Arc<AtomicBool>,
+) {
+    // 1. 等 X server socket 可连接。
+    let mut stream = match wait_x_server(socket_path, &stop) {
+        Some(s) => s,
+        None => return,
+    };
+    // 2. ConnectAttachment 握手 + 解析 root window id。
+    let root = match x_handshake(&mut stream) {
+        Some(r) => r,
+        None => return,
+    };
+    // 3. 接管 SubstructureRedirect（MapRequest 来源）+ SubstructureNotify。
+    if x_change_window_attributes(
+        &mut stream,
+        root,
+        SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK,
+    )
+    .is_err()
+    {
+        return;
+    }
+    // 4. WM 就绪：WM 自身的 X 连接已建立（detect 基线采集前等待此标志，
+    //    确保该连接落入基线不被误判为 X11 客户端连接）。
+    wm_ready.store(true, Ordering::Release);
+    // 5. 初始扫描：QueryTree(root) 拿已存在窗口 -> ConfigureWindow 全屏放置
+    //    （bridge 场景 X server 刚启动通常无窗口；WM 线程启动前客户 app 已
+    //    map 时兜底处理）。
+    if let Some(children) = x_query_tree(&mut stream, root) {
+        for win in children {
+            let _ = x_configure_window(&mut stream, win, 0, 0, geom.0, geom.1);
+        }
+    }
+    // 6. 事件循环：MapRequest -> ConfigureWindow 全屏放置。其他事件忽略
+    //    （MapNotify/ConfigureNotify/UnmapNotify 等放置 WM 不需要处理）。
+    let mut buf = [0u8; 32];
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        match stream.read(&mut buf) {
+            Ok(n) if n >= 12 => {
+                // X 事件格式：type(1) + detail(1) + sequence(2) + ... +
+                // window(4)@8——MapRequest/MapNotify 的「被 map 窗口」在
+                // offset 8（2026-12-10 实验确认，与 rootless 时代
+                // focus_manager_loop 处理 MapNotify 的 offset 一致）。
+                let event_type = buf[0];
+                let window = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                if event_type == MAP_REQUEST_EVENT && window != 0 {
+                    let _ = x_configure_window(&mut stream, window, 0, 0, geom.0, geom.1);
+                    // configure 后必须 XMapWindow 真正映射窗口（有 WM 接管时
+                    // XMapWindow 只发 MapRequest，WM 不 map 则窗口停 IsUnmapped
+                    // 黑屏，见函数头注释）。
+                    let _ = x_map_window(&mut stream, window);
+                }
+            }
+            Ok(_) => {} // 短读（< 12 bytes），忽略等下一轮。
+            Err(e) => {
+                // read 超时（WouldBlock）：回到循环顶检查 stop；
+                // 连接关闭/错误：X server 退出或 stop 后 shutdown，退出。
+                if e.kind() != std::io::ErrorKind::WouldBlock {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// 读 X reply：8 bytes 通用头（type/pad/sequence/length CARD32）+ 内容。
+///
+/// X 协议 reply 格式（X11/Xproto.h xGenericReply）：length = 「超出 32 bytes
+/// GenericReply 的 4-byte 数量」-> reply 总长 = 32 + length*4；reply-specific
+/// 数据从 offset 8 开始（变长数据如 QueryTree 的 children[] 从 offset 32）。
+fn read_x_reply(stream: &mut UnixStream) -> Option<Vec<u8>> {
+    let mut head = [0u8; 8];
+    read_exact(stream, &mut head).ok()?;
+    let length = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+    let total = 32 + length * 4;
+    let mut body = vec![0u8; total.saturating_sub(8)];
+    read_exact(stream, &mut body).ok()?;
+    let mut reply = head.to_vec();
+    reply.extend_from_slice(&body);
+    Some(reply)
+}
+
+/// X_QueryTree（opcode 15）：查询 window 的直接子窗口列表。
+///
+/// 请求：opcode(1) + unused(1) + length=2(2) + window(4) = 8 bytes。
+/// 响应：32 bytes 头（type=1 + pad + sequence + length CARD32 + root@8 +
+/// parent@12 + nChildren CARD16@16 + pad）+ children[n]（每个 4 bytes，
+/// 从 offset 32 开始）。
+fn x_query_tree(stream: &mut UnixStream, window: u32) -> Option<Vec<u32>> {
+    let mut req = Vec::with_capacity(8);
+    req.push(X_QUERY_TREE);
+    req.push(0); // unused
+    req.extend_from_slice(&2u16.to_le_bytes()); // length = 8/4 = 2
+    req.extend_from_slice(&window.to_le_bytes());
+    stream.write_all(&req).ok()?;
+    stream.flush().ok()?;
+    let reply = read_x_reply(stream)?;
+    if reply[0] != 1 {
+        return None; // 错误响应等。
+    }
+    let n_children = u16::from_le_bytes([reply[16], reply[17]]) as usize;
+    let mut children = Vec::with_capacity(n_children);
+    for i in 0..n_children {
+        let off = 32 + 4 * i;
+        if reply.len() < off + 4 {
+            break;
+        }
+        children.push(u32::from_le_bytes([
+            reply[off],
+            reply[off + 1],
+            reply[off + 2],
+            reply[off + 3],
+        ]));
+    }
+    Some(children)
+}
+
+/// X_ConfigureWindow（opcode 12）：配置窗口几何（放置 WM 的核心请求）。
+///
+/// Xlib 权威格式（libX11 ConfWind.c XMoveResizeWindow）：固定头 12 bytes
+/// （opcode + unused + length=7 + window + mask CARD16 + pad2）+ 值字段
+/// **CARD32**（x/y/width/height 各 4 bytes——Xlib 用
+/// GetReqExtra(ConfigureWindow, 16, req) 追加 4 个 CARD32，不是 Xproto.h
+/// 结构体暗示的 CARD16）= 28 bytes。mask = CWX|CWY|CWWidth|CWHeight
+/// （只配几何，不动 border/sibling/stack——stack_mode=Above 需要有效
+/// sibling，sibling=None 会 BadWindow，2026-12-10 实验确认）。
+fn x_configure_window(
+    stream: &mut UnixStream,
+    window: u32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) -> std::io::Result<()> {
+    let mut req = Vec::with_capacity(28);
+    req.push(X_CONFIGURE_WINDOW);
+    req.push(0); // unused
+    req.extend_from_slice(&7u16.to_le_bytes()); // length = 28/4 = 7
+    req.extend_from_slice(&window.to_le_bytes());
+    req.extend_from_slice(&((CW_X | CW_Y | CW_WIDTH | CW_HEIGHT) as u16).to_le_bytes());
+    req.extend_from_slice(&0u16.to_le_bytes()); // pad2
+    req.extend_from_slice(&x.to_le_bytes()); // CARD32
+    req.extend_from_slice(&y.to_le_bytes());
+    req.extend_from_slice(&w.to_le_bytes());
+    req.extend_from_slice(&h.to_le_bytes());
+    stream.write_all(&req)?;
+    stream.flush()
+}
+
+/// X_MapWindow（opcode 8）：真正映射窗口（WM 处理 MapRequest 的第二步）。
+///
+/// 请求：opcode(1) + unused(1) + length=2(2) + window(4) = 8 bytes（无响应）。
+/// SubstructureRedirect 被 WM 接管后，客户 app 的 XMapWindow 只发 MapRequest；
+/// WM configure 几何后必须 XMapWindow 窗口才真正映射（IsViewable），否则黑屏。
+fn x_map_window(stream: &mut UnixStream, window: u32) -> std::io::Result<()> {
+    let mut req = Vec::with_capacity(8);
+    req.push(X_MAP_WINDOW);
+    req.push(0); // unused
+    req.extend_from_slice(&2u16.to_le_bytes()); // length = 8/4 = 2
+    req.extend_from_slice(&window.to_le_bytes());
+    stream.write_all(&req)?;
+    stream.flush()
 }
 
 impl Drop for X11Bridge {
