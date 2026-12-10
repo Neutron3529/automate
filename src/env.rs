@@ -1,65 +1,78 @@
 //! env.rs —— 环境变量注入策略（见 DESIGN.md 3.8）。
 //!
 //! 主人裁定：非必要不修改；A/B 两类严格区分；单独成文件方便日后编辑。
-//! - A 类（`env_if_unset`）：默认注入，外部已定义则不覆盖（gaming `env()` 同款语义）。
-//! - B 类（`env_force`）：强制路由，必须覆盖原值（proxy 路由必需）。
+//! **子进程 env 隔离（主人裁定）**：一切要传给子进程（内部窗口）的 env 都直接改在
+//! 子进程里（Command.envs 传 map），**不污染 automate 本体进程 env**（不用 set_var）。
+//! 本体 env 保持原始（wayland-1 / :0），防止后续修改代码时忘了这个坑出现时序问题
+//! （如 proxy 上游 KWin 连接读到被改的 env 把内容转发给自己）。
+//! - A 类（gaming 默认）：本体已定义则子进程继承用户值（map 不含该 key）；
+//!   本体未定义则 map 填默认值（等价旧 env_if_unset 语义，经继承 + map 覆盖实现）。
+//! - B 类（强制路由）：map 强制覆盖原值（proxy 路由必需）。
 //! - `LIBGL_ALWAYS_SOFTWARE` 完全不碰：需要者执行程序前自行 export（主人裁定）。
 
-use std::env::{set_var, var};
+use std::env::var;
 use std::ffi::OsString;
 
 use crate::consts::FAKEHOME;
 
-/// A 类：只补缺省值（gaming 的 `env()` 语义）：外部已显式设置的不覆盖。
-fn env_if_unset(key: &str, value: &str) {
-    if var(key).is_err() {
-        // Safety: spawn 子进程前的单线程初始化阶段。
-        unsafe { set_var(key, value) };
-    }
-}
-
-/// B 类：必须覆盖原值（否则应用连到真实 KWin 绕过 proxy）。
-fn env_force(key: &str, value: &str) {
-    // Safety: spawn 子进程前的单线程初始化阶段。
-    unsafe { set_var(key, value) };
-}
-
-/// A 类：gaming 基础环境变量（参考 gaming/src/main.rs 清单，已定义不覆盖）。
-///
-/// gaming env 默认注入（env_if_unset 语义：已定义不覆盖，用户直接设 env 即可覆盖默认值）。
-/// 旧注释「gaming 套会让 PvZ 起不来/没声音」实为旧版 automate proxy BUG，gaming 本身正常（主人澄清）。
-pub fn inject_gaming_defaults(args: &[OsString]) {
-    tracing::debug!("inject gaming A-class env, target {:?}", args.first());
+/// A 类 gaming 默认清单（参考 gaming/src/main.rs 清单）。
+const GAMING_DEFAULTS: &[(&str, &str)] = &[
     // GPU 决策 = NVIDIA（M0 实锤 EGL 落 RTX 5090）：PRIME offload 三件套。
-    env_if_unset("__NV_PRIME_RENDER_OFFLOAD", "1");
-    env_if_unset("__VK_LAYER_NV_optimus", "NVIDIA_only");
-    env_if_unset("__GLX_VENDOR_LIBRARY_NAME", "nvidia");
+    ("__NV_PRIME_RENDER_OFFLOAD", "1"),
+    ("__VK_LAYER_NV_optimus", "NVIDIA_only"),
+    ("__GLX_VENDOR_LIBRARY_NAME", "nvidia"),
     // proton/wine + DXVK 调优（gaming 同款清单）。
-    env_if_unset("PROTON_ENABLE_WAYLAND", "1");
-    env_if_unset("WINEDLLOVERRIDES", "winhttp,version=n,b");
-    env_if_unset("DXVK_FRAME_RATE", "60");
-    env_if_unset("PROTON_ENABLE_NVAPI", "1");
-    env_if_unset("PROTON_USE_STEAM_LINUX_RUNTIME", "0");
-    env_if_unset("DXVK_HUD", "fps,opacity=0.04,scale=3");
-    env_if_unset("DXVK_HDR", "1");
-    env_if_unset("PROTON_ENABLE_HDR", "1");
-    env_if_unset("PROTON_USE_WOW64", "1");
-    env_if_unset("PROTON_USE_NTSYNC", "1");
-    env_if_unset("PROTON_NO_WM_DECORATION", "1");
-}
+    ("PROTON_ENABLE_WAYLAND", "1"),
+    ("WINEDLLOVERRIDES", "winhttp,version=n,b"),
+    ("DXVK_FRAME_RATE", "60"),
+    ("PROTON_ENABLE_NVAPI", "1"),
+    ("PROTON_USE_STEAM_LINUX_RUNTIME", "0"),
+    ("DXVK_HUD", "fps,opacity=0.04,scale=3"),
+    ("DXVK_HDR", "1"),
+    ("PROTON_ENABLE_HDR", "1"),
+    ("PROTON_USE_WOW64", "1"),
+    ("PROTON_USE_NTSYNC", "1"),
+    ("PROTON_NO_WM_DECORATION", "1"),
+];
 
-/// B 类：强制路由（双路全开，WAYLAND_DISPLAY + DISPLAY 都设，见 DESIGN.md 7.1）。
+/// 子进程 env map（A 类 gaming 默认 + B 类强制路由），经 Command.envs 传给子进程，
+/// **不 set_var 本体进程 env**（主人裁定：子进程 env 隔离，防时序坑）。
 ///
-/// 这些变量必须覆盖原值，否则应用继承主人桌面 env（wayland-1 / :0）直连真实 KWin 绕过 proxy。
-pub fn route_display(wayland_display: &str, xdisplay: u32, args: &[OsString]) {
-    env_force("WAYLAND_DISPLAY", wayland_display);
-    env_force("DISPLAY", &format!(":{xdisplay}"));
-    env_force("HOME", FAKEHOME);
-    // DOTNET_ROOT：gaming 同款条件（仅当 args 命中 wine/proton），B 类强制。
-    if args.iter().any(|a| {
-        let s = a.to_string_lossy();
-        s.contains("wine") || s.contains("proton")
-    }) {
-        env_force("DOTNET_ROOT", "C:\\Program Files\\dotnet");
+/// A 类：本体已定义（用户显式设置）则 map 不含该 key、子进程继承本体用户值；
+/// 本体未定义则 map 填默认值（等价旧 env_if_unset 语义）。
+/// B 类：map 强制覆盖原值，否则应用继承主人桌面 env（wayland-1 / :0）直连真实 KWin 绕过 proxy。
+pub fn child_env(
+    args: &[OsString],
+    wayland_display: &str,
+    xdisplay: u32,
+) -> Vec<(OsString, OsString)> {
+    let mut map: Vec<(OsString, OsString)> = Vec::new();
+    tracing::debug!("child_env: gaming A 类默认 + B 类路由，target {:?}", args.first());
+    // A 类：本体未定义才填默认；本体已定义跳过（子进程继承用户值）。
+    for (key, value) in GAMING_DEFAULTS {
+        if var(key).is_err() {
+            map.push((OsString::from(*key), OsString::from(*value)));
+        }
     }
+    // B 类：强制路由（覆盖继承值）。
+    map.push((
+        OsString::from("WAYLAND_DISPLAY"),
+        OsString::from(wayland_display),
+    ));
+    map.push((
+        OsString::from("DISPLAY"),
+        OsString::from(format!(":{xdisplay}")),
+    ));
+    map.push((OsString::from("HOME"), OsString::from(FAKEHOME)));
+    // DOTNET_ROOT：gaming 同款条件（仅当 args 命中 wine/proton），B 类强制。
+    if args
+        .iter()
+        .any(|a| a.to_string_lossy().contains("wine") || a.to_string_lossy().contains("proton"))
+    {
+        map.push((
+            OsString::from("DOTNET_ROOT"),
+            OsString::from("C:\\Program Files\\dotnet"),
+        ));
+    }
+    map
 }

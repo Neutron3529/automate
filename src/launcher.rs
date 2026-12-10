@@ -64,9 +64,9 @@ pub fn drain_orphaned_descendants() {
 ///   bridge 缺失（降级仅 Wayland 路）时传 0，DISPLAY=:0 直连真实 X（X11 路失效，
 ///   符合 DESIGN.md 5「bridge 起不来则 X11 应用无法走」的降级语义）。
 ///
-/// env 注入委托 env.rs：A 类 inject_gaming_defaults（默认注入）+ B 类
-/// route_display（WAYLAND_DISPLAY + DISPLAY + HOME 强制路由）。env.rs 用 set_var
-/// 改进程 env，子进程 spawn 时继承（env.rs 注释的单线程假设见 DESIGN.md 3.8）。
+/// env 注入委托 env.rs：child_env 返回 env map（A 类 gaming 默认 + B 类强制路由），
+/// 经 Command.envs 传给子进程；不 set_var 污染 automate 本体进程 env（主人裁定：
+/// 子进程 env 隔离，防时序坑，见 DESIGN.md 3.8）。
 ///
 /// 返回 bwrap 主进程 pid（独立进程组，退出回收 kill(-pid) 整组）。
 pub fn spawn_target(
@@ -81,9 +81,9 @@ pub fn spawn_target(
     }
 
     // env 注入委托 env.rs（DESIGN.md 3.8 / 3.12）：A 类 gaming 默认 + B 类双路路由。
-    // set_var 改进程 env，下面 spawn 的子进程继承（不在 Command 上单独 env）。
-    env::inject_gaming_defaults(args);
-    env::route_display(wayland_display, xdisplay, args);
+    // 主人裁定：子进程 env 隔离——child_env 返回 env map 经 Command.envs 传给子进程，
+    // 不 set_var 污染 automate 本体进程 env（防后续时序坑，如 proxy 上游读到被改 env）。
+    let child_env_map = env::child_env(args, wayland_display, xdisplay);
 
     // 调试开关：AUTOMATE_NO_BWRAP=1 跳过沙箱直接起目标（隔离「游戏被 bwrap
     // 挂载/uid 搞坏」这类问题）；默认走 bwrap 沙箱。feature gate 隔离：
@@ -103,6 +103,8 @@ pub fn spawn_target(
             .gid(unsafe { libc::getgid() });
         c
     };
+    // 子进程 env 隔离（主人裁定）：env map 经 Command.envs 传给子进程，不污染本体 env。
+    cmd.envs(child_env_map);
     // 独立进程组：automate 退出时可以 kill(-pgid) 整组回收游戏链
     // （主人反馈：关窗口后游戏本体不退出）。
     cmd.process_group(0);
