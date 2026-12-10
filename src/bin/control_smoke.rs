@@ -39,7 +39,7 @@ use automate::{
     recording::{Recorder, RECORDING_VERSION},
     seat::{AutomateSeat, LaunchCmd, LaunchOpts, SeatConfig},
 };
-use smithay::reexports::calloop::EventLoop;
+use calloop::EventLoop;
 
 fn test_client_path() -> String {
     format!("{}/target/debug/automate-test-client", env!("CARGO_MANIFEST_DIR"))

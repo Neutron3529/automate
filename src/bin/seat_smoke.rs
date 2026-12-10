@@ -38,7 +38,7 @@ use automate::{
     proxy::{CapturedFrame, SeatConfig as ProxySeatConfig, Transport},
     seat::{AutomateSeat, LaunchCmd, LaunchOpts, SeatConfig},
 };
-use smithay::reexports::calloop::EventLoop;
+use calloop::EventLoop;
 
 /// test-client 二进制路径（workspace target 目录）。
 fn test_client_path() -> String {
@@ -79,7 +79,7 @@ fn main() {
 }
 
 /// 阶段 1：Wayland 路（test-client 直连 proxy seat，经 bwrap 沙箱）。
-fn stage1_wayland(loop_signal: smithay::reexports::calloop::LoopSignal) {
+fn stage1_wayland(loop_signal: calloop::LoopSignal) {
     // recheck_delay 缩短到 2s 加速验证（默认 5s 的延迟再确认语义由 x11_bridge_smoke 验证）。
     let seat = AutomateSeat::new(SeatConfig {
         proxy: ProxySeatConfig::default(),
@@ -168,7 +168,7 @@ fn stage1_wayland(loop_signal: smithay::reexports::calloop::LoopSignal) {
 }
 
 /// 阶段 2：X11 路（xmessage 经 bridge X server，经 bwrap 沙箱）。
-fn stage2_x11(loop_signal: smithay::reexports::calloop::LoopSignal) {
+fn stage2_x11(loop_signal: calloop::LoopSignal) {
     // 新 seat（阶段 1 的 bridge 已被 Wayland 路 cleanup kill，X11 路需要新 bridge）。
     let seat = AutomateSeat::new(SeatConfig {
         proxy: ProxySeatConfig::default(),

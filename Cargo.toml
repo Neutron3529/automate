@@ -14,19 +14,9 @@ debug = []
 members = ["test-client"]
 
 [dependencies]
-winit = "0.30"
-# smithay 0.7：嵌套 compositor。backend_winit 提供 winit 窗口后端（含 EGL/GlesRenderer），
-# wayland_frontend 提供协议状态机（xdg-shell/seat/selection/dmabuf 等），desktop 提供表面树。
-smithay = { version = "0.7", default-features = false, features = [
-    "wayland_frontend",
-    "desktop",
-    "backend_winit",
-    "renderer_gl",
-    "xwayland",
-    # anvil 的 egl 特性同款组合：系统 libwayland + EGL 导入（bind_wl_display/ImportEgl 需要）。
-    "backend_egl",
-    "use_system_lib",
-] }
+# calloop：主循环骨架（EventLoop/LoopSignal）。原经 smithay::reexports::calloop，
+# M6 proxy 重构后 smithay compositor 已移除，改直接依赖（主人裁定：清理 smithay/过期引用）。
+calloop = "0.13"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 bitflags = "2"
@@ -39,7 +29,10 @@ libc = "0.2"
 # 不引用 smithay re-export，保证 proxy 模块日后可整体提取为独立 crate，见 DESIGN.md 2）。
 wayland-client = "0.31"
 wayland-backend = "0.3"
-wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+# unstable：zv1/zv3 接口（decoration/xdg_output/idle_inhibit/pointer_constraints/
+# text_input_v3/input_timestamps/pointer_gestures/tablet 等）门控在此 feature；
+# 删 smithay 前经 feature 统一由 smithay 开启，删后需 automate 自声明（主人裁定清理 smithay）。
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 thiserror = "2"
 smallvec = "1"
 # Phase 3：结构化录制/回放（recording.rs；serde JSON 序列化，不兼容旧 M/B-K 格式）。

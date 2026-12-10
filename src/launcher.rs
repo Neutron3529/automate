@@ -71,7 +71,7 @@ pub fn drain_orphaned_descendants() {
 /// 返回 bwrap 主进程 pid（独立进程组，退出回收 kill(-pid) 整组）。
 pub fn spawn_target(
     args: &[OsString],
-    loop_signal: smithay::reexports::calloop::LoopSignal,
+    loop_signal: calloop::LoopSignal,
     wayland_display: &str,
     xdisplay: u32,
 ) -> std::io::Result<u32> {

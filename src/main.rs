@@ -22,7 +22,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use smithay::reexports::calloop::EventLoop;
+use calloop::EventLoop;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 

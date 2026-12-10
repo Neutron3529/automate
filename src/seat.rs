@@ -35,7 +35,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use smithay::reexports::calloop::LoopSignal;
+use calloop::LoopSignal;
 use tracing::{info, warn};
 
 use crate::{
