@@ -192,19 +192,22 @@ pub struct InterfacePolicy {
 }
 
 impl InterfacePolicy {
-    /// 默认策略：deny 特权/危险接口（app 不应拿到，或 proxy 需自行处理）：
-    ///   zwp_linux_dmabuf_v1        —— 逼 app 用 wl_shm（capture 需要 shm buffer）
-    ///   ext_session_lock_manager_v1
-    ///   ext_foreign_toplevel_list_v1 / ext_foreign_toplevel_manager_v1
-    ///   zwp_input_method_manager_v2 / zwp_text_input_manager_v3（文本输入由 proxy 代管）
-    ///   xdg_activation_v1
+    /// 默认策略：deny 名单清空（Phase 7 起全部 allow，主人拍板）。
+    /// deny 机制保留（`deny` 字段 + `is_denied`），需要时可再配置。
     pub fn default_policy() -> Self;
     /// 某接口名是否被 deny。
     pub fn is_denied(&self, interface: &str) -> bool;
 }
 ```
 
-**功能约定**：deny 名单里的 global，proxy 在 registry 转发时**不把它交给 app**（app 永远 bind 不到）。`zwp_linux_dmabuf_v1` 被 deny 是为了逼应用走 `wl_shm`（capture 依赖 shm buffer 可读）——这是 agent-seat 同款取舍，代价是 GPU-only 应用无法 capture（但注入/转发不受影响）。
+**功能约定**：deny 名单里的 global，proxy 在 registry 转发时**不把它交给 app**（app 永远 bind 不到）。**Phase 7 起 deny 名单清空（全部 allow）**：app/Xwayland 拿到完整 global 集合，减少「app 依赖某 global 被 deny」的隐性 BUG。
+
+**历史取舍演进**：
+- `zwp_linux_dmabuf_v1`：Phase 6 起 allow（GPU 渲染应用必须能 bind dmabuf 工厂，capture 已支持 dmabuf buffer 读回，见 3.6）。
+- `zwp_text_input_manager_v3`：Phase 3 起 allow（inject_text 走 commit_string 路径）。
+- `ext_session_lock_manager_v1` / `ext_foreign_toplevel_list_v1` / `xdg_activation_v1`：Phase 7 起 allow（registry! 表补全转发，staging 协议）。
+
+**依赖版本限制（Phase 7）**：`zwp_input_method_manager_v2` / `ext_foreign_toplevel_manager_v1` **不在 wayland-protocols 0.32.13**（crates.io 确认 0.32.13 为最新版），registry! 表无法补全它们的转发——app bind 不到（by_name 静默跳过），效果等同旧 deny。属依赖版本限制而非策略取舍；input_method 仅有 zv1（unstable feature）。
 
 ### 3.4 `proxy/types.rs` —— 公共类型
 
@@ -713,7 +716,7 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 2. **SO_PEERCRED 边界**：abstract socket（`@` 开头）连接的 peer pid 获取；bridge X server 作为 proxy 客户端时的 peer pid（是 bridge 进程 pid，非 X11 应用 pid——X11 路靠进程树穿透而非 SO_PEERCRED）。
 3. **进程树穿透竞态**：子孙进程动态 fork/exec 时 `/proc/<pid>/task/<pid>/children` 的时机；真身可能延迟出现（游戏启动慢），观测需轮询足够久。
 4. **toolkit 优先级偏好**：双路全开时 GTK/SDL 等可能偏好某条路（通常偏 Wayland），应用选路可能非「最该用」的——这是「让应用自己选」的透明行为，主人已接受，但 PvZ（wine/ddraw）实测可能仍需 X11 路，Phase 4 验证。
-5. **capture 对 GPU/dmabuf 应用无效**：`zwp_linux_dmabuf_v1` 被 deny 逼 app 走 shm，但某些应用（强制 GPU）可能拒绝无 dmabuf → 无法 capture（注入/转发不受影响）。Phase 3/4 实测边界。
+5. **capture 对 GPU/dmabuf 应用**：~~`zwp_linux_dmabuf_v1` 被 deny 逼 app 走 shm~~（Phase 6 起 dmabuf allow，capture 已支持 dmabuf buffer 读回，见 3.6）。遗留：dmabuf capture 依赖 modifier 布局假设（vendor NONE/NVIDIA linear 可读，其他 vendor 报错）；Xwayland 经 bridge 的 GLX 画面（glxgears）capture 全黑（GLX 渲染 pixmap 没同步到窗口 surface，独立问题）。
 6. **clicker DSL 坐标转换**：proxy 拿不到 KWin 侧 surface 桌面位置，无法做「桌面全局 → surface-local」转换；clicker 指令坐标直接视为 surface-local（见 6）。若日后需要全局坐标，需额外机制（如 KWin 侧查询，超出 proxy 架构）。
 7. **bridge 起不来的降级**：X11Bridge::spawn 失败时 launch 降级为「仅 Wayland 路」（记日志警告），X11 应用无法走 bridge。
 

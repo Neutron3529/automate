@@ -32,7 +32,7 @@ libc = "0.2"
 # 不引用 smithay re-export，保证 proxy 模块日后可整体提取为独立 crate，见 DESIGN.md 2）。
 wayland-client = "0.31"
 wayland-backend = "0.3"
-wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 thiserror = "2"
 smallvec = "1"
 # Phase 3：结构化录制/回放（recording.rs；serde JSON 序列化，不兼容旧 M/B-K 格式）。

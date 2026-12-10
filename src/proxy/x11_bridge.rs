@@ -203,6 +203,14 @@ impl X11Bridge {
             .arg("10");
         cmd.env("WAYLAND_DISPLAY", proxy.socket_name());
         cmd.env("XDG_RUNTIME_DIR", runtime_dir);
+        // Xwayland 强制软件渲染（Phase 7 workaround）：dmabuf allow 后 Xwayland
+        // 走 glamor/dmabuf 渲染时，X11 路键盘注入断（Xwayland 收到合成
+        // KBD_KEY 但不分发到 X 窗口；glamor 渲染影响键盘分发的源码层根因
+        // 未定位）。XWAYLAND_NO_GLAMOR=1 强制软件渲染恢复注入（x11_bridge_smoke /
+        // seat_smoke 回归依赖）。代价：Xwayland 软件渲染，GLX 应用（glxgears）
+        // 画面走软件路径——glxgears 画面本就全黑（独立 GLX 渲染问题），不额外
+        // 恶化。详见收尾报告。
+        cmd.env("XWAYLAND_NO_GLAMOR", "1");
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::inherit());
         cmd.stderr(Stdio::inherit());
@@ -499,6 +507,23 @@ fn focus_manager_loop(
                 // 事件格式：type(1) + detail(1) + sequence(2) + event(4) + window(4) + ...
                 let event_type = buf[0];
                 let window = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                if std::env::var_os("AUTOMATE_PROXY_DEBUG").is_some() {
+                    if event_type == 0 && n >= 12 {
+                        // X 错误响应（xError）：type(0) + errorCode(1) + sequence(2)
+                        // + resourceID(4) + minorCode(CARD16) + majorCode(CARD8) + pad。
+                        let error_code = buf[1];
+                        let resource_id =
+                            u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                        let minor_code = u16::from_le_bytes([buf[8], buf[9]]);
+                        let major_code = buf[10];
+                        eprintln!(
+                            "automate proxy: [wm] X error: code={error_code} resource_id={resource_id} \
+                             minor_code={minor_code} major_code={major_code}"
+                        );
+                    } else {
+                        eprintln!("automate proxy: [wm] event type={event_type} window={window}");
+                    }
+                }
                 if event_type == CREATE_NOTIFY {
                     // 新窗口创建（root 的直接子窗口）：立即 redirect，赶在
                     // X client 的 MapWindow 之前设置 redirectDrawManual，使

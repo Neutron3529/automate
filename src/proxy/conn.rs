@@ -47,6 +47,8 @@ pub(crate) enum Role {
     Surface,
     ShmPool,
     ShmBuffer,
+    /// zwp_linux_buffer_params_v1：dmabuf buffer 参数收集对象（capture 拦截 fd）。
+    DmaBufParams,
     Seat,
     Pointer,
     Keyboard,
@@ -60,6 +62,8 @@ fn role_for_interface(iface: &Interface) -> Role {
         "wl_surface" => Role::Surface,
         "wl_shm_pool" => Role::ShmPool,
         "wl_buffer" => Role::ShmBuffer,
+        // dmabuf buffer 的参数对象：add 请求携带 fd，capture 拦截读回（见 capture.rs）。
+        "zwp_linux_buffer_params_v1" => Role::DmaBufParams,
         "wl_seat" => Role::Seat,
         "wl_pointer" => Role::Pointer,
         "wl_keyboard" => Role::Keyboard,
@@ -82,6 +86,54 @@ pub(crate) struct ShmPool {
     pub size: i32,
 }
 
+/// dmabuf 单个 plane（zwp_linux_buffer_params_v1.add 的参数）。
+#[derive(Debug)]
+pub(crate) struct DmaBufPlane {
+    /// app 提交的 dmabuf fd（proxy dup 一份，app 销毁 buffer 后仍可读）。
+    pub fd: OwnedFd,
+    /// plane 内像素起始偏移（字节）。
+    pub offset: u32,
+    /// 行跨距（字节）。
+    pub stride: u32,
+    /// 布局 modifier（modifier_hi << 32 | modifier_lo）。LINEAR/INVALID 可直接
+    /// mmap 读；tiled modifier 布局 CPU 无法直接读（capture 侧按 modifier 判断）。
+    pub modifier: u64,
+}
+
+/// zwp_linux_buffer_params_v1 的累积参数（create/created 前完整）。
+#[derive(Debug, Default)]
+pub(crate) struct DmaBufParams {
+    /// 已 add 的 plane（plane_idx 索引）。
+    pub planes: HashMap<u32, DmaBufPlane>,
+    /// create/create_immed 携带的 buffer 几何。
+    pub width: i32,
+    pub height: i32,
+    pub format: u32,
+    pub flags: u32,
+}
+
+impl DmaBufParams {
+    /// 取 plane 0（单平面格式；多平面 YUV 游戏渲染不会用到，读 plane 0 即可）。
+    fn plane0(&self) -> Option<&DmaBufPlane> {
+        self.planes.get(&0)
+    }
+
+    /// 由 params 簿记构造可保留的 DmaBufFrame（dup fd）。
+    fn to_frame(&self, width: i32, height: i32, format: u32, flags: u32) -> Option<DmaBufFrame> {
+        let plane = self.plane0()?;
+        Some(DmaBufFrame {
+            fd: dup_fd(plane.fd.as_fd()),
+            offset: plane.offset,
+            stride: plane.stride,
+            modifier: plane.modifier,
+            width,
+            height,
+            format,
+            flags,
+        })
+    }
+}
+
 /// app 可能 attach 到 surface 的 buffer 元数据（capture 读回用）。
 #[derive(Debug)]
 pub(crate) enum BufferKind {
@@ -94,18 +146,20 @@ pub(crate) enum BufferKind {
         stride: i32,
         format: u32,
     },
-    /// GPU/dmabuf buffer：capture 不可读（仅记录，不参与 shm 读回）。
-    #[allow(dead_code)]
+    /// GPU/dmabuf buffer：fd + 几何（capture 经 dmabuf 分支读回）。
     DmaBuf {
+        fd: OwnedFd,
+        offset: u32,
+        stride: u32,
+        modifier: u64,
         width: i32,
         height: i32,
         format: u32,
+        flags: u32,
     },
 }
 
-/// wl_surface.attach 之后由 surface 持有的读回状态。
-/// app 在 attach 后可能立即销毁 wl_buffer/wl_shm_pool 协议对象，compositor
-/// 仍持有底层存储，所以 proxy 必须保留自己的 fd。
+/// wl_surface.attach 之后由 surface 持有的 shm 读回状态（保留 pool fd 副本）。
 #[derive(Debug)]
 pub(crate) struct ShmFrame {
     pub fd: OwnedFd,
@@ -117,7 +171,30 @@ pub(crate) struct ShmFrame {
     pub format: u32,
 }
 
-fn retain_shm_frame(buffer: &BufferKind) -> Option<ShmFrame> {
+/// wl_surface.attach 之后由 surface 持有的 dmabuf 读回状态（保留 fd 副本）。
+#[derive(Debug)]
+pub(crate) struct DmaBufFrame {
+    pub fd: OwnedFd,
+    pub offset: u32,
+    pub stride: u32,
+    pub modifier: u64,
+    pub width: i32,
+    pub height: i32,
+    pub format: u32,
+    pub flags: u32,
+}
+
+/// wl_surface.attach 之后由 surface 持有的读回状态。
+/// app 在 attach 后可能立即销毁 wl_buffer/wl_shm_pool 协议对象，compositor
+/// 仍持有底层存储，所以 proxy 必须保留自己的 fd。
+#[derive(Debug)]
+pub(crate) enum AttachedFrame {
+    Shm(ShmFrame),
+    Dmabuf(DmaBufFrame),
+}
+
+/// attach 簿记：把 buffer 元数据转为可保留的读回状态（dup fd）。
+fn retain_frame(buffer: &BufferKind) -> Option<AttachedFrame> {
     match buffer {
         BufferKind::Shm {
             fd,
@@ -127,7 +204,7 @@ fn retain_shm_frame(buffer: &BufferKind) -> Option<ShmFrame> {
             height,
             stride,
             format,
-        } => Some(ShmFrame {
+        } => Some(AttachedFrame::Shm(ShmFrame {
             fd: dup_fd(fd.as_fd()),
             pool_size: *pool_size,
             offset: *offset,
@@ -135,16 +212,34 @@ fn retain_shm_frame(buffer: &BufferKind) -> Option<ShmFrame> {
             height: *height,
             stride: *stride,
             format: *format,
-        }),
-        BufferKind::DmaBuf { .. } => None,
+        })),
+        BufferKind::DmaBuf {
+            fd,
+            offset,
+            stride,
+            modifier,
+            width,
+            height,
+            format,
+            flags,
+        } => Some(AttachedFrame::Dmabuf(DmaBufFrame {
+            fd: dup_fd(fd.as_fd()),
+            offset: *offset,
+            stride: *stride,
+            modifier: *modifier,
+            width: *width,
+            height: *height,
+            format: *format,
+            flags: *flags,
+        })),
     }
 }
 
 /// 单个 surface 的 capture 状态。
 #[derive(Debug, Default)]
 pub(crate) struct SurfaceState {
-    /// 最近 attach 的可读 buffer（None = 未 attach / 非 shm）。
-    pub attached: Option<ShmFrame>,
+    /// 最近 attach 的可读 buffer（None = 未 attach）。
+    pub attached: Option<AttachedFrame>,
     /// 每次 commit 递增；capture 用它选主 surface（平局时）。
     pub commit_count: u64,
 }
@@ -191,6 +286,8 @@ pub(crate) struct Conn {
     pub shm_pools: HashMap<SId, ShmPool>,
     pub buffers: HashMap<SId, BufferKind>,
     pub surfaces: HashMap<SId, SurfaceState>,
+    /// dmabuf 参数对象簿记（zwp_linux_buffer_params_v1 的 sender id -> 累积参数）。
+    pub dmabuf_params: HashMap<SId, DmaBufParams>,
     /// SurfaceId 分配（连接内递增，供 focused_surface 返回稳定 u64）。
     pub surface_ids: HashMap<SId, SurfaceId>,
     pub next_surface_id: SurfaceId,
@@ -274,6 +371,7 @@ impl Conn {
         self.shm_pools.remove(server);
         self.buffers.remove(server);
         self.surfaces.remove(server);
+        self.dmabuf_params.remove(server);
         self.surface_ids.remove(server);
         if self.pointer_obj.as_ref() == Some(server) {
             self.pointer_obj = None;
@@ -328,11 +426,11 @@ impl Conn {
     fn track_request(&mut self, role: Role, msg: &Message<SId, OwnedFd>) {
         match role {
             Role::Surface => {
-                // wl_surface.attach(buffer, x, y)：记录 attach 的 buffer。
+                // wl_surface.attach(buffer, x, y)：记录 attach 的 buffer（shm/dmabuf 都记）。
                 if msg.opcode == 1 {
                     if let Some(Argument::Object(buf)) = msg.args.first() {
                         let attached = (!buf.is_null())
-                            .then(|| self.buffers.get(buf).and_then(retain_shm_frame))
+                            .then(|| self.buffers.get(buf).and_then(retain_frame))
                             .flatten();
                         let entry = self.surfaces.entry(msg.sender_id.clone()).or_default();
                         entry.attached = attached;
@@ -354,6 +452,86 @@ impl Conn {
                     }
                 }
             }
+            // zwp_linux_buffer_params_v1：add(1) 记录 dmabuf plane（拦截 fd），
+            // create(2)/create_immed(3) 记录 buffer 几何（w/h/format/flags）。
+            // 请求照常转发到 upstream（KWin 创建对应 buffer），proxy 只做簿记。
+            Role::DmaBufParams => match msg.opcode {
+                // add(fd, plane_idx, offset, stride, modifier_hi, modifier_lo)
+                1 => {
+                    let mut fd = None;
+                    let mut uints = Vec::new();
+                    for arg in &msg.args {
+                        match arg {
+                            Argument::Fd(f) => fd = Some(dup_fd(f.as_fd())),
+                            Argument::Uint(v) => uints.push(*v),
+                            _ => {}
+                        }
+                    }
+                    // 协议顺序固定：plane_idx / offset / stride / modifier_hi / modifier_lo。
+                    if let (Some(fd), Some(&idx), Some(&off), Some(&st), Some(&hi), Some(&lo)) = (
+                        fd,
+                        uints.first(),
+                        uints.get(1),
+                        uints.get(2),
+                        uints.get(3),
+                        uints.get(4),
+                    ) {
+                        if let Some(params) = self.dmabuf_params.get_mut(&msg.sender_id) {
+                            params.planes.insert(
+                                idx,
+                                DmaBufPlane {
+                                    fd,
+                                    offset: off,
+                                    stride: st,
+                                    modifier: (u64::from(hi) << 32) | u64::from(lo),
+                                },
+                            );
+                        }
+                    }
+                }
+                // create(width, height, format, flags)
+                2 => {
+                    if let Some(params) = self.dmabuf_params.get_mut(&msg.sender_id) {
+                        let mut ints = Vec::new();
+                        for arg in &msg.args {
+                            match arg {
+                                Argument::Int(v) => ints.push(*v),
+                                Argument::Uint(v) => ints.push(*v as i32),
+                                _ => {}
+                            }
+                        }
+                        if ints.len() >= 4 {
+                            params.width = ints[0];
+                            params.height = ints[1];
+                            params.format = ints[2] as u32;
+                            params.flags = ints[3] as u32;
+                        }
+                    }
+                }
+                // create_immed(buffer_id, width, height, format, flags)：
+                // 几何记录与 create 相同；buffer 在 track_created 关联。
+                3 => {
+                    if let Some(params) = self.dmabuf_params.get_mut(&msg.sender_id) {
+                        let mut ints = Vec::new();
+                        for arg in &msg.args {
+                            match arg {
+                                Argument::Int(v) => ints.push(*v),
+                                Argument::Uint(v) => ints.push(*v as i32),
+                                _ => {}
+                            }
+                        }
+                        // create_immed 的 args = [new_id, w, h, format, flags]，
+                        // Int/Uint 只有 w/h/format/flags 四个。
+                        if ints.len() >= 4 {
+                            params.width = ints[0];
+                            params.height = ints[1];
+                            params.format = ints[2] as u32;
+                            params.flags = ints[3] as u32;
+                        }
+                    }
+                }
+                _ => {}
+            },
             // zwp_text_input_v3 状态机：enable(1)/disable(2) 置 pending，
             // commit(7) 时 pending 生效（inject_text 据此决定走 text-input
             // 还是 evdev 键表）。
@@ -391,6 +569,39 @@ impl Conn {
             }
             // wl_shm_pool.create_buffer(new_id, offset, w, h, stride, format)
             Role::ShmBuffer => {
+                // zwp_linux_buffer_params_v1.create_immed(buffer_id, w, h, format, flags)：
+                // dmabuf buffer 直接创建（无中间 pool），sender 是 params 对象。
+                if let Some(params) = self.dmabuf_params.get(&msg.sender_id) {
+                    let mut ints = Vec::new();
+                    for arg in &msg.args {
+                        match arg {
+                            Argument::Int(v) => ints.push(*v),
+                            Argument::Uint(v) => ints.push(*v as i32),
+                            _ => {}
+                        }
+                    }
+                    // create_immed 的 Int/Uint 参数：width / height / format / flags。
+                    if ints.len() >= 4 {
+                        if let Some(frame) =
+                            params.to_frame(ints[0], ints[1], ints[2] as u32, ints[3] as u32)
+                        {
+                            self.buffers.insert(
+                                new_server.clone(),
+                                BufferKind::DmaBuf {
+                                    fd: frame.fd,
+                                    offset: frame.offset,
+                                    stride: frame.stride,
+                                    modifier: frame.modifier,
+                                    width: frame.width,
+                                    height: frame.height,
+                                    format: frame.format,
+                                    flags: frame.flags,
+                                },
+                            );
+                        }
+                    }
+                    return;
+                }
                 let mut ints = Vec::new();
                 for arg in &msg.args {
                     match arg {
@@ -415,6 +626,10 @@ impl Conn {
                         );
                     }
                 }
+            }
+            // zwp_linux_dmabuf_v1.create_params(new_id)：建空 params 簿记。
+            Role::DmaBufParams => {
+                self.dmabuf_params.insert(new_server.clone(), DmaBufParams::default());
             }
             Role::Pointer => self.pointer_obj = Some(new_server.clone()),
             Role::Keyboard => self.keyboard_obj = Some(new_server.clone()),
@@ -499,6 +714,27 @@ fn forward_request(
     let info = conn.server_handle.object_info(msg.sender_id.clone()).ok()?;
     let upstream_sender = conn.s2u.get(&msg.sender_id)?.clone();
     let desc = info.interface.requests.get(msg.opcode as usize);
+
+    if std::env::var_os("AUTOMATE_PROXY_DEBUG").is_some() {
+        eprintln!(
+            "automate proxy: [req] {} op={} args={:?}",
+            info.interface.name,
+            msg.opcode,
+            msg.args
+                .iter()
+                .map(|a| match a {
+                    Argument::Int(v) => format!("i{v}"),
+                    Argument::Uint(v) => format!("u{v}"),
+                    Argument::Fixed(v) => format!("f{v}"),
+                    Argument::Str(v) => format!("s{}", v.as_ref().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default()),
+                    Argument::Array(v) => format!("arr{}", v.len()),
+                    Argument::Object(id) => format!("obj{}", id.protocol_id()),
+                    Argument::NewId(id) => format!("new{}", id.protocol_id()),
+                    Argument::Fd(_) => "fd".to_string(),
+                })
+                .collect::<Vec<_>>()
+        );
+    }
 
     conn.track_request(role, &msg);
 
@@ -683,6 +919,27 @@ fn forward_event(
     let info = conn.upstream.info(msg.sender_id.clone()).ok()?;
     let desc = info.interface.events.get(msg.opcode as usize);
 
+    if std::env::var_os("AUTOMATE_PROXY_DEBUG").is_some() {
+        eprintln!(
+            "automate proxy: [ev] {} op={} args={:?}",
+            info.interface.name,
+            msg.opcode,
+            msg.args
+                .iter()
+                .map(|a| match a {
+                    Argument::Int(v) => format!("i{v}"),
+                    Argument::Uint(v) => format!("u{v}"),
+                    Argument::Fixed(v) => format!("f{v}"),
+                    Argument::Str(v) => format!("s{}", v.as_ref().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default()),
+                    Argument::Array(v) => format!("arr{}", v.len()),
+                    Argument::Object(id) => format!("obj{}", id.protocol_id()),
+                    Argument::NewId(id) => format!("new{}", id.protocol_id()),
+                    Argument::Fd(_) => "fd".to_string(),
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+
     // 输入闸门（DESIGN.md 3.2）：open=false 时停转发 KWin 真实输入
     // （只放行 inject_* 注入的事件）。注入事件走 conn 自己的对象，不受影响。
     if !conn.input_gate_open && matches!(role, Role::Pointer | Role::Keyboard) {
@@ -801,6 +1058,34 @@ fn forward_event(
             };
             conn.link(server_obj.clone(), id.clone());
             new_ids.push((id.clone(), server_obj));
+        }
+    }
+
+    // zwp_linux_buffer_params_v1.created(buffer)：KWin 创建成功，把 dmabuf
+    // 参数簿记（add 拦截的 fd + create 记录的几何）关联到新建的 wl_buffer，
+    // capture 经此读回 GPU 帧。
+    if role == Role::DmaBufParams && msg.opcode == 0 {
+        if let Some((_, server_obj)) = new_ids.first() {
+            let params_server = conn.map_object_server(&msg.sender_id);
+            if let Some(params) = conn.dmabuf_params.get(&params_server) {
+                if let Some(frame) =
+                    params.to_frame(params.width, params.height, params.format, params.flags)
+                {
+                    conn.buffers.insert(
+                        server_obj.clone(),
+                        BufferKind::DmaBuf {
+                            fd: frame.fd,
+                            offset: frame.offset,
+                            stride: frame.stride,
+                            modifier: frame.modifier,
+                            width: frame.width,
+                            height: frame.height,
+                            format: frame.format,
+                            flags: frame.flags,
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -1097,6 +1382,7 @@ pub(crate) fn setup(
             shm_pools: HashMap::new(),
             buffers: HashMap::new(),
             surfaces: HashMap::new(),
+            dmabuf_params: HashMap::new(),
             surface_ids: HashMap::new(),
             next_surface_id: 0,
             keymap_fd: None,
@@ -1513,18 +1799,18 @@ impl AppConn {
 
     /// 抓当前帧（RGB，surface-local 尺寸；DESIGN.md 3.2 / 6）。
     ///
-    /// 选最大 attached shm buffer 为 primary surface；仅当应用用 wl_shm 渲染
-    /// 时有内容，GPU/dmabuf 应用返回 Err(NoShmFrame)。
+    /// 选最大 attached buffer（shm/dmabuf 同权）为 primary surface；应用
+    /// 用 wl_shm 或 dmabuf 渲染都有内容，两者都不可读时才返回 NoShmFrame。
     pub fn capture_frame(&self) -> Result<super::types::CapturedFrame> {
         // 锁内：选 primary surface + dup fd + 元数据（读帧不持锁，避免阻塞转发）。
         let frame = {
             let conn = self.inner.lock().unwrap();
-            super::capture::primary_shm_frame(&conn)
+            super::capture::primary_frame(&conn)
         };
         let Some(frame) = frame else {
             return Err(ProxyError::NoShmFrame);
         };
-        super::capture::read_shm_frame(&frame)
+        super::capture::read_frame(&frame)
     }
 
     /// 注册输入 tap：app 收到的真实输入（转发前）回调 sink（DESIGN.md 3.2）。

@@ -86,9 +86,14 @@ fn send(
         opcode,
         args,
     };
-    conn.server_handle
-        .send_event(msg)
-        .map_err(|error| format!("could not deliver input event opcode {opcode}: {error}"))
+    let result = conn.server_handle.send_event(msg);
+    if std::env::var_os("AUTOMATE_PROXY_DEBUG").is_some() {
+        match &result {
+            Ok(()) => eprintln!("automate proxy: [send] opcode={opcode} ok"),
+            Err(e) => eprintln!("automate proxy: [send] opcode={opcode} FAIL: {e}"),
+        }
+    }
+    result.map_err(|error| format!("could not deliver input event opcode {opcode}: {error}"))
 }
 
 fn next_serial(conn: &mut Conn) -> u32 {
@@ -370,6 +375,29 @@ fn execute_step(conn: &mut Conn, step: InjectStep) -> Result<(), String> {
             send(conn, &pointer, PTR_FRAME, SmallVec::new())
         }
         InjectStep::Key { keycode, pressed } => {
+            if std::env::var_os("AUTOMATE_PROXY_DEBUG").is_some() {
+                let mut details: Vec<String> = conn
+                    .surfaces
+                    .iter()
+                    .map(|(id, st)| {
+                        let attached = match &st.attached {
+                            Some(super::conn::AttachedFrame::Shm(_)) => "shm",
+                            Some(super::conn::AttachedFrame::Dmabuf(_)) => "dmabuf",
+                            None => "none",
+                        };
+                        format!("{}(commits={},attached={})", id.protocol_id(), st.commit_count, attached)
+                    })
+                    .collect();
+                eprintln!(
+                    "automate proxy: [inject] Key keycode={keycode} pressed={pressed} \
+                     focused_surface={:?} keyboard_focus={:?} keyboard_obj={:?} \
+                     surfaces=[{}]",
+                    conn.focused_surface,
+                    conn.keyboard_focus,
+                    conn.keyboard_obj,
+                    details.join(", ")
+                );
+            }
             let surface = target_surface(conn)
                 .ok_or_else(|| "the app has no surface to receive keyboard input".to_string())?;
             ensure_keyboard_focus(conn, &surface)?;
