@@ -4,11 +4,12 @@
 > 踩坑记录见 [PITFALLS.md](PITFALLS.md)；诊断工具已移 `tools` branch（本体 master 不含）。
 
 ## 中期目标（主人指令 2026-12-11 优先清单）
-- [ ] **1. 修复对 wayland 的支持，允许执行 wayland 应用**（最高优先，**自写重写进行中**）：
+- [x] **1. 修复对 wayland 的支持，允许执行 wayland 应用**（**自写重写完成，2026-12-11 验收通过**）：
   - **根因已实锤**（DESIGN.md 8.13）：es2gears 经 proxy 段错误 = wayland-backend 内置 `wl_display.sync` 本地应答 `done(0)` 破坏 roundtrip 时序承诺（es2gears/libdecor 强依赖「done 时 configure 已就绪」→ libdecor frame 状态机错乱 → `libdecor_frame_commit` 垃圾指针崩）。链式/wl-proxy 对照实验确认（唯一变量 = sync 是否真实 roundtrip）。旧「版本事件序错位」假设**排除**（`xdg_toplevel op=2` 是 xdg-shell v7 的 configure_bounds，合法；KWin/libdecor/proxy 三方都用 v7 表）。
   - **主人决策**：参考 wl_proxy 架构**自写整个 wayland 支持**（不引入 wl-proxy / 不 patch wayland-backend），防供应链攻击 + 少依赖；xml 读宿主机 + 自写生成器；删 wayland crate；smallvec 换 Vec。
-  - **已完成**：清理依赖（删 wayland-client/backend/protocols + smallvec）+ build.rs 生成器（宿主机 xml → 177 接口定义表）+ interface.rs / wire.rs / object.rs / bookkeeping.rs（均含单元测试且通过）+ conn.rs 骨架（双 socket 转发 + registry/global 广播 + bind + 请求/事件转发 + **sync 拦截根因修复** + 簿记 + AppConn；**未编译验证**）。旧 conn.rs 备份 `/tmp/conn_old.rs.bak`。
-  - **剩余（新会话续作）**：① input.rs 迁移（keycode/execute_action/drain_steps/InjectStep）② interfaces.rs 去 wayland 依赖 ③ probe.rs 迁移 ④ capture.rs 适配 ⑤ mod.rs 接入（ProxySeat/accept loop 适配新 conn）⑥ 编译调试 + 单元测试 ⑦ **es2gears 验收**（经新 proxy 不再段错误 + 截图三齿轮）。详见 DESIGN.md 8.13「剩余工作」。
+  - **已完成（全部）**：清理依赖 + build.rs 生成器（宿主机 xml → 177 接口定义表，含 wl_registry.bind wire 格式修正）+ interface.rs / wire.rs / object.rs / bookkeeping.rs / conn.rs（双 socket 转发 + registry/global 广播 + bind + 请求/事件转发 + **sync 拦截根因修复** + 簿记 + AppConn）+ input.rs 迁移 + interfaces.rs 去 wayland + probe.rs 自写迁移 + capture.rs 适配 + mod.rs 接入。**编译零错误零警告 + cargo test 27 个全过**。
+  - **es2gears 验收通过（2026-12-11）**：经新 proxy 5 轮稳定（EGLUT 错误=0 / Broken pipe=0 / 消息数恒定 424 / 截图三齿轮 + libdecor 装饰正常）；sync 拦截实锤生效（`wl_callback.done` 带真实 serial 而非 0）。验收中还修复了 4 个新发现的坑（见 DESIGN.md 8.13「验收期修复」与 PITFALLS.md）。
+  - **环境备注**：DSH 会话沙箱 /run/user/1000 只读 + 无 /dev/dri，es2gears 验收用可写 XDG_RUNTIME_DIR（/me/test/.dri_round_*）+ symlink wayland-1 跑通（es2gears 软件渲染可行）；主人环境（/run/user/1000 可写 + /dev/dri）可直接 `bash /me/test/repro_wayland.sh` 复验。
 - [ ] **2. 完善录制回放 gui**：rec-gui crate（iced 0.14）已有连接控制平面/rec 命令/编辑录制/重放全功能 + 截图验证；扩展编辑录制内容 UI（时间线/轨道编辑、mark/片段调整、导出）。wayland 支持修好 + PROTON_ENABLE_WAYLAND 加回后测试回放系统和 gui。
 - [ ] **3. 增加 x11 支持**：feature gate 化已完成（2026-12-11：Cargo.toml `x11` feature 默认开 + proxy/x11_bridge.rs mod gate + seat/detect 行为 gate + bin required-features + x11_proto.rs 移出 src/bin/）；**标注未完成**，开发目标跟 rootless 放在一起做（见远期目标）。
 

@@ -36,9 +36,24 @@
 - **gdb 分析段错误**：core dump 走 systemd-coredump（`coredumpctl list` / `coredumpctl dump -1 -o <file>` 提取）；`gdb -batch -ex bt <bin> <core>` 看崩栈；`disassemble /r <func>` 看 call 目标（本案 rip=0x20 = 函数指针垃圾）。
 - **临时 crate 验证单模块**：主 crate 编译不过时（重写中间态），把单模块（如 wire.rs）+ 生成表复制到独立临时 crate（/tmp/xxx）跑单元测试验证逻辑，不破坏主 crate、不依赖主 crate 编译通过。
 - **build.rs 生成 enum 代码**：生成的 variant 引用要带类型前缀（`ArgType::Object(&"wl_surface")`）——static/const 初始化里裸写 `Object(...)` 会「cannot find value」；带生命周期参数的 variant（`Object(&'static str)`）即使 child 空也要带参数（`ArgType::Object(&"")`），不能裸用。
-- **OwnedFd 不能 derive(Clone)**：含 `Fd(OwnedFd)` 的 enum 不能 `#[derive(Clone)]`（OwnedFd 独占所有权，clone 需 dup 有副作用）；转发用 move，需要副本时显式 dup。
+- **OwnedFd 不能 derive(Clone)**：含 `Fd(OwnedFd)` 的 enum 不能 `#[derive(Clone)]`（OwnedFd 独占所有权，clone 需 dup 有副作用）；转发用 move，需要副本时显式 dup。手动 impl Clone 只覆盖无副作用变体（Int/Uint/Fixed/Str/Array），Object/NewId/Fd 变体 clone 是 unreachable 断言。
 - **CStr vs CString**：`as_bytes_with_nul` 是 CString 的方法，CStr 没有；要含 NUL 字节用 `CString::as_bytes_with_nul()` 或 `CStr::to_bytes_with_nul()`。wayland string 解析：`CStr::from_bytes_with_nul(data)` 后 `.to_owned()` 转 CString。
 - **wayland wire format fd 语义**：fd 参数**不占 wire 字节**、length 字段不含 fd，fd 纯经 SCM_RIGHTS 控制消息按参数顺序传递（参考 wayland-backend rs/wire.rs 验证 + 单测）。recvmsg/sendmsg 用 `libc::{cmsghdr, iovec, msghdr, recvmsg, sendmsg, SCM_RIGHTS, SOL_SOCKET}`——**libc 没有 `control` 模块**（别写 `use libc::control`）。
 - **parse_message 返回借用要显式生命周期**：`fn parse_message<'a>(raw: &'a [u8], ...) -> Result<(Message, &'a [u8]), _>`，否则 E0106 missing lifetime。
 - **apply_patch 路径相对 session 工作目录**：工作目录 /me/test 时，automate 内文件路径写 `automate/Cargo.toml`（直接写 `/me/test/automate/...` 或 `Cargo.toml` 会解析错/找不到）。
 - **宿主复现稳定**：es2gears 经 proxy seat 5 轮全段错误（SIGSEGV）；proxy 转发消息数恒定（136）= 确定性崩溃非 flake。
+
+### 验收期新坑（2026-12-11 es2gears 跑通过程，全部已修）
+- **Mutex 数组字面量重入死锁**：`let arr = [m.lock().unwrap().0, m.lock().unwrap().1];` —— MutexGuard 临时值生命周期**延长到整个数组表达式结束**，第二个 lock 同线程重入 → futex 死锁（实测 hang，exit 124）。转发循环 pollfds 构造踩过：一次 lock 取出字段再构造数组。
+- **build.rs attr() 属性名子串误匹配**：`attr(attrs, "since")` 会命中 `deprecated-since="3"` 里的 "since" 子串（zxdg_output_v1.done 的 since 被误解析成 3 → 版本裁剪事件表错位）。属性提取必须检查 key 前边界（开头/空白/引号/=），实现见 build.rs `attr`。
+- **wayland.xml 定义与 wire 实际格式可能不一致**：宿主机 wayland.xml 1.26 的 `wl_registry.bind` 只列 2 args（name/id），但 wire 实际是 4 args（name/interface/version/new_id）——wayland-scanner 1.26 生成的 `wl_registry_bind` marshal 同传 4 个 wire 参数，es2gears/libwayland 与 KWin 实测均按 4 args 交互。生成表必须修正（build.rs `fix_registry_bind_wire`），否则 proxy 解析 client bind 错位（interface 字符串长度被当 new_id）。**教训：xml 是协议文档，wire 格式以运行时库行为为准，有疑义用 WAYLAND_DEBUG 对照直连验证**。
+- **display 对象必须显式登记**：wayland 约定新连接 display 对象 id=1（client/server 两侧都是）。proxy 若不登记 app/KWin 两侧的 display 对象，app 第一条消息（get_registry，sender=display）会被 drain 当「未知对象」整条跳过 → proxy 不广播 globals、client 卡死。setup 时两侧 `add_server/add_upstream(1, wl_display, 1)`。
+- **client 分配 id 起点 = 2**：display=1 是约定，client 后续分配的 new_id 从 2 起。ObjectTable 的 next_server_id/next_upstream_id 若从 1 起，proxy 给 KWin 分配 registry id=1 会撞 display → KWin 报 invalid arguments（error 消息被 handshake 当 registry 事件解析 → malformed）。
+- **proxy 侧对象无孪生时转发 NULL 会让对端断连**：proxy 自己应答的请求（get_registry）建的 server 侧对象没有 KWin 孪生；es2gears/mesa 的 `wl_fixes.destroy_registry(registry)` 经 Object 映射成 NULL 转发 → KWin 断连（Broken pipe）。这类「对端对象 proxy 侧独有」的请求要拦截消化（wl_fixes.destroy_registry 忽略不转发）。
+- **wl_display.delete_id/error 的 object_id 必须显式映射**：这两个事件的 object_id 是 **Uint 参数**（不是 Object 变体），proxy 通用的 object/new_id 映射不覆盖 Uint → 原样转发 KWin 侧 id → client 收到后**误销毁自己同名 id 的对象**（buffer/callback），渲染卡死（es2gears 消息数恒定 424、画面卡在第 3 帧）。修复：forward_kwin_event 对 wl_display op=0/1 显式映射 args[0]。**教训：转发事件时所有 id 类参数（含 Uint 形式的 object_id）都要过映射，别只盯着 Object/NewId 变体**。
+- **display id 要建双向映射（link(1,1)）**：KWin 的 wl_display 事件 sender=1（display 约定 id），proxy 的 to_server(1) 无映射得 0 → client 收到 sender=0 被 libwayland 当 unknown 对象 discarded（delete_id 全丢）。server/KWin 两侧 display 约定 id 都是 1，setup 时 `objects.link(1, 1)` 即可。
+- **「画面卡死」≠「窗口没出来」**：es2gears 窗口显示但动画停帧（消息数恒定、commit/frame 计数极少）也是 bug。对照直连的消息规模（WAYLAND_DEBUG 行数 / commit 计数）是判断渲染是否流畅的硬指标；client 自身视角（WAYLAND_DEBUG=1 跑经 proxy 的 client）看 `discarded [unknown]#0` 能快速定位 sender 映射缺失。
+- **渲染期 wl_callback.done 的 serial 是 5 亿级大数属正常**：KWin 内部计数器，直连时同样如此（499362159 同量级），别误判为 serial 字段污染。
+- **bash `export X=... && cmd &` 的 & 陷阱**：`&` 会把整个 `export && cmd` 链拆进后台子 shell，前台后续命令**不继承 export 的 env**。验证脚本里 es2gears 没继承 XDG_RUNTIME_DIR → 用 /run/user/1000 拼 socket 路径 ENOENT。export 要独立成行（或用 env 前缀显式传参）。
+- **DSH 沙箱 /tmp 不跨 bash 调用持久**：每次 bash 调用是全新环境，/tmp 下建的目录/文件下次调用就没了。跨步骤的临时产物放工作区（/me/test/...）；验证用的可写 XDG_RUNTIME_DIR 也放工作区（/me/test/.dri_round_*）。
+- **es2gears 验收环境**：DSH 沙箱 /run/user/1000 只读 + 无 /dev/dri；es2gears 软件渲染可行（无 EGLUT 错误），proxy seat socket 建在可写目录 + symlink /run/user/1000/wayland-1 当 upstream 即可跑通全链路。

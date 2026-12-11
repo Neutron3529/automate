@@ -1,22 +1,27 @@
 //! mod.rs —— ProxySeat：私有 Wayland socket 入口（见 DESIGN.md 3.1）。
 //!
 //! proxy 创建私有 Wayland socket（proxy seat），目标应用连入它；proxy 对应用
-//! 扮演 compositor（`wayland_backend::server` 面），对真实 KWin 扮演客户端
-//! （`wayland_backend::client` 面）。每条 app 连接独立一个 `AppConn`（双
-//! backend 转发器），`on_new_connection` 回调暴露对端真实 pid（SO_PEERCRED）。
+//! 扮演 compositor（自写实现 server 面），对真实 KWin 扮演客户端（自写实现
+//! client 面）。每条 app 连接独立一个 `AppConn`（双 socket 转发器），
+//! `on_new_connection` 回调暴露对端真实 pid（SO_PEERCRED）。
 //!
-//! 复用边界：本模块只依赖 wayland-client/wayland-backend/wayland-protocols/
-//! libc/thiserror/smallvec（见 DESIGN.md 2），不引用 automate 专属类型。
+//! 复用边界：本模块只依赖自写 wire 层 + interface 表（build.rs 从宿主机 xml
+//! 生成）+ libc/thiserror（见 DESIGN.md 2），不引用 automate 专属类型。
+//! wayland-client/backend/protocols 依赖已全部移除（主人裁定 2026-12-11）。
 
+mod bookkeeping;
 mod capture;
 mod conn;
 mod input;
 mod interfaces;
+mod interface;
+mod object;
 /// upstream 输出探测（bridge Xwayland -geometry/-dpi 参数来源，见 probe.rs）。
 mod probe;
 /// 公共类型模块（DESIGN.md 3.4）：公开供集成层（recording/seat/control 等）
 /// 引用 KeyCombo/ModMask/TapSink/TappedEvent/ProxyError 等类型。
 pub mod types;
+mod wire;
 
 /// x11 feature gate（主人指令 2026-12-11）：X11Bridge/relay 支持独立编译单元，
 /// 关 feature 时不编译（wayland-only）。标注未完成，开发跟 rootless 一起。
@@ -316,6 +321,9 @@ fn listener_loop(listener: &std::os::unix::net::UnixListener, seat: &SeatHandle)
     while !seat.stopping.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _addr)) => {
+                if proxy_debug_enabled() {
+                    eprintln!("automate seat: accepted connection");
+                }
                 // SO_PEERCRED：对端真实 pid（与 bwrap spawn 链无关，DESIGN.md 7.2）。
                 let peer_pid = match peer_pid(&stream) {
                     Ok(pid) => pid,
@@ -343,6 +351,9 @@ fn listener_loop(listener: &std::os::unix::net::UnixListener, seat: &SeatHandle)
                     seat.stopping.clone(),
                 ) {
                     Ok(app) => {
+                        if proxy_debug_enabled() {
+                            eprintln!("automate seat: AppConn ready app_id={app_id}");
+                        }
                         seat.apps.lock().unwrap().push(Arc::new(app));
                         // 触发所有 on_new_connection 回调。回调应轻量（文档约定），
                         // 持锁遍历调用：回调里不应再调 seat 方法（会死锁）。

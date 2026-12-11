@@ -115,7 +115,7 @@ fn handle_client(
     app: ControlledApp,
 ) -> std::io::Result<()> {
     let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(&stream);
+    let reader = BufReader::new(&stream);
     writeln!(writer, "automate control plane ready")?;
     writeln!(
         writer,
@@ -154,7 +154,9 @@ enum Command {
     Key(u32),
     Type(Vec<u32>),
     Label { name: String, data: LabelData },
-    Goto { name: String, flag: bool },
+    /// `flag` 是 clicker goto 命令的标志参数（DSL 语义保留；当前执行逻辑
+    /// 暂不消费，Timer/Counter 跳转不依赖它）。
+    Goto { name: String, #[allow(dead_code)] flag: bool },
 }
 
 #[derive(Debug, Default, Clone)]
@@ -199,7 +201,6 @@ impl LabelData {
 
 #[derive(Debug)]
 enum LabelVar {
-    Comment,
     Counter(usize, i32),
     Timer(usize, Instant),
 }

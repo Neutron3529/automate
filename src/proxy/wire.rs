@@ -52,6 +52,8 @@ impl std::fmt::Display for WireError {
 /// wire 参数（替代 wayland_backend::protocol::Argument；对象 id 用 u32 protocol_id）。
 ///
 /// 不实现 Clone：Fd(OwnedFd) 独占所有权（clone 需 dup，有副作用）；转发用 move。
+/// 手动 impl Clone 只覆盖无副作用变体（Int/Uint/Fixed/Str/Array），供转发
+/// 重写 object/new_id 之外的参数复用；Object/NewId/Fd 变体 clone 是 debug 断言。
 #[derive(Debug)]
 pub enum Argument {
     Int(i32),
@@ -67,12 +69,30 @@ pub enum Argument {
     Fd(OwnedFd),
 }
 
+impl Clone for Argument {
+    fn clone(&self) -> Self {
+        match self {
+            Argument::Int(v) => Argument::Int(*v),
+            Argument::Uint(v) => Argument::Uint(*v),
+            Argument::Fixed(v) => Argument::Fixed(*v),
+            Argument::Str(s) => Argument::Str(s.clone()),
+            Argument::Array(a) => Argument::Array(a.clone()),
+            // Object/NewId 由调用方重映射（不直接 clone），Fd 独占所有权。
+            Argument::Object(_) | Argument::NewId(_) | Argument::Fd(_) => {
+                unreachable!("Argument::clone called on Object/NewId/Fd variant")
+            }
+        }
+    }
+}
+
 impl Argument {
     /// 是否为 object / new_id（转发时要做 protocol_id 映射）。
+    #[allow(dead_code)]
     pub fn is_object(&self) -> bool {
         matches!(self, Argument::Object(_) | Argument::NewId(_))
     }
     /// 取 object / new_id 的 protocol_id。
+    #[allow(dead_code)]
     pub fn object_id(&self) -> Option<u32> {
         match self {
             Argument::Object(id) | Argument::NewId(id) => Some(*id),
@@ -264,42 +284,47 @@ unsafe fn recv_with_fds(
     buf: &mut [u8],
     out_fds: &mut Vec<OwnedFd>,
 ) -> io::Result<usize> {
-    use libc::{cmsghdr, iovec, msghdr, recvmsg, SCM_RIGHTS};
-    let mut cmsgbuf = [0u8; 256];
-    let mut iov = iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
-    let mut msg: msghdr = std::mem::zeroed();
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsgbuf.as_mut_ptr().cast();
-    msg.msg_controllen = cmsgbuf.len() as _;
+    use libc::{cmsghdr, iovec, msghdr, SCM_RIGHTS};
+    // SAFETY: edition 2024 下 unsafe fn 内裸操作需显式 unsafe 块。msghdr/iov/
+    // cmsgbuf 是本函数栈上构造的合法 C 结构；recvmsg 的 fd 参数由调用方保证
+    // 有效；控制消息解析按 libc SCM_RIGHTS 约定（cmsg 链格式正确）。
+    unsafe {
+        let mut cmsgbuf = [0u8; 256];
+        let mut iov = iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+        let mut msg: msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsgbuf.as_mut_ptr().cast();
+        msg.msg_controllen = cmsgbuf.len() as _;
 
-    let n = libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT);
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // 解析控制消息里的 SCM_RIGHTS fd。
-    let mut cmsg: *const cmsghdr = msg.msg_control as *const cmsghdr;
-    let remaining = msg.msg_controllen as isize;
-    let mut offset = 0isize;
-    while offset < remaining {
-        let hdr = &*cmsg;
-        if hdr.cmsg_level == libc::SOL_SOCKET && hdr.cmsg_type == SCM_RIGHTS {
-            let data_len = hdr.cmsg_len as isize - memlen_offset() as isize;
-            let count = data_len / std::mem::size_of::<RawFd>() as isize;
-            let fd_ptr = (cmsg as *const u8).add(memlen_offset()) as *const RawFd;
-            for i in 0..count {
-                let raw = *fd_ptr.add(i as usize);
-                if raw >= 0 {
-                    out_fds.push(unsafe { OwnedFd::from_raw_fd(raw) });
+        let n = libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT);
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // 解析控制消息里的 SCM_RIGHTS fd。
+        let mut cmsg: *const cmsghdr = msg.msg_control as *const cmsghdr;
+        let remaining = msg.msg_controllen as isize;
+        let mut offset = 0isize;
+        while offset < remaining {
+            let hdr = &*cmsg;
+            if hdr.cmsg_level == libc::SOL_SOCKET && hdr.cmsg_type == SCM_RIGHTS {
+                let data_len = hdr.cmsg_len as isize - memlen_offset() as isize;
+                let count = data_len / std::mem::size_of::<RawFd>() as isize;
+                let fd_ptr = (cmsg as *const u8).add(memlen_offset()) as *const RawFd;
+                for i in 0..count {
+                    let raw = *fd_ptr.add(i as usize);
+                    if raw >= 0 {
+                        out_fds.push(OwnedFd::from_raw_fd(raw));
+                    }
                 }
             }
+            // 下一个 cmsg（按对齐步进）。
+            let step = (hdr.cmsg_len as isize + 7) & !7;
+            offset += step;
+            cmsg = (cmsg as *const u8).add(step as usize) as *const cmsghdr;
         }
-        // 下一个 cmsg（按对齐步进）。
-        let step = (hdr.cmsg_len as isize + 7) & !7;
-        offset += step;
-        cmsg = (cmsg as *const u8).add(step as usize) as *const cmsghdr;
+        Ok(n as usize)
     }
-    Ok(n as usize)
 }
 
 #[cfg(target_os = "linux")]
@@ -318,33 +343,38 @@ pub fn send_raw(fd: RawFd, buf: &[u8], fds: &[OwnedFd]) -> io::Result<()> {
 }
 
 unsafe fn send_with_fds(fd: RawFd, buf: &[u8], fds: &[OwnedFd]) -> io::Result<()> {
-    use libc::{cmsghdr, iovec, msghdr, sendmsg, SCM_RIGHTS};
-    let n_fds = fds.len();
-    let cmsg_len = std::mem::size_of::<cmsghdr>() + n_fds * std::mem::size_of::<RawFd>();
-    let mut cmsgbuf = vec![0u8; cmsg_len];
-    if n_fds > 0 {
-        let hdr = cmsgbuf.as_mut_ptr().cast::<cmsghdr>();
-        (*hdr).cmsg_level = libc::SOL_SOCKET;
-        (*hdr).cmsg_type = SCM_RIGHTS;
-        (*hdr).cmsg_len = cmsg_len as _;
-        let data = cmsgbuf.as_mut_ptr().add(std::mem::size_of::<cmsghdr>()) as *mut RawFd;
-        for (i, fd) in fds.iter().enumerate() {
-            *data.add(i) = fd.as_raw_fd();
+    use libc::{cmsghdr, iovec, msghdr, SCM_RIGHTS};
+    // SAFETY: edition 2024 下 unsafe fn 内裸操作需显式 unsafe 块。cmsgbuf/iov/
+    // msghdr 是本函数构造的合法 C 结构；sendmsg 的 fd 参数由调用方保证有效；
+    // cmsg 链按 SCM_RIGHTS 约定构造（hdr 长度与 fd 数匹配）。
+    unsafe {
+        let n_fds = fds.len();
+        let cmsg_len = std::mem::size_of::<cmsghdr>() + n_fds * std::mem::size_of::<RawFd>();
+        let mut cmsgbuf = vec![0u8; cmsg_len];
+        if n_fds > 0 {
+            let hdr = cmsgbuf.as_mut_ptr().cast::<cmsghdr>();
+            (*hdr).cmsg_level = libc::SOL_SOCKET;
+            (*hdr).cmsg_type = SCM_RIGHTS;
+            (*hdr).cmsg_len = cmsg_len as _;
+            let data = cmsgbuf.as_mut_ptr().add(std::mem::size_of::<cmsghdr>()) as *mut RawFd;
+            for (i, fd) in fds.iter().enumerate() {
+                *data.add(i) = fd.as_raw_fd();
+            }
         }
+        let mut iov = iovec { iov_base: buf.as_ptr().cast_mut().cast(), iov_len: buf.len() };
+        let mut msg: msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        if n_fds > 0 {
+            msg.msg_control = cmsgbuf.as_mut_ptr().cast();
+            msg.msg_controllen = cmsg_len as _;
+        }
+        let n = libc::sendmsg(fd, &mut msg, libc::MSG_NOSIGNAL);
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
-    let mut iov = iovec { iov_base: buf.as_ptr().cast_mut().cast(), iov_len: buf.len() };
-    let mut msg: msghdr = std::mem::zeroed();
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    if n_fds > 0 {
-        msg.msg_control = cmsgbuf.as_mut_ptr().cast();
-        msg.msg_controllen = cmsg_len as _;
-    }
-    let n = libc::sendmsg(fd, &mut msg, libc::MSG_NOSIGNAL);
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

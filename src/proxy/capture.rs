@@ -14,7 +14,8 @@
 
 use std::os::fd::{AsFd, AsRawFd};
 
-use super::conn::{AttachedFrame, Conn};
+use super::bookkeeping::AttachedFrame;
+use super::conn::Conn;
 use super::types::{CapturedFrame, ProxyError};
 
 /// wl_shm 可解码格式（小端，所以 ARGB8888 是 B-G-R-A 字节序）。
@@ -89,7 +90,7 @@ pub(crate) fn primary_frame(conn: &Conn) -> Option<OwnedFrame> {
     }
     best.map(|(_, _, attached)| match attached {
         AttachedFrame::Shm(f) => OwnedFrame::Shm(OwnedShmFrame {
-            fd: super::conn::dup_fd(f.fd.as_fd()),
+            fd: super::bookkeeping::dup_fd(f.fd.as_fd()),
             pool_size: f.pool_size,
             offset: f.offset,
             width: f.width,
@@ -98,7 +99,7 @@ pub(crate) fn primary_frame(conn: &Conn) -> Option<OwnedFrame> {
             format: f.format,
         }),
         AttachedFrame::Dmabuf(f) => OwnedFrame::Dmabuf(OwnedDmaBufFrame {
-            fd: super::conn::dup_fd(f.fd.as_fd()),
+            fd: super::bookkeeping::dup_fd(f.fd.as_fd()),
             offset: f.offset,
             stride: f.stride,
             modifier: f.modifier,

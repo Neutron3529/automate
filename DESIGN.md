@@ -876,21 +876,25 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 - 对象 id：u32 protocol_id（NULL_ID=0）；ObjectTable 管理分配/映射/销毁。
 - socket 生命周期：conn 只持 raw fd；UnixStream 本体由 AppConn 移入转发线程闭包持有，线程退出 drop 关 fd。
 
-**已完成**：build.rs 生成器（验证 177 接口）/ interface.rs（测试过）/ wire.rs（编解码+fd 测试过）/ object.rs（映射测试过）/ bookkeeping.rs / conn.rs 骨架（核心转发+sync 拦截+AppConn，**未编译验证**）。
+**已完成（2026-12-11 全部落地）**：build.rs 生成器（177 接口 + wl_registry.bind wire 修正）/ interface.rs / wire.rs / object.rs / bookkeeping.rs / conn.rs（核心转发 + sync 拦截 + AppConn）/ input.rs 迁移 / interfaces.rs 去 wayland / probe.rs 自写迁移 / capture.rs 适配 / mod.rs 接入。**编译零错误零警告 + cargo test 27 个全过（lib 21 + x11_relay 6）**。
 
-**剩余工作（新会话续作清单）**：
-1. `input.rs` 迁移：keycode_for_key + execute_action + drain_steps + InjectStep（conn.rs 的 pending_steps/Action 队列用）。
-2. `interfaces.rs` 改：InterfacePolicy（deny 名单）去掉 wayland-protocols/wayland_client 依赖（旧 registry! 宏删，by_name 改用 interface.rs）。
-3. `probe.rs` 迁移：probe_upstream_output/ProbeInfo（去 wayland 依赖）。
-4. `capture.rs` 适配：用 bookkeeping 结构 + 新 conn API（AppConn::capture_frame 当前留桩 Err）。
-5. `mod.rs` 接入：mod 声明（interface/wire/object/bookkeeping/conn）+ ProxySeat/accept loop 适配新 conn（AppConn::new 签名、setup 返回 Arc<Mutex<Conn>> 不返回 SBackend）+ 调整 pub use。
-6. 编译调试验证（cargo build/test）+ 单元测试全过。
-7. **es2gears 验收**：经新 proxy 不再段错误（sync 修复生效）+ 截图三齿轮。
+**es2gears 验收通过（2026-12-11）**：经新 proxy 5 轮稳定（EGLUT 错误=0 / Broken pipe=0 / 转发消息数恒定 424 / 截图三齿轮 + libdecor 装饰正常）。sync 拦截实锤生效：`wl_callback.done` 带真实 serial（如 435821）而非旧实现的假 `done(0)`。验收环境：DSH 沙箱 /run/user/1000 只读 + 无 /dev/dri，用可写 XDG_RUNTIME_DIR（/me/test/.dri_round_*）+ symlink wayland-1 跑通（es2gears 软件渲染可行）；主人环境可直接 `bash /me/test/repro_wayland.sh` 复验。
+
+**验收期修复（es2gears 跑通过程中新发现并修复的 4 个坑，详见 PITFALLS.md「自写 wayland 重写」）**：
+1. **Mutex 重入死锁**：run_forward_loop 的 pollfds 数组字面量里两次 `conn.lock().unwrap()`，MutexGuard 临时值生命周期延长到整个数组表达式结束 → 第二次 lock 同线程重入死锁（转发线程卡 futex，es2gears 收不到任何响应）。修复：一次 lock 取出双 fd 再构造数组。
+2. **display 对象未登记**：app/KWin 两侧 display 对象（wayland 约定 id=1）没登记进对象表 → app 第一条消息（get_registry，sender=display）被 drain 当「未知对象」整条跳过 → proxy 不广播 globals、es2gears 卡死。修复：setup 时两侧 `add_server/add_upstream(1, wl_display, 1)`。
+3. **client id 分配起点撞 display**：ObjectTable 的 next_server_id/next_upstream_id 从 1 起，proxy 给 KWin 分配 registry id=1 撞 display 约定 id → KWin 报 invalid arguments（error 消息被 handshake 解析当 registry 事件 → malformed）。修复：分配起点改 2。
+4. **wl_registry.bind wire 格式**：宿主机 wayland.xml 1.26 的 bind 定义只列 2 args（name/id），但 wire 实际是 4 args（name/interface/version/new_id，wayland-scanner 1.26 生成的 marshal 同行为）→ 生成表按 2 args 解析 client 的 bind 消息错位（把 interface 字符串长度当 new_id）→ es2gears bind 错乱卡 sync 循环。修复：build.rs `fix_registry_bind_wire` 强制 4 args。
+5. **wl_fixes.destroy_registry 拦截**：proxy 侧 registry 对象无 KWin 孪生（get_registry 由 proxy 自己应答），es2gears/mesa EGL 清理时发 destroy_registry(registry) → Object 映射为 NULL → 转发 destroy_registry(NULL) 让 KWin 断连（Broken pipe）。修复：proxy 侧消化（忽略不转发，清理语义无功能影响）。
+6. **wl_display.delete_id/error 的 object_id 显式映射**：这两个事件的 object_id 是 Uint 参数（KWin 侧 id），通用 object 映射只覆盖 Object/NewId 变体、不覆盖 Uint → 原样转发 KWin 侧 id → client 收到后误销毁自己同名 id 的对象（buffer/callback）→ **es2gears 渲染卡在第 3 帧（画面卡死，消息数恒定 424）**。修复：forward_kwin_event 对 wl_display op=0/1 显式把 args[0] 映射成 server 侧 id。
+7. **display id 双向映射（link(1,1)）**：KWin 的 wl_display 事件（delete_id/error）sender=1（display 约定 id），但 to_server(1) 无映射得 0 → client 收到 sender=0 被 libwayland 当 unknown 对象 discarded（delete_id 全丢 → client id 回收状态错乱）。修复：setup 时 `objects.link(1, 1)`（server display ↔ KWin display，两侧约定一致）。
+
+**画面卡死排查（主人反馈第 3 轮截图画面卡死）**：es2gears 消息数恒定 424（直连 17878）= 渲染卡在第 3 帧。用 `WAYLAND_DEBUG=1` 跑 es2gears 经 proxy 看 client 自身视角：大量 `discarded [unknown]#0.[event 1]`（sender=0 消息被丢）→ 定位到 delete_id 的 sender/object_id 映射缺失。修复后消息数 2.1万~2.4万（渲染流畅）、discarded=0、5 轮截图三齿轮动画正常 + 桌面视频同步播放。**注：渲染期 wl_callback.done 的 serial 是 5 亿级大数，KWin 直连时同样如此（KWin 内部计数器），非污染**。
 
 **验证方法**：
-- `bash /me/test/repro_wayland.sh`（5 轮 es2gears 经 proxy_seat_smoke + 截图；成功=无 EGLUT 错误+截图三齿轮）。
+- `bash /me/test/repro_wayland.sh`（5 轮 es2gears 经 proxy_seat_smoke + 截图；成功=无 EGLUT 错误+截图三齿轮）。注意：DSH 沙箱 /run/user/1000 只读时脚本建不了 seat socket，需可写 XDG_RUNTIME_DIR + symlink wayland-1（本次验收即此法，5 轮全过）。
 - es2gears `WAYLAND_DEBUG=1` 对比直连 vs 经 proxy 的事件流（看 done serial 真/假）。
-- `cargo test`（wire/object/interface 单元测试 + record_smoke）。
+- `cargo test`（wire/object/interface/probe/input 单元测试 + record_smoke）。
 - `CARGO_HOME=/me/test/.cargo-home`（/me/fakehome/.cargo 只读，已复制缓存）。
 - 环境：KWin 6.8.3（WAYLAND_DISPLAY=wayland-1）+ /dev/dri 可用 + XDG_RUNTIME_DIR=/run/user/1000 可写 + libdecor 0.2.5（xdg-shell v7）。
 

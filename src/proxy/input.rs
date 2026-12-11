@@ -12,15 +12,18 @@
 //! 控制而非 sleep，转发线程在 hold 期间继续处理 frame callback / app 请求。
 //!
 //! 坐标语义：surface-local（DESIGN.md 6）。
+//!
+//! 自写实现（主人裁定 2026-12-11）：事件经自写 wire 层编码（wire.rs 的
+//! Message/Argument）直发 app socket（conn.rs 的 write_app），不再依赖
+//! wayland-backend / smallvec。
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use smallvec::SmallVec;
-use wayland_backend::protocol::Argument;
-use wayland_backend::server::ObjectId as SId;
-
+use super::bookkeeping::Action;
 use super::conn::Conn;
 use super::types::{KeyCombo, ModMask};
+use super::wire::{Argument, Message};
 
 // wl_pointer 事件 opcode。
 const PTR_ENTER: u16 = 0;
@@ -71,22 +74,12 @@ fn now_ms() -> u32 {
         .unwrap_or(0)
 }
 
-/// 发送单个事件给 app。假定调用方已持 conn 锁。
+/// 发送单个事件给 app（自写 wire 层，经 conn.write_app 直发 app socket）。
 ///
-/// 注意：`server_handle.send_event` 固定要求 `Argument<SId, RawFd>`；本文件
-/// 注入的事件参数全是 Uint/Fixed/Object/Array/Str（无 fd），所以用 RawFd 占位。
-fn send(
-    conn: &Conn,
-    sender: &SId,
-    opcode: u16,
-    args: SmallVec<[Argument<SId, std::os::fd::RawFd>; 4]>,
-) -> Result<(), String> {
-    let msg = wayland_backend::protocol::Message {
-        sender_id: sender.clone(),
-        opcode,
-        args,
-    };
-    let result = conn.server_handle.send_event(msg);
+/// 注入的事件参数全是 Uint/Fixed/Object/Array/Str（无 fd），无 SCM_RIGHTS。
+fn send(conn: &mut Conn, sender: u32, opcode: u16, args: Vec<Argument>) -> Result<(), String> {
+    let msg = Message::new(sender, opcode, args);
+    let result = conn.write_app(&msg, &[]);
     if super::proxy_debug_enabled() {
         match &result {
             Ok(()) => eprintln!("automate proxy: [send] opcode={opcode} ok"),
@@ -103,68 +96,67 @@ fn next_serial(conn: &mut Conn) -> u32 {
 }
 
 /// 选注入目标 surface：键盘聚焦的 surface 优先，否则最近 commit 最多的。
-fn target_surface(conn: &Conn) -> Option<SId> {
-    if let Some(s) = conn.focused_surface.clone() {
+fn target_surface(conn: &Conn) -> Option<u32> {
+    if let Some(s) = conn.focused_surface {
         return Some(s);
     }
     conn.surfaces
         .iter()
         .max_by_key(|(_, st)| st.commit_count)
-        .map(|(id, _)| id.clone())
+        .map(|(id, _)| *id)
 }
 
 /// 确保注入指针聚焦在 surface 上（发 leave/enter + frame）。
-fn ensure_pointer_focus(conn: &mut Conn, surface: &SId, x: f64, y: f64) -> Result<(), String> {
+fn ensure_pointer_focus(conn: &mut Conn, surface: u32, x: f64, y: f64) -> Result<(), String> {
     let pointer = conn
         .pointer_obj
-        .clone()
         .ok_or_else(|| "the app has not created a wl_pointer yet".to_string())?;
-    if conn.pointer_focus.as_ref() == Some(surface) {
+    if conn.pointer_focus == Some(surface) {
         return Ok(());
     }
     // 离开上一个 surface（如果有）。
-    if let Some(prev) = conn.pointer_focus.clone() {
+    if let Some(prev) = conn.pointer_focus {
         let serial = next_serial(conn);
-        let mut args = SmallVec::new();
+        let mut args = Vec::new();
         args.push(Argument::Uint(serial));
         args.push(Argument::Object(prev));
-        send(conn, &pointer, PTR_LEAVE, args)?;
-        send(conn, &pointer, PTR_FRAME, SmallVec::new())?;
+        send(conn, pointer, PTR_LEAVE, args)?;
+        send(conn, pointer, PTR_FRAME, Vec::new())?;
     }
     // 进入新 surface，坐标 (x, y)。
     let serial = next_serial(conn);
-    let mut args = SmallVec::new();
+    let mut args = Vec::new();
     args.push(Argument::Uint(serial));
-    args.push(Argument::Object(surface.clone()));
+    args.push(Argument::Object(surface));
     args.push(Argument::Fixed(to_fixed(x)));
     args.push(Argument::Fixed(to_fixed(y)));
-    send(conn, &pointer, PTR_ENTER, args)?;
-    send(conn, &pointer, PTR_FRAME, SmallVec::new())?;
-    conn.pointer_focus = Some(surface.clone());
+    send(conn, pointer, PTR_ENTER, args)?;
+    send(conn, pointer, PTR_FRAME, Vec::new())?;
+    conn.pointer_focus = Some(surface);
     Ok(())
 }
 
 /// 确保合成键盘事件路由到最近点击的 surface（而非在多个 surface 间猜）。
-fn ensure_keyboard_focus(conn: &mut Conn, surface: &SId) -> Result<(), String> {
+fn ensure_keyboard_focus(conn: &mut Conn, surface: u32) -> Result<(), String> {
     let keyboard = conn
         .keyboard_obj
-        .clone()
         .ok_or_else(|| "the app has not created a wl_keyboard yet".to_string())?;
-    if conn.keyboard_focus.as_ref() == Some(surface) {
+    if conn.keyboard_focus == Some(surface) {
         return Ok(());
     }
-    if let Some(previous) = conn.keyboard_focus.clone() {
-        let mut leave = SmallVec::new();
+    if let Some(previous) = conn.keyboard_focus {
+        let mut leave = Vec::new();
         leave.push(Argument::Uint(next_serial(conn)));
         leave.push(Argument::Object(previous));
-        send(conn, &keyboard, KBD_LEAVE, leave)?;
+        send(conn, keyboard, KBD_LEAVE, leave)?;
     }
-    let mut enter = SmallVec::new();
+    let mut enter = Vec::new();
     enter.push(Argument::Uint(next_serial(conn)));
-    enter.push(Argument::Object(surface.clone()));
-    enter.push(Argument::Array(Box::<Vec<u8>>::default()));
-    send(conn, &keyboard, KBD_ENTER, enter)?;
-    conn.keyboard_focus = Some(surface.clone());
+    enter.push(Argument::Object(surface));
+    // wl_keyboard.enter(serial, surface, keys)：keys 数组为空。
+    enter.push(Argument::Array(Rc::from(Vec::<u8>::new())));
+    send(conn, keyboard, KBD_ENTER, enter)?;
+    conn.keyboard_focus = Some(surface);
     Ok(())
 }
 
@@ -333,7 +325,7 @@ fn execute_step(conn: &mut Conn, step: InjectStep) -> Result<(), String> {
             let surface = target_surface(conn);
             match surface {
                 Some(surface) => {
-                    ensure_pointer_focus(conn, &surface, x, y)?;
+                    ensure_pointer_focus(conn, surface, x, y)?;
                     // 真实 compositor 会把后续按键路由到被点击的 surface；
                     // 同步私 seat 的焦点。
                     conn.focused_surface = Some(surface);
@@ -345,34 +337,31 @@ fn execute_step(conn: &mut Conn, step: InjectStep) -> Result<(), String> {
         InjectStep::Motion { x, y } => {
             let pointer = conn
                 .pointer_obj
-                .clone()
                 .ok_or_else(|| "the app has not created a wl_pointer yet".to_string())?;
-            let mut motion = SmallVec::new();
+            let mut motion = Vec::new();
             motion.push(Argument::Uint(now_ms()));
             motion.push(Argument::Fixed(to_fixed(x)));
             motion.push(Argument::Fixed(to_fixed(y)));
-            send(conn, &pointer, PTR_MOTION, motion)?;
-            send(conn, &pointer, PTR_FRAME, SmallVec::new())
+            send(conn, pointer, PTR_MOTION, motion)?;
+            send(conn, pointer, PTR_FRAME, Vec::new())
         }
         InjectStep::Button { btn, pressed } => {
             let pointer = conn
                 .pointer_obj
-                .clone()
                 .ok_or_else(|| "the app has not created a wl_pointer yet".to_string())?;
-            let mut ev = SmallVec::new();
+            let mut ev = Vec::new();
             ev.push(Argument::Uint(next_serial(conn)));
             ev.push(Argument::Uint(now_ms()));
             ev.push(Argument::Uint(btn));
             ev.push(Argument::Uint(if pressed { KEY_PRESSED } else { KEY_RELEASED }));
-            send(conn, &pointer, PTR_BUTTON, ev)?;
-            send(conn, &pointer, PTR_FRAME, SmallVec::new())
+            send(conn, pointer, PTR_BUTTON, ev)?;
+            send(conn, pointer, PTR_FRAME, Vec::new())
         }
         InjectStep::Frame => {
             let pointer = conn
                 .pointer_obj
-                .clone()
                 .ok_or_else(|| "the app has not created a wl_pointer yet".to_string())?;
-            send(conn, &pointer, PTR_FRAME, SmallVec::new())
+            send(conn, pointer, PTR_FRAME, Vec::new())
         }
         InjectStep::Key { keycode, pressed } => {
             if super::proxy_debug_enabled() {
@@ -381,11 +370,11 @@ fn execute_step(conn: &mut Conn, step: InjectStep) -> Result<(), String> {
                     .iter()
                     .map(|(id, st)| {
                         let attached = match &st.attached {
-                            Some(super::conn::AttachedFrame::Shm(_)) => "shm",
-                            Some(super::conn::AttachedFrame::Dmabuf(_)) => "dmabuf",
+                            Some(super::bookkeeping::AttachedFrame::Shm(_)) => "shm",
+                            Some(super::bookkeeping::AttachedFrame::Dmabuf(_)) => "dmabuf",
                             None => "none",
                         };
-                        format!("{}(commits={},attached={})", id.protocol_id(), st.commit_count, attached)
+                        format!("{}(commits={},attached={})", id, st.commit_count, attached)
                     })
                     .collect();
                 eprintln!(
@@ -411,92 +400,87 @@ fn execute_step(conn: &mut Conn, step: InjectStep) -> Result<(), String> {
             // SetCursorPosition + 更新 sprite 到该窗口，使后续键盘事件分发到
             // X 客户端窗口。best-effort：app 无 wl_pointer 时跳过（纯键盘 app
             // 仍可注入，不阻断键盘事件发送）。
-            if let Err(e) = ensure_pointer_focus(conn, &surface, 0.0, 0.0) {
+            if let Err(e) = ensure_pointer_focus(conn, surface, 0.0, 0.0) {
                 if super::proxy_debug_enabled() {
                     eprintln!("automate proxy: [inject] pointer focus skipped: {e}");
                 }
             }
-            ensure_keyboard_focus(conn, &surface)?;
+            ensure_keyboard_focus(conn, surface)?;
             let keyboard = conn
                 .keyboard_obj
-                .clone()
                 .ok_or_else(|| "the app has not created a wl_keyboard yet".to_string())?;
-            let mut args = SmallVec::new();
+            let mut args = Vec::new();
             args.push(Argument::Uint(next_serial(conn)));
             args.push(Argument::Uint(now_ms()));
             args.push(Argument::Uint(keycode));
             args.push(Argument::Uint(if pressed { KEY_PRESSED } else { KEY_RELEASED }));
-            send(conn, &keyboard, KBD_KEY, args)
+            send(conn, keyboard, KBD_KEY, args)
         }
         InjectStep::Modifiers { mods_depressed } => {
             let keyboard = conn
                 .keyboard_obj
-                .clone()
                 .ok_or_else(|| "the app has not created a wl_keyboard yet".to_string())?;
             conn.mods_depressed = mods_depressed;
-            let mut args = SmallVec::new();
+            let mut args = Vec::new();
             args.push(Argument::Uint(next_serial(conn)));
             args.push(Argument::Uint(mods_depressed)); // mods_depressed
             args.push(Argument::Uint(0)); // mods_latched
             args.push(Argument::Uint(0)); // mods_locked
             args.push(Argument::Uint(0)); // group
-            send(conn, &keyboard, KBD_MODIFIERS, args)
+            send(conn, keyboard, KBD_MODIFIERS, args)
         }
         InjectStep::Scroll { dx, dy } => {
             let surface = target_surface(conn)
                 .ok_or_else(|| "the app has no surface to scroll in yet".to_string())?;
             let pointer = conn
                 .pointer_obj
-                .clone()
                 .ok_or_else(|| "the app has not created a wl_pointer yet".to_string())?;
-            ensure_pointer_focus(conn, &surface, 0.0, 0.0)?;
+            ensure_pointer_focus(conn, surface, 0.0, 0.0)?;
             let t = now_ms();
             let mut out = Ok(());
             if dy != 0 {
                 // axis 值：一格 = 10.0（wl_pointer axis 单位）。
-                let mut axis = SmallVec::new();
+                let mut axis = Vec::new();
                 axis.push(Argument::Uint(t));
                 axis.push(Argument::Uint(0)); // 0 = vertical
                 axis.push(Argument::Fixed(to_fixed(f64::from(dy) * 10.0)));
-                out = send(conn, &pointer, PTR_AXIS, axis);
-                let mut disc = SmallVec::new();
+                out = send(conn, pointer, PTR_AXIS, axis);
+                let mut disc = Vec::new();
                 disc.push(Argument::Uint(0)); // vertical
                 disc.push(Argument::Int(dy));
-                out = out.and_then(|_| send(conn, &pointer, PTR_AXIS_DISCRETE, disc));
+                out = out.and_then(|_| send(conn, pointer, PTR_AXIS_DISCRETE, disc));
             }
             if dx != 0 {
-                let mut axis = SmallVec::new();
+                let mut axis = Vec::new();
                 axis.push(Argument::Uint(t));
                 axis.push(Argument::Uint(1)); // 1 = horizontal
                 axis.push(Argument::Fixed(to_fixed(f64::from(dx) * 10.0)));
-                out = out.and_then(|_| send(conn, &pointer, PTR_AXIS, axis));
-                let mut disc = SmallVec::new();
+                out = out.and_then(|_| send(conn, pointer, PTR_AXIS, axis));
+                let mut disc = Vec::new();
                 disc.push(Argument::Uint(1)); // horizontal
                 disc.push(Argument::Int(dx));
-                out = out.and_then(|_| send(conn, &pointer, PTR_AXIS_DISCRETE, disc));
+                out = out.and_then(|_| send(conn, pointer, PTR_AXIS_DISCRETE, disc));
             }
-            out.and_then(|_| send(conn, &pointer, PTR_FRAME, SmallVec::new()))
+            out.and_then(|_| send(conn, pointer, PTR_FRAME, Vec::new()))
         }
         InjectStep::CommitString { text } => {
             let text_input = conn
                 .text_input_obj
-                .clone()
                 .ok_or_else(|| "the app has no text-input object".to_string())?;
             let committed = std::ffi::CString::new(text)
                 .map_err(|_| "text input cannot contain a NUL character".to_string())?;
-            let mut args = SmallVec::new();
-            args.push(Argument::Str(Some(Box::new(committed))));
-            send(conn, &text_input, TI_COMMIT_STRING, args)
+            let mut args = Vec::new();
+            args.push(Argument::Str(Some(committed)));
+            send(conn, text_input, TI_COMMIT_STRING, args)
         }
         InjectStep::Done => {
             let text_input = conn
                 .text_input_obj
-                .clone()
                 .ok_or_else(|| "the app has no text-input object".to_string())?;
             let serial = conn.text_input_commit_serial;
-            let mut args = SmallVec::new();
+            let mut args = Vec::new();
             args.push(Argument::Uint(serial));
-            send(conn, &text_input, TI_DONE, args)
+            send(conn, text_input, TI_DONE, args)
         }
     }
 }
@@ -508,21 +492,21 @@ fn execute_step(conn: &mut Conn, step: InjectStep) -> Result<(), String> {
 /// 转发线程 drain 注入动作：展开成步骤序列入时序队列（不直接发事件）。
 ///
 /// 错误不 panic：展开失败（键名无法解析等）打印警告，由调用方决定是否重试。
-pub(crate) fn execute_action(conn: &mut Conn, action: super::conn::Action) {
+pub(crate) fn execute_action(conn: &mut Conn, action: Action) {
     let now = Instant::now();
     let result = match action {
-        super::conn::Action::Motion { x, y } => {
+        Action::Motion { x, y } => {
             push_step(conn, now, InjectStep::PointerFocus { x, y });
             push_step(conn, now, InjectStep::Motion { x, y });
             push_step(conn, now, InjectStep::Frame);
             Ok(())
         }
-        super::conn::Action::Button { x, y, btn, pressed } => {
+        Action::Button { x, y, btn, pressed } => {
             push_step(conn, now, InjectStep::PointerFocus { x, y });
             push_step(conn, now, InjectStep::Button { btn, pressed });
             Ok(())
         }
-        super::conn::Action::Click { x, y, btn, count } => {
+        Action::Click { x, y, btn, count } => {
             // 序列：enter/motion/frame -> [press/frame -> hold -> release/frame -> gap] x count
             push_step(conn, now, InjectStep::PointerFocus { x, y });
             push_step(conn, now, InjectStep::Motion { x, y });
@@ -538,9 +522,9 @@ pub(crate) fn execute_action(conn: &mut Conn, action: super::conn::Action) {
             }
             Ok(())
         }
-        super::conn::Action::Key { combo, pressed } => expand_key_combo(conn, &combo, pressed, now),
-        super::conn::Action::Text(text) => expand_text(conn, &text, now),
-        super::conn::Action::Scroll { dx, dy } => {
+        Action::Key { combo, pressed } => expand_key_combo(conn, &combo, pressed, now),
+        Action::Text(text) => expand_text(conn, &text, now),
+        Action::Scroll { dx, dy } => {
             push_step(conn, now, InjectStep::PointerFocus { x: 0.0, y: 0.0 });
             push_step(conn, now, InjectStep::Scroll { dx, dy });
             Ok(())

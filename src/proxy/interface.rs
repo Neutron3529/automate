@@ -5,8 +5,10 @@
 //! include! 它并提供按名字 / opcode 的查找函数，供 proxy 转发时解析消息 args、
 //! 识别 object/new_id/fd 字段、创建孪生对象使用。
 //!
-//! include! 置于模块顶部：生成文件带 `#![allow(dead_code)]` 内部属性，需在模块
-//! 顶部才合法。
+//! include! 置于模块顶部：生成文件无内部属性，`#![allow(dead_code)]` 在模块
+//! 顶部声明（生成表里部分接口/枚举本 crate 未引用，避免 dead_code 噪音）。
+
+#![allow(dead_code)]
 
 include!(concat!(env!("OUT_DIR"), "/wayland_interfaces.rs"));
 

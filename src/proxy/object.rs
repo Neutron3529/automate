@@ -72,6 +72,8 @@ pub struct ServerObject {
 /// KWin 面（upstream）对象。
 #[derive(Debug)]
 pub struct UpstreamObject {
+    /// 预留：KWin 侧对象 id（当前以 map key 使用，结构内副本未被读取）。
+    #[allow(dead_code)]
     pub protocol_id: u32,
     pub iface: &'static InterfaceDef,
     pub version: u32,
@@ -99,10 +101,15 @@ impl ObjectTable {
     pub fn new() -> Self {
         Self {
             server_objects: HashMap::new(),
-            // app 分配的 id 从 1 起（0 保留为 null）；proxy 分配避开 app 已用段。
-            next_server_id: 1,
+            // wayland 约定：新连接的 display 对象 id = 1（server 面 app 分配 /
+            // upstream 面 proxy 作为 KWin client 都用此约定）；后续 client 分配
+            // 的 new_id 从 2 起（避开 display，防 new_id 冲突——KWin 收到
+            // new_id=1 的 get_registry 会报 invalid arguments）。
+            next_server_id: 2,
             upstream_objects: HashMap::new(),
-            next_upstream_id: 1,
+            // upstream 面同理：display id = 1（KWin 侧约定），proxy 作为 KWin
+            // client 分配的 new_id 从 2 起。
+            next_upstream_id: 2,
             s2u: HashMap::new(),
             u2s: HashMap::new(),
         }
@@ -201,17 +208,22 @@ impl ObjectTable {
     pub fn server_object(&self, id: u32) -> Option<&ServerObject> {
         self.server_objects.get(&id)
     }
+    /// 预留：转发器完善后（如 bind 版本升级重映射）可能用到的可变访问。
+    #[allow(dead_code)]
     pub fn server_object_mut(&mut self, id: u32) -> Option<&mut ServerObject> {
         self.server_objects.get_mut(&id)
     }
     pub fn upstream_object(&self, id: u32) -> Option<&UpstreamObject> {
         self.upstream_objects.get(&id)
     }
+    /// 预留：同上，upstream 面可变访问。
+    #[allow(dead_code)]
     pub fn upstream_object_mut(&mut self, id: u32) -> Option<&mut UpstreamObject> {
         self.upstream_objects.get_mut(&id)
     }
 
     /// app 面某接口当前已绑定的最大版本（bind 协商参考）。
+    #[allow(dead_code)]
     pub fn max_server_version(&self, iface_name: &str) -> Option<u32> {
         self.server_objects
             .values()
