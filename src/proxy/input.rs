@@ -97,7 +97,7 @@ fn next_serial(conn: &mut Conn) -> u32 {
 
 /// 选注入目标 surface：键盘聚焦的 surface 优先，否则最近 commit 最多的。
 fn target_surface(conn: &Conn) -> Option<u32> {
-    if let Some(s) = conn.focused_surface {
+    if let Some(s) = conn.focus.focused_surface {
         return Some(s);
     }
     conn.surfaces
@@ -111,11 +111,11 @@ fn ensure_pointer_focus(conn: &mut Conn, surface: u32, x: f64, y: f64) -> Result
     let pointer = conn
         .pointer_obj
         .ok_or_else(|| "the app has not created a wl_pointer yet".to_string())?;
-    if conn.pointer_focus == Some(surface) {
+    if conn.focus.pointer_focus == Some(surface) {
         return Ok(());
     }
     // 离开上一个 surface（如果有）。
-    if let Some(prev) = conn.pointer_focus {
+    if let Some(prev) = conn.focus.pointer_focus {
         let serial = next_serial(conn);
         let mut args = Vec::new();
         args.push(Argument::Uint(serial));
@@ -132,7 +132,7 @@ fn ensure_pointer_focus(conn: &mut Conn, surface: u32, x: f64, y: f64) -> Result
     args.push(Argument::Fixed(to_fixed(y)));
     send(conn, pointer, PTR_ENTER, args)?;
     send(conn, pointer, PTR_FRAME, Vec::new())?;
-    conn.pointer_focus = Some(surface);
+    conn.focus.pointer_focus = Some(surface);
     Ok(())
 }
 
@@ -141,10 +141,10 @@ fn ensure_keyboard_focus(conn: &mut Conn, surface: u32) -> Result<(), String> {
     let keyboard = conn
         .keyboard_obj
         .ok_or_else(|| "the app has not created a wl_keyboard yet".to_string())?;
-    if conn.keyboard_focus == Some(surface) {
+    if conn.focus.keyboard_focus == Some(surface) {
         return Ok(());
     }
-    if let Some(previous) = conn.keyboard_focus {
+    if let Some(previous) = conn.focus.keyboard_focus {
         let mut leave = Vec::new();
         leave.push(Argument::Uint(next_serial(conn)));
         leave.push(Argument::Object(previous));
@@ -156,7 +156,7 @@ fn ensure_keyboard_focus(conn: &mut Conn, surface: u32) -> Result<(), String> {
     // wl_keyboard.enter(serial, surface, keys)：keys 数组为空。
     enter.push(Argument::Array(Rc::from(Vec::<u8>::new())));
     send(conn, keyboard, KBD_ENTER, enter)?;
-    conn.keyboard_focus = Some(surface);
+    conn.focus.keyboard_focus = Some(surface);
     Ok(())
 }
 
@@ -328,7 +328,7 @@ fn execute_step(conn: &mut Conn, step: InjectStep) -> Result<(), String> {
                     ensure_pointer_focus(conn, surface, x, y)?;
                     // 真实 compositor 会把后续按键路由到被点击的 surface；
                     // 同步私 seat 的焦点。
-                    conn.focused_surface = Some(surface);
+                    conn.focus.focused_surface = Some(surface);
                     Ok(())
                 }
                 None => Err("the app has no surface to inject into".to_string()),
@@ -381,8 +381,8 @@ fn execute_step(conn: &mut Conn, step: InjectStep) -> Result<(), String> {
                     "automate proxy: [inject] Key keycode={keycode} pressed={pressed} \
                      focused_surface={:?} keyboard_focus={:?} keyboard_obj={:?} \
                      surfaces=[{}]",
-                    conn.focused_surface,
-                    conn.keyboard_focus,
+                    conn.focus.focused_surface,
+                    conn.focus.keyboard_focus,
                     conn.keyboard_obj,
                     details.join(", ")
                 );

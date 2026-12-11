@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::bookkeeping::{self, Action, BufferKind, DmaBufParams, ShmPool, SurfaceState};
+use super::focus::{FocusEvent, FocusState, classify_event, surface_from_args};
 use super::interface::{self, ArgType, InterfaceDef};
 use super::object::{self, ObjectTable, Role, NULL_ID};
 use super::types::{AppId, KeyCombo, ProxyError, Result, SurfaceId, TapSink, Transport};
@@ -89,11 +90,10 @@ pub struct Conn {
     pub(crate) pointer_obj: Option<u32>,
     pub(crate) keyboard_obj: Option<u32>,
     pub(crate) text_input_obj: Option<u32>,
-    /// 注入指针当前聚焦的 surface（合成 enter/leave 跟踪，input.rs 用）。
-    pub(crate) pointer_focus: Option<u32>,
-    /// 注入键盘当前路由的 surface（合成 enter/leave 跟踪，input.rs 用）。
-    pub(crate) keyboard_focus: Option<u32>,
-    pub(crate) focused_surface: Option<u32>,
+    /// 聚焦状态跟踪（真实输入 enter/leave + 注入合成 enter/leave 更新，
+    /// rec 架构重构阶段 1；pointer_focus/keyboard_focus/focused_surface 三字段
+    /// 合并为状态结构，见 focus.rs）。
+    pub(crate) focus: FocusState,
     pub(crate) next_serial: u32,
     pub(crate) mods_depressed: u32,
     text_input_pending_enabled: bool,
@@ -131,11 +131,11 @@ impl Conn {
         self.surface_ids.remove(&server);
         if self.pointer_obj == Some(server) {
             self.pointer_obj = None;
-            self.pointer_focus = None;
+            self.focus.pointer_focus = None;
         }
         if self.keyboard_obj == Some(server) {
             self.keyboard_obj = None;
-            self.keyboard_focus = None;
+            self.focus.keyboard_focus = None;
         }
         if self.text_input_obj == Some(server) {
             self.text_input_obj = None;
@@ -143,9 +143,9 @@ impl Conn {
             self.text_input_enabled = false;
             self.text_input_commit_serial = 0;
         }
-        if self.focused_surface == Some(server) {
-            self.focused_surface = None;
-        }
+        // 综合聚焦兜底清理（对象销毁时 focused_surface 若指向被销毁 surface 则清空；
+        // pointer/keyboard 对象销毁的清理已在上面分支完成，重复清理无害）。
+        self.focus.clear_surface(server);
     }
 
     /// KWin 对象销毁：清映射（预留：KWin 主动销毁 client 对象的场景，当前
@@ -250,9 +250,7 @@ pub(crate) fn setup(
         pointer_obj: None,
         keyboard_obj: None,
         text_input_obj: None,
-        pointer_focus: None,
-        keyboard_focus: None,
-        focused_surface: None,
+        focus: FocusState::default(),
         next_serial: 1,
         mods_depressed: 0,
         text_input_pending_enabled: false,
@@ -1039,6 +1037,18 @@ fn forward_kwin_event(
         );
     }
 
+    // ---- 聚焦事件识别 + 状态跟踪（rec 架构重构阶段 1）----
+    // 真实输入的 wl_pointer/wl_keyboard enter/leave 更新 focus 跟踪
+    // （pointer_focus/keyboard_focus/focused_surface，见 focus.rs）。
+    // 放在 input gate 检查**之前**：gate 只影响「转发给 app」，不影响 proxy
+    // 内部状态跟踪——gate 关闭（回放过滤人工操作）时 KWin 的焦点事件照常
+    // 更新跟踪，保证注入 target_surface 选 surface 时聚焦状态是最新的。
+    // 阶段 3 的过滤（unfocus 默认过滤）+ rec 命令钩子（FocusFilter /
+    // FocusRecorder trait）在此处接线，识别/跟踪逻辑不变。
+    if matches!(role, Role::Pointer | Role::Keyboard) {
+        track_focus_event(conn, iface.name, &msg);
+    }
+
     // 输入闸门：closed 时停转发真实输入（Pointer/Keyboard）。
     if !conn.input_gate_open && matches!(role, Role::Pointer | Role::Keyboard) {
         return Ok(());
@@ -1141,6 +1151,44 @@ fn forward_kwin_event(
         }
     }
     Ok(())
+}
+
+/// 聚焦事件识别 + 状态跟踪（阶段 1；forward_kwin_event 在 input gate 之前调用）。
+///
+/// 流程：classify_event 识别（iface.name + opcode）→ surface_from_args 提取
+/// args[1] 的 KWin 面 surface id → to_server 映射成 app 面 id → FocusState.apply
+/// 更新跟踪（pointer_focus/keyboard_focus/focused_surface）。
+///
+/// surface 映射语义：聚焦跟踪沿用现有 focused_surface 的语义——**跟踪 app 面
+/// （server）surface id**（unlink_server 清理、surface_ids 映射、
+/// AppConn::focused_surface() 返回值都以 app 面 id 为 key/值），故 KWin 面
+/// surface id 必须 to_server 映射后再跟踪（NULL_ID/未映射 = 无有效 surface，
+/// 跳过跟踪）。
+fn track_focus_event(conn: &mut Conn, iface_name: &str, msg: &Message) {
+    let Some(kind) = classify_event(iface_name, msg.opcode) else {
+        return;
+    };
+    let Some(kwin_surface) = surface_from_args(&msg.args) else {
+        return;
+    };
+    let server_surface = conn.to_server(kwin_surface);
+    if server_surface == NULL_ID {
+        // KWin 面 surface 无 app 孪生（理论不该发生：surface 都在 ObjectTable
+        // 有映射；防御性跳过）。
+        return;
+    }
+    let ev = FocusEvent::new(kind, server_surface);
+    if super::proxy_debug_enabled() {
+        eprintln!(
+            "automate proxy: [focus] {} surface={} pointer_focus={:?} keyboard_focus={:?} focused_surface={:?}",
+            ev.kind_label(),
+            ev.surface,
+            conn.focus.pointer_focus,
+            conn.focus.keyboard_focus,
+            conn.focus.focused_surface,
+        );
+    }
+    conn.focus.apply(ev.kind, ev.surface);
 }
 
 // ------------------------------------------------------------------
@@ -1556,7 +1604,7 @@ impl AppConn {
     /// 当前聚焦 surface 的稳定 id（focused_surface 跟踪）。
     pub fn focused_surface(&self) -> Option<SurfaceId> {
         let conn = self.inner.lock().unwrap();
-        conn.focused_surface.and_then(|s| conn.surface_ids.get(&s).copied())
+        conn.focus.focused_surface.and_then(|s| conn.surface_ids.get(&s).copied())
     }
 
     /// 关闭连接（标记 dead + 唤醒转发线程）。
@@ -1570,5 +1618,148 @@ impl AppConn {
         if let Some(handle) = self.join.lock().unwrap().take() {
             let _ = handle.join();
         }
+    }
+}
+
+// ------------------------------------------------------------------
+// 单元测试（聚焦事件识别 + 跟踪，rec 架构重构阶段 1）
+// ------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::focus::FocusState;
+    use super::super::interfaces::InterfacePolicy;
+    use std::collections::{HashMap, VecDeque};
+
+    /// 构造最小 Conn（假 fd = -1，不碰 socket；track_focus_event 只读对象表
+    /// + 更新 focus 跟踪，不读写 fd）。
+    fn test_conn() -> Conn {
+        Conn {
+            app_fd: -1,
+            upstream_fd: -1,
+            objects: ObjectTable::new(),
+            server_registry: 0,
+            upstream_display: 0,
+            upstream_registry: 0,
+            globals: HashMap::new(),
+            next_app_global_name: 1,
+            app_got_registry: false,
+            app_read_buf: Vec::new(),
+            upstream_read_buf: Vec::new(),
+            pending_syncs: HashMap::new(),
+            shm_pools: HashMap::new(),
+            buffers: HashMap::new(),
+            surfaces: HashMap::new(),
+            dmabuf_params: HashMap::new(),
+            surface_ids: HashMap::new(),
+            next_surface_id: 0,
+            pointer_obj: None,
+            keyboard_obj: None,
+            text_input_obj: None,
+            focus: FocusState::default(),
+            next_serial: 1,
+            mods_depressed: 0,
+            text_input_pending_enabled: false,
+            text_input_enabled: false,
+            text_input_commit_serial: 0,
+            actions: Vec::new(),
+            pending_steps: VecDeque::new(),
+            taps: Vec::new(),
+            input_gate_open: true,
+            policy: InterfacePolicy::default_policy(),
+            dead: false,
+        }
+    }
+
+    /// 真实输入 enter/leave 更新 focus 跟踪（阶段 1 验收）：
+    /// wl_pointer.enter/leave + wl_keyboard.enter/leave → 映射到 app 面
+    /// surface id（to_server）后更新 pointer_focus/keyboard_focus/focused_surface。
+    #[test]
+    fn track_focus_event_updates_tracking() {
+        let mut conn = test_conn();
+        // 建映射：app 面 surface 100 <-> KWin 面 surface 50。
+        let surf_iface = interface::by_name("wl_surface").unwrap();
+        conn.objects.add_server(100, surf_iface, 1);
+        conn.objects.add_upstream(50, surf_iface, 1);
+        conn.objects.link(100, 50);
+
+        // wl_pointer.enter（opcode 0）：serial, surface(KWin 50), x, y。
+        let enter = Message::new(
+            1,
+            0,
+            vec![
+                Argument::Uint(1),
+                Argument::Object(50),
+                Argument::Fixed(0),
+                Argument::Fixed(0),
+            ],
+        );
+        track_focus_event(&mut conn, "wl_pointer", &enter);
+        assert_eq!(conn.focus.pointer_focus, Some(100));
+        assert_eq!(conn.focus.focused_surface, Some(100));
+
+        // wl_pointer.leave（opcode 1）：serial, surface。
+        let leave = Message::new(1, 1, vec![Argument::Uint(2), Argument::Object(50)]);
+        track_focus_event(&mut conn, "wl_pointer", &leave);
+        assert_eq!(conn.focus.pointer_focus, None);
+        assert_eq!(conn.focus.focused_surface, None);
+
+        // wl_keyboard.enter（opcode 1）：serial, surface, keys 数组。
+        let kenter = Message::new(
+            1,
+            1,
+            vec![
+                Argument::Uint(3),
+                Argument::Object(50),
+                Argument::Array(std::rc::Rc::from(Vec::<u8>::new())),
+            ],
+        );
+        track_focus_event(&mut conn, "wl_keyboard", &kenter);
+        assert_eq!(conn.focus.keyboard_focus, Some(100));
+        assert_eq!(conn.focus.focused_surface, Some(100));
+
+        // wl_keyboard.leave（opcode 2）：serial, surface。
+        let kleave = Message::new(1, 2, vec![Argument::Uint(4), Argument::Object(50)]);
+        track_focus_event(&mut conn, "wl_keyboard", &kleave);
+        assert_eq!(conn.focus.keyboard_focus, None);
+        assert_eq!(conn.focus.focused_surface, None);
+    }
+
+    /// 未映射 surface（KWin 面无 app 孪生）跳过跟踪（防御性）。
+    #[test]
+    fn track_focus_event_skips_unmapped_surface() {
+        let mut conn = test_conn();
+        // 无 link：KWin 面 surface 50 无 app 孪生。
+        let msg = Message::new(1, 0, vec![Argument::Uint(1), Argument::Object(50)]);
+        track_focus_event(&mut conn, "wl_pointer", &msg);
+        assert_eq!(conn.focus.pointer_focus, None);
+        assert_eq!(conn.focus.focused_surface, None);
+    }
+
+    /// 非聚焦事件不跟踪（motion/key 等照常转发，不影响 focus 状态）。
+    #[test]
+    fn track_focus_event_ignores_non_focus_events() {
+        let mut conn = test_conn();
+        let surf_iface = interface::by_name("wl_surface").unwrap();
+        conn.objects.add_server(100, surf_iface, 1);
+        conn.objects.add_upstream(50, surf_iface, 1);
+        conn.objects.link(100, 50);
+        // wl_pointer.motion（opcode 2）：不跟踪。
+        let motion = Message::new(
+            1,
+            2,
+            vec![Argument::Uint(1), Argument::Fixed(0), Argument::Fixed(0)],
+        );
+        track_focus_event(&mut conn, "wl_pointer", &motion);
+        assert_eq!(conn.focus.pointer_focus, None);
+        // wl_keyboard.key（opcode 3）：不跟踪。
+        let key = Message::new(
+            1,
+            3,
+            vec![Argument::Uint(1), Argument::Uint(0), Argument::Uint(30), Argument::Uint(1)],
+        );
+        track_focus_event(&mut conn, "wl_keyboard", &key);
+        assert_eq!(conn.focus.keyboard_focus, None);
     }
 }

@@ -12,6 +12,8 @@
 mod bookkeeping;
 mod capture;
 mod conn;
+/// 聚焦事件识别 + 状态跟踪（rec 架构重构阶段 1，见 focus.rs 模块头注释）。
+mod focus;
 mod input;
 mod interfaces;
 mod interface;
