@@ -256,6 +256,63 @@ fn parse_key_combo(s: &str) -> KeyCombo {
 }
 
 // ------------------------------------------------------------------
+// 阶段 A：bind_app_conn 按 app_id 识别主游戏连接（辅助工具黑名单）
+// ------------------------------------------------------------------
+
+/// 辅助工具 app_id 黑名单（阶段 A：bind_app_conn 按 app_id 识别主游戏连接）。
+///
+/// wine/Proton 启动目标游戏会建立多条 wayland 连接（实测 PvZ：ProtonFixes 修复
+/// 工具先建立、短生命周期初始化后关闭；wine server；游戏主连接后建立、长生命
+/// 周期）。bind_app_conn 若绑到短生命周期的辅助连接，capture/inject 会因
+/// conn.dead=true 报 connection closed。这里匹配 xdg_toplevel.set_app_id 旁路
+/// 记录的 app_id 字符串（见 proxy/conn.rs 的 record_xdg_app_id），命中即视为
+/// 辅助工具（bind_app_conn 的 select_primary_app 跳过它）。
+///
+/// 匹配策略：**精确小写匹配**（保守，防误伤主游戏连接——主 app_id 含辅助词
+/// 如 "SteamPunk" 不等于 "steam"；新增辅助工具时追加条目即可）。
+const AUXILIARY_APP_IDS: &[&str] = &[
+    "protonfixes",
+    "proton",
+    "wine",
+    "steam",
+    "steamwebhelper",
+    "gameoverlayrenderer",
+    "gamescope",
+    "pressure-vessel",
+    "xwayland",
+    "xvfb",
+];
+
+/// app_id 是否辅助工具（黑名单命中；大小写不敏感精确匹配）。
+fn is_auxiliary_app_id(app_id: &str) -> bool {
+    let lower = app_id.to_lowercase();
+    AUXILIARY_APP_IDS.contains(&lower.as_str())
+}
+
+/// 从新增连接（after）里选出主游戏连接（阶段 A：bind_app_conn 决策①）。
+///
+/// 选择逻辑：
+/// 1. 优先选 app_id **非空且不在辅助工具黑名单**的连接（主游戏连接）；
+/// 2. 全是辅助连接（主游戏连接还没建立）或 app_id 全空/未记录：返回 None，
+///    由调用方降级（保持现有 after.first() 行为 + warn 日志，见 bind_app_conn）。
+///
+/// `app_id_of`：AppId → xdg_toplevel app_id 字符串（None = 未记录）。抽成纯函数
+/// 便于单元测试（bind_app_conn 经 self.proxy.app 闭包接入真实连接）。
+fn select_primary_app(
+    after: &[AppId],
+    app_id_of: impl Fn(AppId) -> Option<String>,
+) -> Option<AppId> {
+    for &id in after {
+        if let Some(aid) = app_id_of(id) {
+            if !aid.is_empty() && !is_auxiliary_app_id(&aid) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+// ------------------------------------------------------------------
 // AutomateSeat：proxy seat + bridge + apps 编排（DESIGN.md 3.6）
 // ------------------------------------------------------------------
 
@@ -504,7 +561,8 @@ impl AutomateSeat {
     /// ⑥ 绑定 AppConn（DESIGN.md 7.1 第⑥步）。
     ///
     /// 决策（双路全开只启动目标 app，bridge 连接在 spawn 前快照里）：
-    /// - 有新增直连（after 非空）：Wayland 路（或 Unknown 但有连接），绑最新直连；
+    /// - 有新增直连（after 非空）：Wayland 路（或 Unknown 但有连接），先按
+    ///   xdg_toplevel app_id 识别主游戏连接（阶段 A），识别不出降级绑 after.first()；
     /// - X11 路 / Unknown 且无新增直连：应用连 bridge 不连 proxy，绑 bridge 的
     ///   AppConn（peer_pid = Xwayland pid，X11 注入经 Xwayland 转发，见 x11_bridge_smoke）；
     /// - Wayland 路但无新增直连：异常（应用没连入），报 ConnectionClosed。
@@ -515,9 +573,37 @@ impl AutomateSeat {
         _bwrap_pid: u32,
     ) -> Result<Arc<AppConn>> {
         // 新增直连优先（Wayland 路应用直连 proxy seat）。
-        if let Some(&id) = after.first() {
-            if let Some(conn) = self.proxy.app(id) {
-                return Ok(conn);
+        if !after.is_empty() {
+            // ① 主游戏连接识别（阶段 A）：wine/Proton 启动目标游戏会建立多条
+            //    wayland 连接（实测 PvZ：ProtonFixes 修复工具先建立、短生命周期
+            //    初始化后关闭；wine server；游戏主连接后建立、长生命周期）。
+            //    after.first() 可能绑到短生命周期的辅助连接（转发线程已死 →
+            //    capture/inject 报 connection closed）。按 xdg_toplevel
+            //    set_app_id 旁路记录的 app_id 排除辅助工具，绑主游戏连接。
+            if let Some(id) = select_primary_app(after, |id| {
+                self.proxy.app(id).and_then(|c| c.xdg_app_id())
+            }) {
+                if let Some(conn) = self.proxy.app(id) {
+                    info!(
+                        "bind: primary game connection by app_id={:?} (app_id={id})",
+                        conn.xdg_app_id()
+                    );
+                    return Ok(conn);
+                }
+            }
+            // ② 降级保护：无法识别（全是辅助/空/未记录 app_id，主游戏连接
+            //    可能还没建立或没设 app_id）→ 保持现有 after.first() 行为 +
+            //    warn 日志，不破坏现有功能（实测主游戏连接可能不设 app_id）。
+            if let Some(&id) = after.first() {
+                if let Some(conn) = self.proxy.app(id) {
+                    warn!(
+                        "bind: primary game connection not identified by app_id \
+                         (all auxiliary/empty/absent), falling back to first new \
+                         connection (app_id={id}, xdg_app_id={:?})",
+                        conn.xdg_app_id()
+                    );
+                    return Ok(conn);
+                }
             }
         }
         // X11 路（或 Unknown 保守）：绑 bridge 的 AppConn。x11 feature 关时跳过
@@ -657,5 +743,85 @@ fn restore_var(key: &str, saved: Option<String>) {
             Some(v) => std::env::set_var(key, v),
             None => std::env::remove_var(key),
         }
+    }
+}
+
+// ------------------------------------------------------------------
+// 阶段 A：bind_app_conn 按 app_id 识别主游戏连接（辅助工具黑名单）
+// ------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 辅助工具黑名单匹配：已知辅助工具名命中；主游戏名不命中；大小写不敏感；
+    /// 含辅助词但不精确等于的主游戏名不误伤（精确小写匹配策略）。
+    #[test]
+    fn is_auxiliary_app_id_matches_blacklist() {
+        // 已知辅助工具名命中（大小写不敏感）。
+        assert!(is_auxiliary_app_id("ProtonFixes"));
+        assert!(is_auxiliary_app_id("protonfixes"));
+        assert!(is_auxiliary_app_id("wine"));
+        assert!(is_auxiliary_app_id("Wine"));
+        assert!(is_auxiliary_app_id("Steam"));
+        assert!(is_auxiliary_app_id("GAMEOVERLAYRENDERER"));
+        assert!(is_auxiliary_app_id("gamescope"));
+        // 主游戏 app_id 不命中。
+        assert!(!is_auxiliary_app_id("PlantsVsZombies"));
+        assert!(!is_auxiliary_app_id("PlantsVsZombies.exe"));
+        // 含辅助词但不精确等于：不误伤（精确匹配策略）。
+        assert!(!is_auxiliary_app_id("SteamPunk"));
+        assert!(!is_auxiliary_app_id("wine-app"));
+        assert!(!is_auxiliary_app_id("proton-runner"));
+    }
+
+    /// select_primary_app（阶段 A）：辅助连接在前、主游戏连接在后 → 选主游戏。
+    /// 模拟 PvZ 实测场景：ProtonFixes（先建立，短生命周期）+ wine server +
+    /// PvZ 主连接（后建立，长生命周期）——旧实现 after.first() 会绑 ProtonFixes。
+    #[test]
+    fn select_primary_app_skips_auxiliary_connections() {
+        let after = vec![10u64, 20, 30];
+        let map: HashMap<AppId, String> = [
+            (10, "ProtonFixes".to_string()),
+            (20, "wine".to_string()),
+            (30, "PlantsVsZombies".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let app_id_of = |id: AppId| map.get(&id).cloned();
+        assert_eq!(select_primary_app(&after, app_id_of), Some(30));
+    }
+
+    /// 全是辅助连接（主游戏连接还没建立）→ None（bind_app_conn 降级绑
+    /// after.first() + warn）。
+    #[test]
+    fn select_primary_app_all_auxiliary_returns_none() {
+        let after = vec![10u64, 20];
+        let map: HashMap<AppId, String> = [
+            (10, "ProtonFixes".to_string()),
+            (20, "wine".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(select_primary_app(&after, |id| map.get(&id).cloned()), None);
+    }
+
+    /// 主游戏连接未设 app_id（None）→ None（bind_app_conn 降级，防误绑短生命
+    /// 周期辅助连接）；空字符串同样视为未识别。
+    #[test]
+    fn select_primary_app_unidentified_returns_none() {
+        let after = vec![10u64, 20];
+        // 全未记录（wine 主连接可能不设 app_id）。
+        assert_eq!(select_primary_app(&after, |_| None), None);
+        // 全空字符串：无信息量，视为未识别。
+        let map: HashMap<AppId, String> =
+            [(10, String::new()), (20, String::new())].into_iter().collect();
+        assert_eq!(select_primary_app(&after, |id| map.get(&id).cloned()), None);
+    }
+
+    /// 空 after（无新增连接）→ None（bind_app_conn 走 X11 路 / ConnectionClosed）。
+    #[test]
+    fn select_primary_app_empty_after_returns_none() {
+        assert_eq!(select_primary_app(&[], |_| Some("game".to_string())), None);
     }
 }

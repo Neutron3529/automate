@@ -117,6 +117,13 @@ pub struct Conn {
     // ---- 元信息 ----
     policy: super::interfaces::InterfacePolicy,
 
+    /// 该连接 xdg_toplevel.set_app_id 旁路记录的 app_id 字符串（阶段 A：
+    /// bind_app_conn 按 app_id 识别主游戏连接用，见 seat.rs 的
+    /// AUXILIARY_APP_IDS / select_primary_app）。只记录不拦截：set_app_id
+    /// 照常转发给 KWin（KWin 需要该 app_id 做窗口管理，见 forward_app_request
+    /// 的记录点）。覆盖式：后设置的**非空**值生效。
+    xdg_app_id: Option<String>,
+
     /// 任一侧挂断时置 true，转发线程退出。
     dead: bool,
 }
@@ -271,6 +278,7 @@ pub(crate) fn setup(
         focus_filter: Arc::new(super::focus::PolicyFocusFilter::default()),
         focus_recorder: None,
         policy,
+        xdg_app_id: None,
         dead: false,
     }));
 
@@ -625,6 +633,31 @@ fn drain_app_messages(conn: &mut Conn, fdq: &mut VecDeque<OwnedFd>) -> Result<()
     }
 }
 
+/// xdg_toplevel.set_app_id 旁路记录（阶段 A：bind_app_conn 按 app_id 识别主游戏连接）。
+///
+/// set_app_id 是 client → server request（app 设置窗口 app_id 字符串，如
+/// "ProtonFixes" / "PlantsVsZombies"）。wine/Proton 启动会建立多条 wayland 连接
+/// （ProtonFixes 修复工具 + wine server + 游戏主连接），辅助连接的 app_id 是
+/// 辅助工具名（黑名单见 seat.rs 的 AUXILIARY_APP_IDS）。
+///
+/// 这里在转发**前**旁路记录 app_id 字符串到 `Conn.xdg_app_id` —— **只记录不拦截**，
+/// set_app_id 照常转发给 KWin（KWin 需要该 app_id 做窗口管理）。记录策略：
+/// 覆盖式（后设置的**非空**值生效）；空字符串 / NULL 参数跳过（防御性）。
+///
+/// xdg_toplevel request opcode（xdg-shell v7，build.rs 按 xml 声明顺序赋值）：
+/// destroy=0 / set_parent=1 / set_title=2 / set_app_id=3。
+fn record_xdg_app_id(conn: &mut Conn, iface: &InterfaceDef, msg: &Message) {
+    if iface.name != "xdg_toplevel" || msg.opcode != 3 {
+        return;
+    }
+    if let Some(Argument::Str(Some(s))) = msg.args.first() {
+        let id = s.to_string_lossy().into_owned();
+        if !id.is_empty() {
+            conn.xdg_app_id = Some(id);
+        }
+    }
+}
+
 /// 转发一条 app 请求到 KWin。
 fn forward_app_request(conn: &mut Conn, role: Role, iface: &'static InterfaceDef, msg: Message) -> Result<()> {
     if super::proxy_debug_enabled() {
@@ -637,6 +670,10 @@ fn forward_app_request(conn: &mut Conn, role: Role, iface: &'static InterfaceDef
             msg.args.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>()
         );
     }
+
+    // ---- xdg_toplevel.set_app_id 旁路记录（阶段 A：bind_app_conn 按 app_id
+    // 识别主游戏连接；只记录不拦截，set_app_id 照常转发给 KWin）----
+    record_xdg_app_id(conn, iface, &msg);
 
     // ---- wl_display 特殊请求 ----
     if role == Role::Display {
@@ -1573,6 +1610,13 @@ impl AppConn {
     pub fn app_id(&self) -> AppId {
         self.app_id
     }
+    /// 该连接 xdg_toplevel.set_app_id 旁路记录的 app_id 字符串（阶段 A：
+    /// seat.rs bind_app_conn 按 app_id 识别主游戏连接用；None = 未记录/未设置）。
+    /// 与 [`AppConn::app_id`]（ProxySeat 分配的 u64 连接 id）语义不同，这里返回
+    /// app 设置的窗口 app_id 字符串（如 "ProtonFixes" / "PlantsVsZombies"）。
+    pub fn xdg_app_id(&self) -> Option<String> {
+        self.inner.lock().unwrap().xdg_app_id.clone()
+    }
     /// 对端真实 pid（SO_PEERCRED）。
     pub fn pid(&self) -> u32 {
         self.pid
@@ -1741,6 +1785,7 @@ pub(crate) fn test_conn() -> Conn {
         focus_filter: Arc::new(super::focus::PolicyFocusFilter::default()),
         focus_recorder: None,
         policy: super::interfaces::InterfacePolicy::default_policy(),
+        xdg_app_id: None,
         dead: false,
     }
 }
@@ -1965,5 +2010,87 @@ mod tests {
             }
         }
         assert!(recorder.events.lock().unwrap().is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // 阶段 A：xdg_toplevel.set_app_id 旁路记录 app_id（bind_app_conn 识别
+    // 主游戏连接用）
+    // ------------------------------------------------------------------
+
+    /// xdg_toplevel.set_app_id 旁路记录：opcode=3 request 记录 app_id 字符串到
+    /// Conn.xdg_app_id；覆盖式（后设置的**非空**值生效）；不拦截转发（调用方
+    /// 照常转发给 KWin）。
+    #[test]
+    fn record_xdg_app_id_records_app_id() {
+        let mut conn = test_conn();
+        let toplevel = interface::by_name("xdg_toplevel").unwrap();
+        // set_app_id（opcode 3）：app_id 字符串。
+        let msg = Message::new(
+            1,
+            3,
+            vec![Argument::Str(Some(std::ffi::CString::new("ProtonFixes").unwrap()))],
+        );
+        record_xdg_app_id(&mut conn, toplevel, &msg);
+        assert_eq!(conn.xdg_app_id.as_deref(), Some("ProtonFixes"));
+
+        // 覆盖式：后设置的值生效（wine 场景：主连接后续改 app_id）。
+        let msg2 = Message::new(
+            1,
+            3,
+            vec![Argument::Str(Some(std::ffi::CString::new("PlantsVsZombies").unwrap()))],
+        );
+        record_xdg_app_id(&mut conn, toplevel, &msg2);
+        assert_eq!(conn.xdg_app_id.as_deref(), Some("PlantsVsZombies"));
+    }
+
+    /// set_app_id 之外的 request 不记录：set_title（opcode 2）/ 非 xdg_toplevel
+    /// 接口 / 空字符串 / NULL 参数都跳过（防御性；空与 NULL 视为未识别）。
+    #[test]
+    fn record_xdg_app_id_ignores_other_requests() {
+        let mut conn = test_conn();
+        let toplevel = interface::by_name("xdg_toplevel").unwrap();
+        // set_title（opcode 2）：不是 set_app_id，不记录。
+        let msg = Message::new(
+            1,
+            2,
+            vec![Argument::Str(Some(std::ffi::CString::new("title").unwrap()))],
+        );
+        record_xdg_app_id(&mut conn, toplevel, &msg);
+        assert_eq!(conn.xdg_app_id, None);
+        // 非 xdg_toplevel 接口（wl_surface）不记录。
+        let surf = interface::by_name("wl_surface").unwrap();
+        let msg2 = Message::new(
+            1,
+            3,
+            vec![Argument::Str(Some(std::ffi::CString::new("x").unwrap()))],
+        );
+        record_xdg_app_id(&mut conn, surf, &msg2);
+        assert_eq!(conn.xdg_app_id, None);
+        // 空字符串不记录（无信息量，视为未识别）。
+        let msg3 = Message::new(
+            1,
+            3,
+            vec![Argument::Str(Some(std::ffi::CString::new("").unwrap()))],
+        );
+        record_xdg_app_id(&mut conn, toplevel, &msg3);
+        assert_eq!(conn.xdg_app_id, None);
+        // NULL 参数不记录（协议错误防御）。
+        let msg4 = Message::new(1, 3, vec![Argument::Str(None)]);
+        record_xdg_app_id(&mut conn, toplevel, &msg4);
+        assert_eq!(conn.xdg_app_id, None);
+    }
+
+    /// 生成表确认：xdg_toplevel request 顺序 destroy=0 / set_parent=1 /
+    /// set_title=2 / set_app_id=3（build.rs 按 xml 声明顺序赋 opcode，
+    /// record_xdg_app_id 的 opcode==3 判定依赖该顺序，xml 漂移时本测试失败）。
+    #[test]
+    fn xdg_toplevel_set_app_id_opcode_is_3() {
+        let toplevel = interface::by_name("xdg_toplevel").unwrap();
+        let names: Vec<_> = toplevel.requests.iter().map(|r| r.name).collect();
+        assert_eq!(
+            &names[..4],
+            ["destroy", "set_parent", "set_title", "set_app_id"],
+            "xdg_toplevel request order drifted from xdg-shell v7: {names:?}"
+        );
     }
 }
