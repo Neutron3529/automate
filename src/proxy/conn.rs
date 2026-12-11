@@ -1,463 +1,1102 @@
-//! conn.rs —— 单应用连接转发器（MITM 核心，见 DESIGN.md 3.2）。
+//! conn.rs —— 单应用连接转发器（自实现 MITM 核心，见 DESIGN.md 3.2）。
 //!
-//! 每条 app 连接独立一个 `AppConn`：
-//! - server 面（`wayland_backend::server`）面向 app：扮演 compositor；
-//! - client 面（`wayland_backend::client`）面向真实 KWin：扮演客户端。
-//! 双向转发每条消息 + 对象 ID 双向重映射（s2u/u2s）+ Role 记账 + 注入 + tap。
+//! 主人裁定 2026-12-11：自实现 wayland 支持（防供应链攻击 + 少依赖），替代
+//! wayland-backend 的 server/client backend。每条 app 连接独立一个 `AppConn`：
+//! - **server 面**面向 app：扮演 compositor（广播 globals、应答 bind、拦截 sync）；
+//! - **client 面**面向真实 KWin：扮演客户端（转发请求、收事件）。
 //!
-//! 机制复刻 agent-seat-linux 的 seat/proxy.rs（双 backend 转发 + ID 重映射 +
-//! registry 转发 + Role 记账），自研实现，不引用该 crate。
+//! 双向转发每条消息 + 对象 protocol_id 双向重映射（ObjectTable s2u/u2s）+
+//! Role 记账 + 注入 + tap。消息编解码 + SCM_RIGHTS 见 wire.rs；对象模型见
+//! object.rs；接口定义表见 interface.rs（build.rs 从宿主机 xml 生成）。
 //!
-//! fd 所有权规则：消息结构持有自己的 fd（`OwnedFd`）；backend 只在同步 send
-//! 期间借用裸 fd，owned 消息在每次 send 调用期间保活、之后丢弃。
+//! # sync 拦截（根因修复，DESIGN.md 8.12）
+//!
+//! 旧实现用 wayland-backend 内置 `wl_display.sync` → 立即应答 `done(0)`，破坏
+//! roundtrip 时序承诺（done 时 KWin 还没处理完 app 请求 / configure 事件没到），
+//! es2gears/libdecor 强依赖该承诺 → frame 状态机错乱 → SIGSEGV。
+//!
+//! 自实现版本 **拦截 sync**：不本地应答，而是转发 sync 到 KWin（建 KWin 侧
+//! callback 对象 + 映射），KWin 真实处理完回 `callback.done(serial)`，经事件
+//! 转发回传 app —— 真实 roundtrip（wl-proxy 式）。
 
-use std::collections::HashMap;
-use std::ffi::CString;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::collections::{HashMap, VecDeque};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use smallvec::{smallvec, SmallVec};
-use wayland_backend::client::{Backend as CBackend, ObjectId as CId};
-use wayland_backend::protocol::{Argument, Interface, Message};
-use wayland_backend::server::{
-    Backend as SBackend, ClientData, ClientId, GlobalHandler, GlobalId, Handle, ObjectData,
-    ObjectId as SId,
-};
-use wayland_client::protocol::wl_display::WlDisplay;
-use wayland_client::protocol::wl_registry::WlRegistry;
-use wayland_client::Proxy as _;
-
-use super::interfaces;
-use super::types::{
-    AppId, KeyCombo, ProxyError, Result, SurfaceId, TapSink, Transport,
-};
-
-// ------------------------------------------------------------------
-// Role 记账：给转发对象打接口标签（DESIGN.md 1.1）
-// ------------------------------------------------------------------
-
-/// 对象角色标签，供转发器在通用转发之上做协议专属簿记（capture/注入/tap）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Role {
-    Display,
-    Registry,
-    Callback,
-    Surface,
-    ShmPool,
-    ShmBuffer,
-    /// zwp_linux_buffer_params_v1：dmabuf buffer 参数收集对象（capture 拦截 fd）。
-    DmaBufParams,
-    Seat,
-    Pointer,
-    Keyboard,
-    TextInput,
-    Generic,
-}
-
-/// 按接口名给对象打 Role 标签。
-fn role_for_interface(iface: &Interface) -> Role {
-    match iface.name {
-        "wl_surface" => Role::Surface,
-        "wl_shm_pool" => Role::ShmPool,
-        "wl_buffer" => Role::ShmBuffer,
-        // dmabuf buffer 的参数对象：add 请求携带 fd，capture 拦截读回（见 capture.rs）。
-        "zwp_linux_buffer_params_v1" => Role::DmaBufParams,
-        "wl_seat" => Role::Seat,
-        "wl_pointer" => Role::Pointer,
-        "wl_keyboard" => Role::Keyboard,
-        "zwp_text_input_v3" => Role::TextInput,
-        "wl_callback" => Role::Callback,
-        "wl_registry" => Role::Registry,
-        "wl_display" => Role::Display,
-        _ => Role::Generic,
-    }
-}
-
-// ------------------------------------------------------------------
-// capture 簿记结构
-// ------------------------------------------------------------------
-
-/// app 创建的 wl_shm pool（capture 读回源）。
-#[derive(Debug)]
-pub(crate) struct ShmPool {
-    pub fd: OwnedFd,
-    pub size: i32,
-}
-
-/// dmabuf 单个 plane（zwp_linux_buffer_params_v1.add 的参数）。
-#[derive(Debug)]
-pub(crate) struct DmaBufPlane {
-    /// app 提交的 dmabuf fd（proxy dup 一份，app 销毁 buffer 后仍可读）。
-    pub fd: OwnedFd,
-    /// plane 内像素起始偏移（字节）。
-    pub offset: u32,
-    /// 行跨距（字节）。
-    pub stride: u32,
-    /// 布局 modifier（modifier_hi << 32 | modifier_lo）。LINEAR/INVALID 可直接
-    /// mmap 读；tiled modifier 布局 CPU 无法直接读（capture 侧按 modifier 判断）。
-    pub modifier: u64,
-}
-
-/// zwp_linux_buffer_params_v1 的累积参数（create/created 前完整）。
-#[derive(Debug, Default)]
-pub(crate) struct DmaBufParams {
-    /// 已 add 的 plane（plane_idx 索引）。
-    pub planes: HashMap<u32, DmaBufPlane>,
-    /// create/create_immed 携带的 buffer 几何。
-    pub width: i32,
-    pub height: i32,
-    pub format: u32,
-    pub flags: u32,
-}
-
-impl DmaBufParams {
-    /// 取 plane 0（单平面格式；多平面 YUV 游戏渲染不会用到，读 plane 0 即可）。
-    fn plane0(&self) -> Option<&DmaBufPlane> {
-        self.planes.get(&0)
-    }
-
-    /// 由 params 簿记构造可保留的 DmaBufFrame（dup fd）。
-    fn to_frame(&self, width: i32, height: i32, format: u32, flags: u32) -> Option<DmaBufFrame> {
-        let plane = self.plane0()?;
-        Some(DmaBufFrame {
-            fd: dup_fd(plane.fd.as_fd()),
-            offset: plane.offset,
-            stride: plane.stride,
-            modifier: plane.modifier,
-            width,
-            height,
-            format,
-            flags,
-        })
-    }
-}
-
-/// app 可能 attach 到 surface 的 buffer 元数据（capture 读回用）。
-#[derive(Debug)]
-pub(crate) enum BufferKind {
-    Shm {
-        fd: OwnedFd,
-        pool_size: i32,
-        offset: i32,
-        width: i32,
-        height: i32,
-        stride: i32,
-        format: u32,
-    },
-    /// GPU/dmabuf buffer：fd + 几何（capture 经 dmabuf 分支读回）。
-    DmaBuf {
-        fd: OwnedFd,
-        offset: u32,
-        stride: u32,
-        modifier: u64,
-        width: i32,
-        height: i32,
-        format: u32,
-        flags: u32,
-    },
-}
-
-/// wl_surface.attach 之后由 surface 持有的 shm 读回状态（保留 pool fd 副本）。
-#[derive(Debug)]
-pub(crate) struct ShmFrame {
-    pub fd: OwnedFd,
-    pub pool_size: i32,
-    pub offset: i32,
-    pub width: i32,
-    pub height: i32,
-    pub stride: i32,
-    pub format: u32,
-}
-
-/// wl_surface.attach 之后由 surface 持有的 dmabuf 读回状态（保留 fd 副本）。
-#[derive(Debug)]
-pub(crate) struct DmaBufFrame {
-    pub fd: OwnedFd,
-    pub offset: u32,
-    pub stride: u32,
-    pub modifier: u64,
-    pub width: i32,
-    pub height: i32,
-    pub format: u32,
-    pub flags: u32,
-}
-
-/// wl_surface.attach 之后由 surface 持有的读回状态。
-/// app 在 attach 后可能立即销毁 wl_buffer/wl_shm_pool 协议对象，compositor
-/// 仍持有底层存储，所以 proxy 必须保留自己的 fd。
-#[derive(Debug)]
-pub(crate) enum AttachedFrame {
-    Shm(ShmFrame),
-    Dmabuf(DmaBufFrame),
-}
-
-/// attach 簿记：把 buffer 元数据转为可保留的读回状态（dup fd）。
-fn retain_frame(buffer: &BufferKind) -> Option<AttachedFrame> {
-    match buffer {
-        BufferKind::Shm {
-            fd,
-            pool_size,
-            offset,
-            width,
-            height,
-            stride,
-            format,
-        } => Some(AttachedFrame::Shm(ShmFrame {
-            fd: dup_fd(fd.as_fd()),
-            pool_size: *pool_size,
-            offset: *offset,
-            width: *width,
-            height: *height,
-            stride: *stride,
-            format: *format,
-        })),
-        BufferKind::DmaBuf {
-            fd,
-            offset,
-            stride,
-            modifier,
-            width,
-            height,
-            format,
-            flags,
-        } => Some(AttachedFrame::Dmabuf(DmaBufFrame {
-            fd: dup_fd(fd.as_fd()),
-            offset: *offset,
-            stride: *stride,
-            modifier: *modifier,
-            width: *width,
-            height: *height,
-            format: *format,
-            flags: *flags,
-        })),
-    }
-}
-
-/// 单个 surface 的 capture 状态。
-#[derive(Debug, Default)]
-pub(crate) struct SurfaceState {
-    /// 最近 attach 的可读 buffer（None = 未 attach）。
-    pub attached: Option<AttachedFrame>,
-    /// 每次 commit 递增；capture 用它选主 surface（平局时）。
-    pub commit_count: u64,
-}
-
-// ------------------------------------------------------------------
-// 注入动作队列（DESIGN.md 3.2：inject_* 入队 → 转发线程 drain）
-// ------------------------------------------------------------------
-
-/// 转发线程 drain 的注入动作（任意线程经 AppConn::inject_* 入队）。
-#[derive(Debug)]
-pub(crate) enum Action {
-    Motion { x: f64, y: f64 },
-    Button { x: f64, y: f64, btn: u32, pressed: bool },
-    Click { x: f64, y: f64, btn: u32, count: u32 },
-    Key { combo: KeyCombo, pressed: bool },
-    Text(String),
-    Scroll { dx: i32, dy: i32 },
-}
+use super::bookkeeping::{self, Action, BufferKind, DmaBufParams, ShmPool, SurfaceState};
+use super::interface::{self, ArgType, InterfaceDef};
+use super::object::{self, ObjectTable, Role, NULL_ID};
+use super::types::{AppId, KeyCombo, ProxyError, Result, SurfaceId, TapSink, Transport};
+use super::wire::{self, Argument, Message};
 
 // ------------------------------------------------------------------
 // Conn：单连接共享状态
 // ------------------------------------------------------------------
 
-/// 单条 proxied 连接的共享状态。锁只被转发线程持有（Mutex 存在是因为
-/// ObjectData impl 必须 Sync）。
-pub(crate) struct Conn {
-    pub self_weak: Weak<Mutex<Conn>>,
-    pub server_handle: Handle,
-    pub client_id: Option<ClientId>,
-    pub upstream: CBackend,
-    pub upstream_registry: Option<CId>,
+/// upstream global 条目：KWin global name → 接口/版本 + app 面分配的 global name。
+#[derive(Debug, Clone)]
+struct GlobalEntry {
+    iface: &'static InterfaceDef,
+    /// KWin advertise 的版本（裁剪前）。
+    kwin_version: u32,
+    /// proxy 对 app 广播的版本（min(kwin, iface)）。
+    advertised: u32,
+    /// app 面 wl_registry.global 的 name（proxy 分配，≠ KWin name）。
+    app_name: u32,
+}
 
-    // 对象 ID 双向重映射（s2u：server id -> upstream id；u2s：反向）。
-    pub s2u: HashMap<SId, CId>,
-    pub u2s: HashMap<CId, SId>,
-    /// upstream 协议 id -> server 对象（用于 wl_display.delete_id）。
-    pub u2s_proto: HashMap<u32, SId>,
+/// 单条 proxied 连接的共享状态。锁只被转发线程持有（AppConn 跨线程 inject 入队）。
+pub struct Conn {
+    self_weak: Weak<Mutex<Conn>>,
 
-    // upstream global name -> (server 面 global, 接口, 版本)。
-    pub globals: HashMap<u32, (GlobalId, &'static Interface, u32)>,
-    pub server_global_to_name: HashMap<GlobalId, u32>,
+    // ---- 双 socket（server 面 = app，client 面 = KWin）----
+    app_fd: RawFd,
+    upstream_fd: RawFd,
 
-    // capture 簿记。
-    pub shm_pools: HashMap<SId, ShmPool>,
-    pub buffers: HashMap<SId, BufferKind>,
-    pub surfaces: HashMap<SId, SurfaceState>,
-    /// dmabuf 参数对象簿记（zwp_linux_buffer_params_v1 的 sender id -> 累积参数）。
-    pub dmabuf_params: HashMap<SId, DmaBufParams>,
-    /// SurfaceId 分配（连接内递增，供 focused_surface 返回稳定 u64）。
-    pub surface_ids: HashMap<SId, SurfaceId>,
-    pub next_surface_id: SurfaceId,
-    /// fd 转发保活簿记：send_event/send_request 入队延迟发送（dispatch 时才
-    /// SCM_RIGHTS 发送 RawFd），原 OwnedFd 在转发函数返回后 drop 关 fd 会导致
-    /// dispatch 发送失效 fd。转发时 dup 一份存这里保持活到连接关闭。
-    pub fd_keepalive: Mutex<Vec<OwnedFd>>,
+    // ---- 对象表 + 映射 ----
+    objects: ObjectTable,
 
-    // 注入簿记。
-    pub keymap_fd: Option<OwnedFd>,
-    pub keymap_size: u32,
-    pub pointer_obj: Option<SId>,
-    pub keyboard_obj: Option<SId>,
-    pub text_input_obj: Option<SId>,
-    pub focused_surface: Option<SId>,
-    pub next_serial: u32,
-    /// 注入指针当前聚焦的 surface（enter/leave 跟踪）。
-    pub pointer_focus: Option<SId>,
-    /// 注入键盘当前聚焦的 surface。
-    pub keyboard_focus: Option<SId>,
-    /// 当前按下的修饰键位（wl_keyboard.modifiers 的 mods_depressed）。
-    /// 标准 xkb 布局下 ModMask 位（SHIFT=1/CTRL=2/ALT=4/SUPER=8）与 mod index
-    /// 位一致；非标准布局可能偏差（Phase 4 用 keymap 解析修正）。
-    pub mods_depressed: u32,
-    /// text-input-v3 状态机（app 的 zwp_text_input_v3 对象生命周期）。
-    /// enable(1)/disable(2) 请求置 pending，commit(7) 时生效。
-    pub text_input_pending_enabled: bool,
-    pub text_input_enabled: bool,
-    pub text_input_commit_serial: u32,
+    // ---- 核心对象 id ----
+    server_display: u32,
+    server_registry: u32,
+    upstream_display: u32,
+    upstream_registry: u32,
 
-    // 转发线程 drain 的动作队列。
-    pub actions: Vec<Action>,
-    /// 注入时序队列：(发出时刻, 步骤)。转发线程每轮 poll 后执行到期步骤，
-    /// hold 等待不阻塞转发（DESIGN.md 4：注入与真实输入转发同线程串行，
-    /// 但时序间隔由时间戳调度而非 sleep）。
-    pub pending_steps: std::collections::VecDeque<(std::time::Instant, super::input::InjectStep)>,
+    // ---- globals：KWin global name → 条目 ----
+    globals: HashMap<u32, GlobalEntry>,
+    next_app_global_name: u32,
+    /// app 是否已 get_registry（未 get 前缓存 global 事件，get 后补发）。
+    app_got_registry: bool,
+    /// app get_registry 前到达的 global（待补发）。
+    pending_globals: Vec<u32>,
 
-    // tap 钩子（录制用）+ 输入闸门。
-    pub taps: Vec<Arc<dyn TapSink + Send>>,
-    /// true（默认）：正常转发 KWin 真实输入到 app；false：只放行注入。
-    pub input_gate_open: bool,
+    // ---- 读缓冲（每方向累积字节，按消息边界解析）----
+    app_read_buf: Vec<u8>,
+    upstream_read_buf: Vec<u8>,
 
-    // 元信息（日志/detect 用；当前转发路径不读取，保留给 Phase 3+）。
+    // ---- sync 拦截簿记 ----
+    /// 待回传的 sync：app callback id → KWin callback id。KWin 回 done 时据此
+    /// 映射回 app callback（其实 forward_event 的 u2s 映射已覆盖，此表仅作
+    /// 调试/兜底）。
     #[allow(dead_code)]
-    pub app_id: AppId,
+    pending_syncs: HashMap<u32, u32>,
+
+    // ---- capture 簿记 ----
+    shm_pools: HashMap<u32, ShmPool>,
+    buffers: HashMap<u32, BufferKind>,
+    surfaces: HashMap<u32, SurfaceState>,
+    dmabuf_params: HashMap<u32, DmaBufParams>,
+    surface_ids: HashMap<u32, SurfaceId>,
+    next_surface_id: SurfaceId,
+
+    // ---- 注入簿记 ----
+    keymap_fd: Option<OwnedFd>,
     #[allow(dead_code)]
-    pub peer_pid: u32,
+    keymap_size: u32,
+    pointer_obj: Option<u32>,
+    keyboard_obj: Option<u32>,
+    text_input_obj: Option<u32>,
+    focused_surface: Option<u32>,
+    next_serial: u32,
     #[allow(dead_code)]
-    pub transport: Transport,
-    /// 接口 allow/deny 策略（ProxySeat 级配置，setup 时注入）。
-    pub policy: super::interfaces::InterfacePolicy,
+    mods_depressed: u32,
+    text_input_pending_enabled: bool,
+    text_input_enabled: bool,
+    text_input_commit_serial: u32,
+
+    // ---- 注入动作队列 + tap + 闸门 ----
+    actions: Vec<Action>,
+    pending_steps: VecDeque<(Instant, super::input::InjectStep)>,
+    taps: Vec<Arc<dyn TapSink + Send>>,
+    input_gate_open: bool,
+
+    // ---- 元信息 ----
+    app_id: AppId,
+    peer_pid: u32,
+    transport: Transport,
+    policy: super::interfaces::InterfacePolicy,
 
     /// 任一侧挂断时置 true，转发线程退出。
-    pub dead: bool,
-}
-
-pub(crate) fn dup_fd(fd: std::os::fd::BorrowedFd<'_>) -> OwnedFd {
-    fd.try_clone_to_owned().expect("dup fd")
-}
-
-/// client 面错误是否只是「当前没有可读数据」。
-pub(crate) fn is_would_block(e: &wayland_backend::client::WaylandError) -> bool {
-    matches!(
-        e,
-        wayland_backend::client::WaylandError::Io(io)
-            if io.kind() == std::io::ErrorKind::WouldBlock
-    )
+    dead: bool,
 }
 
 impl Conn {
-    /// 建立双向映射。
-    fn link(&mut self, server: SId, upstream: CId) {
-        self.u2s_proto
-            .insert(upstream.protocol_id(), server.clone());
-        self.s2u.insert(server.clone(), upstream.clone());
-        self.u2s.insert(upstream, server);
+    fn link(&mut self, server: u32, upstream: u32) {
+        self.objects.link(server, upstream);
     }
 
-    /// server 侧对象销毁时清理映射与簿记。
-    fn unlink_server(&mut self, server: &SId) {
-        if let Some(upstream) = self.s2u.remove(server) {
-            self.u2s.remove(&upstream);
-            self.u2s_proto.remove(&upstream.protocol_id());
+    /// app 对象销毁：清映射 + 簿记，并销毁 KWin 侧孪生对象（转发 destroy）。
+    fn unlink_server(&mut self, server: u32) {
+        if let Some(upstream) = self.objects.unlink_server(server) {
+            // 转发 destroy 到 KWin（销毁孪生对象）。
+            self.send_upstream_destroy(upstream);
         }
-        self.shm_pools.remove(server);
-        self.buffers.remove(server);
-        self.surfaces.remove(server);
-        self.dmabuf_params.remove(server);
-        self.surface_ids.remove(server);
-        if self.pointer_obj.as_ref() == Some(server) {
+        self.shm_pools.remove(&server);
+        self.buffers.remove(&server);
+        self.surfaces.remove(&server);
+        self.dmabuf_params.remove(&server);
+        self.surface_ids.remove(&server);
+        if self.pointer_obj == Some(server) {
             self.pointer_obj = None;
         }
-        if self.keyboard_obj.as_ref() == Some(server) {
+        if self.keyboard_obj == Some(server) {
             self.keyboard_obj = None;
         }
-        if self.text_input_obj.as_ref() == Some(server) {
+        if self.text_input_obj == Some(server) {
             self.text_input_obj = None;
             self.text_input_pending_enabled = false;
             self.text_input_enabled = false;
             self.text_input_commit_serial = 0;
         }
-        if self.focused_surface.as_ref() == Some(server) {
+        if self.focused_surface == Some(server) {
             self.focused_surface = None;
         }
-        if self.pointer_focus.as_ref() == Some(server) {
-            self.pointer_focus = None;
+    }
+
+    /// KWin 对象销毁：清映射。
+    fn unlink_upstream(&mut self, upstream: u32) {
+        self.objects.unlink_upstream(upstream);
+    }
+
+    fn to_upstream(&self, server_id: u32) -> u32 {
+        self.objects.to_upstream(server_id)
+    }
+    fn to_server(&self, upstream_id: u32) -> u32 {
+        self.objects.to_server(upstream_id)
+    }
+
+    /// 向 KWin 发送一条 destroy 请求（销毁孪生对象）。dest_iface 用于查 destroy opcode。
+    fn send_upstream_destroy(&mut self, upstream_id: u32) {
+        let Some(obj) = self.objects.upstream_object(upstream_id) else {
+            return;
+        };
+        let Some(destroy) = obj.iface.requests.iter().find(|r| r.name == "destroy") else {
+            return;
+        };
+        let msg = Message::new(upstream_id, destroy.opcode as u16, vec![]);
+        let _ = self.write_upstream(&msg, &[]);
+    }
+
+    /// 编码并写一条消息到 KWin socket（fds 经 SCM_RIGHTS）。
+    fn write_upstream(&mut self, msg: &Message, fds: &[OwnedFd]) -> Result<()> {
+        let mut buf = Vec::with_capacity(64);
+        let mut owned_fds: Vec<OwnedFd> = Vec::new();
+        wire::write_message(msg, &mut buf, &mut owned_fds)
+            .map_err(|e| ProxyError::Other(format!("encode upstream msg: {e}")))?;
+        // write_message 已 dup fd 到 owned_fds；调用方传的 fds 用于簿记保活由调用方处理。
+        let _ = fds;
+        wire::send_raw(self.upstream_fd, &buf, &owned_fds)
+            .map_err(|e| ProxyError::Socket(format!("upstream send: {e}")))?;
+        Ok(())
+    }
+
+    /// 编码并写一条消息到 app socket。
+    fn write_app(&mut self, msg: &Message, owned_fds: &[OwnedFd]) -> Result<()> {
+        let mut buf = Vec::with_capacity(64);
+        let mut dup_fds: Vec<OwnedFd> = Vec::new();
+        wire::write_message(msg, &mut buf, &mut dup_fds)
+            .map_err(|e| ProxyError::Other(format!("encode app msg: {e}")))?;
+        wire::send_raw(self.app_fd, &buf, &dup_fds)
+            .map_err(|e| ProxyError::Socket(format!("app send: {e}")))?;
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------
+// 连接建立（setup）
+// ------------------------------------------------------------------
+
+/// 为一条已接受的 app 流构建代理连接：双 socket + upstream registry 握手。
+///
+/// upstream registry 握手发生在返回前：连 KWin、get_registry、收全部 globals
+/// （记入 Conn.globals）。app 面 global 广播在 app 发 get_registry 时进行
+/// （见 handle_app_get_registry）。
+pub(crate) fn setup(
+    app_stream: &UnixStream,
+    upstream_stream: &UnixStream,
+    app_id: AppId,
+    peer_pid: u32,
+    policy: super::interfaces::InterfacePolicy,
+) -> Result<Arc<Mutex<Conn>>> {
+    app_stream
+        .set_nonblocking(true)
+        .map_err(|e| ProxyError::Socket(format!("app socket: {e}")))?;
+    upstream_stream
+        .set_nonblocking(true)
+        .map_err(|e| ProxyError::Socket(format!("upstream socket: {e}")))?;
+
+    // socket 生命周期：conn 只持有 raw fd；UnixStream 本体由 AppConn 移入转发
+    // 线程闭包持有，转发线程结束时 drop（关 fd）。
+    let app_fd = app_stream.as_raw_fd();
+    let upstream_fd = upstream_stream.as_raw_fd();
+
+    let conn = Arc::new_cyclic(|weak: &Weak<Mutex<Conn>>| {
+        Mutex::new(Conn {
+            self_weak: weak.clone(),
+            app_fd,
+            upstream_fd,
+            objects: ObjectTable::new(),
+            server_display: 0,
+            server_registry: 0,
+            upstream_display: 0,
+            upstream_registry: 0,
+            globals: HashMap::new(),
+            next_app_global_name: 1,
+            app_got_registry: false,
+            pending_globals: Vec::new(),
+            app_read_buf: Vec::new(),
+            upstream_read_buf: Vec::new(),
+            pending_syncs: HashMap::new(),
+            shm_pools: HashMap::new(),
+            buffers: HashMap::new(),
+            surfaces: HashMap::new(),
+            dmabuf_params: HashMap::new(),
+            surface_ids: HashMap::new(),
+            next_surface_id: 0,
+            keymap_fd: None,
+            keymap_size: 0,
+            pointer_obj: None,
+            keyboard_obj: None,
+            text_input_obj: None,
+            focused_surface: None,
+            next_serial: 1,
+            mods_depressed: 0,
+            text_input_pending_enabled: false,
+            text_input_enabled: false,
+            text_input_commit_serial: 0,
+            actions: Vec::new(),
+            pending_steps: VecDeque::new(),
+            taps: Vec::new(),
+            input_gate_open: true,
+            app_id,
+            peer_pid,
+            transport: Transport::NativeWayland,
+            policy,
+            dead: false,
+        })
+    });
+
+    // ---- upstream registry 握手：get_registry + 收 globals ----
+    {
+        let mut guard = conn.lock().unwrap();
+        upstream_handshake(&mut guard)?;
+    }
+
+    Ok(conn)
+}
+
+/// upstream（KWin）registry 握手：发 get_registry，轮询收齐 globals。
+fn upstream_handshake(conn: &mut Conn) -> Result<()> {
+    // KWin 侧 display 对象 id 约定为 1（wayland 协议：新连接的 display id = 1）。
+    conn.upstream_display = 1;
+    // 发 wl_display.get_registry(new_id)：new_id 由 proxy 分配（KWin 面 id）。
+    let reg_id = conn.objects.alloc_upstream_id();
+    conn.objects.add_upstream(reg_id, interface::by_name("wl_registry").unwrap(), 1);
+    conn.upstream_registry = reg_id;
+    let msg = Message::new(
+        conn.upstream_display,
+        1, // get_registry opcode
+        vec![Argument::NewId(reg_id)],
+    );
+    conn.write_upstream(&msg, &[])?;
+
+    // 轮询读 upstream，收 wl_registry.global 事件（最多 3s）。
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut buf = [0u8; 8192];
+    loop {
+        // 读 upstream socket（含 SCM_RIGHTS fd，这里 registry 握手无 fd）。
+        let mut fds: Vec<OwnedFd> = Vec::new();
+        let n = match wire::recv_raw(conn.upstream_fd, &mut buf) {
+            Ok((n, f)) => {
+                fds = f;
+                n
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() > deadline {
+                    return Err(ProxyError::Other(
+                        "compositor advertised no globals within 3s".into(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            Err(e) => {
+                return Err(ProxyError::Socket(format!(
+                    "lost compositor connection during registry handshake: {e}"
+                )));
+            }
+        };
+        if n == 0 {
+            return Err(ProxyError::Socket("upstream closed during handshake".into()));
         }
-        if self.keyboard_focus.as_ref() == Some(server) {
-            self.keyboard_focus = None;
+        conn.upstream_read_buf.extend_from_slice(&buf[..n]);
+        let mut fdq: VecDeque<OwnedFd> = fds.into();
+        // 解析缓冲里的所有完整消息（registry.global）。
+        drain_upstream_handshake_messages(conn, &mut fdq)?;
+        if !conn.globals.is_empty() && conn.upstream_read_buf.is_empty() {
+            break;
+        }
+        if Instant::now() > deadline && !conn.globals.is_empty() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// 握手阶段解析 upstream 消息（只关心 wl_registry.global/global_remove）。
+fn drain_upstream_handshake_messages(
+    conn: &mut Conn,
+    fdq: &mut VecDeque<OwnedFd>,
+) -> Result<()> {
+    let registry_iface = interface::by_name("wl_registry").unwrap();
+    loop {
+        if conn.upstream_read_buf.len() < 8 {
+            return Ok(());
+        }
+        let sender = u32::from_ne_bytes([
+            conn.upstream_read_buf[0],
+            conn.upstream_read_buf[1],
+            conn.upstream_read_buf[2],
+            conn.upstream_read_buf[3],
+        ]);
+        let word2 = u32::from_ne_bytes([
+            conn.upstream_read_buf[4],
+            conn.upstream_read_buf[5],
+            conn.upstream_read_buf[6],
+            conn.upstream_read_buf[7],
+        ]);
+        let length = (word2 >> 16) as usize;
+        if length < 8 || length > conn.upstream_read_buf.len() {
+            return Ok(()); // 数据不足或非消息，等更多
+        }
+        // registry 事件只有 global(name,iface,ver) / global_remove(name)，
+        // args 类型固定，直接构造 signature 解析。
+        let opcode = (word2 & 0xffff) as u16;
+        let signature: Vec<ArgType> = match opcode {
+            0 => vec![ArgType::Uint, ArgType::Str, ArgType::Uint], // global
+            1 => vec![ArgType::Uint],                              // global_remove
+            _ => vec![],
+        };
+        let (msg, rest) = wire::parse_message(&conn.upstream_read_buf, &signature, fdq)
+            .map_err(|e| ProxyError::Other(format!("handshake parse: {e}")))?;
+        conn.upstream_read_buf = rest.to_vec();
+        if sender == conn.upstream_registry {
+            match opcode {
+                0 => {
+                    // global(name, interface, version)
+                    if let (Some(Argument::Uint(name)), Some(Argument::Str(Some(iface))), Some(Argument::Uint(version))) =
+                        (msg.args.first(), msg.args.get(1), msg.args.get(2))
+                    {
+                        record_upstream_global(conn, *name, iface.as_bytes(), *version);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// 记录一个 KWin global（裁剪版本 + 分配 app 面 name）。deny/未知接口跳过。
+fn record_upstream_global(conn: &mut Conn, kwin_name: u32, iface_bytes: &[u8], kwin_version: u32) {
+    // iface 是 NUL 结尾 CString 字节。
+    let iface_name = std::str::from_utf8(
+        iface_bytes
+            .iter()
+            .take_while(|b| **b != 0)
+            .map(|b| *b as char)
+            .collect::<Vec<_>>()
+            .as_slice(),
+    )
+    .unwrap_or("");
+    if iface_name.is_empty() || conn.policy.is_denied(iface_name) {
+        return;
+    }
+    let Some(iface) = interface::by_name(iface_name) else {
+        return; // 未知 vendor 扩展：app 没它也能活。
+    };
+    let advertised = kwin_version.min(iface.version);
+    let app_name = conn.next_app_global_name;
+    conn.next_app_global_name += 1;
+    conn.globals.insert(
+        kwin_name,
+        GlobalEntry { iface, kwin_version, advertised, app_name },
+    );
+}
+
+// ------------------------------------------------------------------
+// 转发循环
+// ------------------------------------------------------------------
+
+/// 转发线程事件循环：poll app fd + upstream fd + notify pipe。
+pub(crate) fn run_forward_loop(
+    conn: &Arc<Mutex<Conn>>,
+    stopping: &AtomicBool,
+    notify_r: RawFd,
+    app_stream: UnixStream,
+    upstream_stream: UnixStream,
+) {
+    // stream 本体移入此函数持有，保证 raw fd 存活到转发线程结束。
+    let _hold_app = app_stream;
+    let _hold_upstream = upstream_stream;
+    let dbg = super::proxy_debug_enabled();
+    let mut pollfds = [
+        libc::pollfd { fd: conn.lock().unwrap().app_fd, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: conn.lock().unwrap().upstream_fd, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: notify_r, events: libc::POLLIN, revents: 0 },
+    ];
+
+    while !stopping.load(Ordering::Acquire) {
+        {
+            let guard = conn.lock().unwrap();
+            if guard.dead {
+                if dbg {
+                    eprintln!("automate proxy: forward loop exit: dead");
+                }
+                break;
+            }
+        }
+        let ret = unsafe { libc::poll(pollfds.as_mut_ptr(), 3, 200) };
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            conn.lock().unwrap().dead = true;
+            break;
+        }
+
+        // 注入唤醒：读空 notify pipe。
+        if pollfds[2].revents & libc::POLLIN != 0 {
+            let mut buf = [0u8; 64];
+            loop {
+                let n = unsafe { libc::read(notify_r, buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+            }
+        }
+
+        // app -> KWin。
+        if pollfds[0].revents & libc::POLLIN != 0 {
+            let mut guard = conn.lock().unwrap();
+            if let Err(e) = drain_app_to_upstream(&mut guard) {
+                if !stopping.load(Ordering::Acquire) && !guard.dead {
+                    eprintln!("automate proxy: app drain error: {e:?}");
+                }
+                guard.dead = true;
+            }
+        }
+        // KWin -> app。
+        if pollfds[1].revents & libc::POLLIN != 0 {
+            let mut guard = conn.lock().unwrap();
+            if let Err(e) = drain_upstream_to_app(&mut guard) {
+                if !stopping.load(Ordering::Acquire) && !guard.dead {
+                    eprintln!("automate proxy: upstream drain error: {e:?}");
+                }
+                guard.dead = true;
+            }
+        }
+
+        // drain 注入动作。
+        let actions: Vec<Action> = {
+            let mut guard = conn.lock().unwrap();
+            std::mem::take(&mut guard.actions)
+        };
+        for action in actions {
+            let mut guard = conn.lock().unwrap();
+            if guard.dead {
+                break;
+            }
+            super::input::execute_action(&mut guard, action);
+        }
+        {
+            let mut guard = conn.lock().unwrap();
+            super::input::drain_steps(&mut guard, Instant::now());
+        }
+    }
+    if dbg {
+        eprintln!("automate proxy: forward loop exited");
+    }
+}
+
+// ------------------------------------------------------------------
+// app -> KWin（请求转发）
+// ------------------------------------------------------------------
+
+/// 读 app socket，解析消息，逐条转发到 KWin。
+fn drain_app_to_upstream(conn: &mut Conn) -> Result<()> {
+    let mut buf = [0u8; 16384];
+    loop {
+        let mut fds: Vec<OwnedFd> = Vec::new();
+        let n = match wire::recv_raw(conn.app_fd, &mut buf) {
+            Ok((n, f)) => {
+                fds = f;
+                n
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                conn.dead = true;
+                return Ok(());
+            }
+            Err(e) => return Err(ProxyError::Socket(format!("app recv: {e}"))),
+        };
+        if n == 0 {
+            conn.dead = true;
+            return Ok(());
+        }
+        conn.app_read_buf.extend_from_slice(&buf[..n]);
+        let mut fdq: VecDeque<OwnedFd> = fds.into();
+        drain_app_messages(conn, &mut fdq)?;
+    }
+}
+
+/// 解析 app 读缓冲里的完整消息并逐条转发。
+fn drain_app_messages(conn: &mut Conn, fdq: &mut VecDeque<OwnedFd>) -> Result<()> {
+    loop {
+        if conn.app_read_buf.len() < 8 {
+            return Ok(());
+        }
+        let sender = u32::from_ne_bytes([
+            conn.app_read_buf[0],
+            conn.app_read_buf[1],
+            conn.app_read_buf[2],
+            conn.app_read_buf[3],
+        ]);
+        let word2 = u32::from_ne_bytes([
+            conn.app_read_buf[4],
+            conn.app_read_buf[5],
+            conn.app_read_buf[6],
+            conn.app_read_buf[7],
+        ]);
+        let opcode = (word2 & 0xffff) as u16;
+        let length = (word2 >> 16) as usize;
+        if length < 8 {
+            conn.dead = true;
+            return Err(ProxyError::Other("malformed app message".into()));
+        }
+        if length > conn.app_read_buf.len() {
+            return Ok(()); // 数据不足，等更多
+        }
+        // 查 sender 对象的接口定义，取该 opcode 的 args signature。
+        let Some(obj) = conn.objects.server_object(sender) else {
+            // 未知对象：跳过整条消息（按 length）。
+            conn.app_read_buf = conn.app_read_buf[length..].to_vec();
+            continue;
+        };
+        let iface = obj.iface;
+        let signature: Vec<ArgType> = interface::request_def(iface, opcode as u32)
+            .map(|def| def.args.to_vec())
+            .unwrap_or_default();
+        let (msg, rest) = wire::parse_message(&conn.app_read_buf, &signature, fdq)
+            .map_err(|e| ProxyError::Other(format!("app parse: {e}")))?;
+        conn.app_read_buf = rest.to_vec();
+        forward_app_request(conn, obj.role, iface, msg)?;
+    }
+}
+
+/// 转发一条 app 请求到 KWin。
+fn forward_app_request(conn: &mut Conn, role: Role, iface: &'static InterfaceDef, msg: Message) -> Result<()> {
+    if super::proxy_debug_enabled() {
+        eprintln!(
+            "automate proxy: [req] {} op={} args={:?}",
+            iface.name,
+            msg.opcode,
+            msg.args.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>()
+        );
+    }
+
+    // ---- wl_display 特殊请求 ----
+    if role == Role::Display {
+        return forward_display_request(conn, msg);
+    }
+    // ---- wl_registry.bind ----
+    if role == Role::Registry && msg.opcode == 0 {
+        return forward_bind(conn, msg);
+    }
+
+    // ---- 簿记（capture/注入）----
+    conn.track_request(role, &msg);
+
+    // ---- 普通请求转发 ----
+    let upstream_sender = conn.to_upstream(msg.sender_id);
+    let has_new_id = msg.args.iter().any(|a| matches!(a, Argument::NewId(id) if *id != NULL_ID));
+
+    // 子接口（new_id 的 interface）。
+    let mut child_spec: Option<(&'static InterfaceDef, u32, u32)> = None; // (iface, version, role)
+    if has_new_id {
+        let req_def = interface::request_def(iface, msg.opcode as u32);
+        // 找 new_id 参数的 child interface。
+        for (i, arg) in msg.args.iter().enumerate() {
+            if let Argument::NewId(id) = arg {
+                if *id == NULL_ID {
+                    continue;
+                }
+                let child_name = req_def
+                    .and_then(|d| d.args.get(i))
+                    .and_then(interface::arg_child)
+                    .unwrap_or("");
+                let Some(child_iface) = interface::by_name(child_name) else {
+                    continue;
+                };
+                let version = conn
+                    .objects
+                    .server_object(msg.sender_id)
+                    .map(|o| o.version)
+                    .unwrap_or(1);
+                let child_role = object::role_for_interface(child_iface.name);
+                child_spec = Some((child_iface, version, child_role));
+                break;
+            }
         }
     }
 
-    /// upstream 侧对象销毁时清理映射。
-    fn unlink_upstream(&mut self, upstream: &CId) {
-        if let Some(server) = self.u2s.remove(upstream) {
-            self.s2u.remove(&server);
+    // 构造 upstream 消息：object 映射 + new_id 分配 + fd dup。
+    let mut new_upstream_id = NULL_ID;
+    let mut out_args: Vec<Argument> = Vec::with_capacity(msg.args.len());
+    let mut fds_to_send: Vec<OwnedFd> = Vec::new();
+    for arg in &msg.args {
+        match arg {
+            Argument::Object(id) => out_args.push(Argument::Object(conn.to_upstream(*id))),
+            Argument::NewId(id) => {
+                if *id == NULL_ID {
+                    out_args.push(Argument::NewId(NULL_ID));
+                } else {
+                    // 分配 KWin 侧 new_id + 建对象 + 映射。
+                    let kwin_id = conn.objects.alloc_upstream_id();
+                    if let Some((child_iface, version, child_role)) = child_spec {
+                        conn.objects.add_upstream(kwin_id, child_iface, version);
+                        conn.track_created(child_role, kwin_id, &msg);
+                        conn.link(*id, kwin_id);
+                    }
+                    new_upstream_id = kwin_id;
+                    out_args.push(Argument::NewId(kwin_id));
+                }
+            }
+            Argument::Fd(fd) => {
+                // dup 一份送 KWin（SCM_RIGHTS）；簿记保活另计。
+                let dup = bookkeeping::dup_fd(fd.as_fd());
+                fds_to_send.push(dup);
+                out_args.push(Argument::Fd(unsafe {
+                    std::os::fd::OwnedFd::from(std::os::fd::BorrowedFd::borrow_raw(
+                        dup.as_raw_fd(),
+                    ))
+                }));
+            }
+            other => out_args.push(other.clone()),
         }
-        self.u2s_proto.remove(&upstream.protocol_id());
     }
 
-    /// server 对象 id -> upstream 对象 id。
-    fn map_object_upstream(&self, id: &SId) -> CId {
-        if id.is_null() {
-            CId::null()
-        } else {
-            self.s2u.get(id).cloned().unwrap_or_else(CId::null)
+    let out = Message::new(upstream_sender, msg.opcode, out_args);
+    conn.write_upstream(&out, &fds_to_send)?;
+
+    // new_id：server 侧对象已由 app 分配（app 的 new_id），登记 + 映射。
+    if has_new_id {
+        if let Some(Argument::NewId(app_id)) = msg.args.iter().find(|a| matches!(a, Argument::NewId(x) if *x != NULL_ID)) {
+            if let Some((child_iface, version, child_role)) = child_spec {
+                conn.objects.add_server(*app_id, child_iface, version);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// wl_display 请求：sync 拦截（根因修复）/ get_registry / delete_id。
+fn forward_display_request(conn: &mut Conn, msg: Message) -> Result<()> {
+    match msg.opcode {
+        // wl_display.sync(new_id callback)：拦截，转发到 KWin，真实 done 回传。
+        0 => {
+            let app_cb = msg.args.first().and_then(|a| match a {
+                Argument::NewId(id) if *id != NULL_ID => Some(*id),
+                _ => None,
+            });
+            let Some(app_cb) = app_cb else { return Ok(()) };
+            // 登记 app 面 callback 对象。
+            let cb_iface = interface::by_name("wl_callback").unwrap();
+            conn.objects.add_server(app_cb, cb_iface, 1);
+            // KWin 面分配 callback id + 建对象 + 映射。
+            let kwin_cb = conn.objects.alloc_upstream_id();
+            conn.objects.add_upstream(kwin_cb, cb_iface, 1);
+            conn.link(app_cb, kwin_cb);
+            conn.pending_syncs.insert(app_cb, kwin_cb);
+            // 转发 sync 到 KWin（KWin display id = 1）。
+            let out = Message::new(conn.upstream_display, 0, vec![Argument::NewId(kwin_cb)]);
+            conn.write_upstream(&out, &[])?;
+            // 不本地应答 done——KWin 真实处理完回 callback.done，经事件转发回 app。
+            Ok(())
+        }
+        // wl_display.get_registry(new_id registry)
+        1 => {
+            let app_reg = msg.args.first().and_then(|a| match a {
+                Argument::NewId(id) if *id != NULL_ID => Some(*id),
+                _ => None,
+            });
+            let Some(app_reg) = app_reg else { return Ok(()) };
+            let reg_iface = interface::by_name("wl_registry").unwrap();
+            conn.objects.add_server(app_reg, reg_iface, 1);
+            conn.server_registry = app_reg;
+            conn.app_got_registry = true;
+            // 向 app 广播所有已知 globals。
+            broadcast_globals(conn)?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// app bind global：转发 bind 到 KWin（用 KWin global name + 协商版本）+ 建映射。
+fn forward_bind(conn: &mut Conn, msg: Message) -> Result<()> {
+    // wl_registry.bind(name uint, interface str, version uint, new_id)
+    let (Some(Argument::Uint(kwin_name)), Some(Argument::Str(Some(iface_bytes))), Some(Argument::Uint(req_version)), Some(Argument::NewId(new_id))) =
+        (msg.args.first(), msg.args.get(1), msg.args.get(2), msg.args.get(3))
+    else {
+        return Ok(());
+    };
+    // app bind 传的是 app 面 global name；globals 表按 KWin name 索引，反查
+    // (kwin_name, entry)。
+    let app_name = *kwin_name;
+    let Some((kwin_global_name, entry)) = conn
+        .globals
+        .iter()
+        .find(|(_, g)| g.app_name == app_name)
+        .map(|(k, v)| (*k, v.clone()))
+    else {
+        return Ok(());
+    };
+    // 版本协商：app 请求版本裁剪到 advertised。
+    let version = (*req_version).min(entry.advertised);
+    let iface_name = entry.iface.name;
+    let role = object::role_for_interface(iface_name);
+
+    // 登记 app 面对象。
+    let Some(bind_iface) = interface::by_name(iface_name) else {
+        return Ok(());
+    };
+    conn.objects.add_server(*new_id, bind_iface, version);
+
+    // KWin 面：bind 用 KWin 的 global name。new_id 由 KWin 分配？不——bind 的
+    // new_id 是 client（proxy）分配。proxy 作为 KWin client，分配一个 KWin id。
+    let kwin_id = conn.objects.alloc_upstream_id();
+    conn.objects.add_upstream(kwin_id, bind_iface, version);
+    conn.link(*new_id, kwin_id);
+
+    // 转发 bind 到 KWin registry。
+    let name_c = std::ffi::CString::new(iface_name).unwrap();
+    let out = Message::new(
+        conn.upstream_registry,
+        0, // bind opcode
+        vec![
+            Argument::Uint(kwin_global_name),
+            Argument::Str(Some(name_c)),
+            Argument::Uint(version),
+            Argument::NewId(kwin_id),
+        ],
+    );
+    conn.write_upstream(&out, &[])?;
+
+    // 注入簿记（pointer/keyboard/text_input 对象跟踪）。
+    conn.track_created_bind(role, *new_id);
+    Ok(())
+}
+
+impl Conn {
+    /// bind 后的注入簿记（pointer/keyboard/text_input 对象）。
+    fn track_created_bind(&mut self, role: Role, server_id: u32) {
+        match role {
+            Role::Pointer => self.pointer_obj = Some(server_id),
+            Role::Keyboard => self.keyboard_obj = Some(server_id),
+            Role::TextInput => self.text_input_obj = Some(server_id),
+            Role::Surface => {
+                self.next_surface_id = self.next_surface_id.wrapping_add(1);
+                self.surface_ids.insert(server_id, self.next_surface_id);
+                self.surfaces.entry(server_id).or_default();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 向 app 广播所有已知 globals（wl_registry.global 事件）。
+fn broadcast_globals(conn: &mut Conn) -> Result<()> {
+    // 收集 globals（按 app_name 排序，稳定顺序）。
+    let mut entries: Vec<GlobalEntry> = conn.globals.values().cloned().collect();
+    entries.sort_by_key(|e| e.app_name);
+    for entry in entries {
+        let iface_c = std::ffi::CString::new(entry.iface.name).unwrap();
+        let msg = Message::new(
+            conn.server_registry,
+            0, // wl_registry.global opcode
+            vec![
+                Argument::Uint(entry.app_name),
+                Argument::Str(Some(iface_c)),
+                Argument::Uint(entry.advertised),
+            ],
+        );
+        conn.write_app(&msg, &[])?;
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------
+// KWin -> app（事件转发）
+// ------------------------------------------------------------------
+
+/// 读 KWin socket，解析消息，逐条转发到 app。
+fn drain_upstream_to_app(conn: &mut Conn) -> Result<()> {
+    let mut buf = [0u8; 16384];
+    loop {
+        let mut fds: Vec<OwnedFd> = Vec::new();
+        let n = match wire::recv_raw(conn.upstream_fd, &mut buf) {
+            Ok((n, f)) => {
+                fds = f;
+                n
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                conn.dead = true;
+                return Ok(());
+            }
+            Err(e) => return Err(ProxyError::Socket(format!("upstream recv: {e}"))),
+        };
+        if n == 0 {
+            conn.dead = true;
+            return Ok(());
+        }
+        conn.upstream_read_buf.extend_from_slice(&buf[..n]);
+        let mut fdq: VecDeque<OwnedFd> = fds.into();
+        drain_upstream_messages(conn, &mut fdq)?;
+    }
+}
+
+/// 解析 KWin 读缓冲里的完整消息并逐条转发到 app。
+fn drain_upstream_messages(conn: &mut Conn, fdq: &mut VecDeque<OwnedFd>) -> Result<()> {
+    loop {
+        if conn.upstream_read_buf.len() < 8 {
+            return Ok(());
+        }
+        let sender = u32::from_ne_bytes([
+            conn.upstream_read_buf[0],
+            conn.upstream_read_buf[1],
+            conn.upstream_read_buf[2],
+            conn.upstream_read_buf[3],
+        ]);
+        let word2 = u32::from_ne_bytes([
+            conn.upstream_read_buf[4],
+            conn.upstream_read_buf[5],
+            conn.upstream_read_buf[6],
+            conn.upstream_read_buf[7],
+        ]);
+        let opcode = (word2 & 0xffff) as u16;
+        let length = (word2 >> 16) as usize;
+        if length < 8 {
+            conn.dead = true;
+            return Err(ProxyError::Other("malformed upstream message".into()));
+        }
+        if length > conn.upstream_read_buf.len() {
+            return Ok(());
+        }
+        // registry 事件特殊处理（global/global_remove 不转发，proxy 自己广播）。
+        if sender == conn.upstream_registry {
+            let signature: Vec<ArgType> = match opcode {
+                0 => vec![ArgType::Uint, ArgType::Str, ArgType::Uint],
+                1 => vec![ArgType::Uint],
+                _ => vec![],
+            };
+            let (msg, rest) = wire::parse_message(&conn.upstream_read_buf, &signature, fdq)
+                .map_err(|e| ProxyError::Other(format!("upstream registry parse: {e}")))?;
+            conn.upstream_read_buf = rest.to_vec();
+            handle_registry_event(conn, opcode, &msg);
+            continue;
+        }
+        let Some(obj) = conn.objects.upstream_object(sender) else {
+            conn.upstream_read_buf = conn.upstream_read_buf[length..].to_vec();
+            continue;
+        };
+        let iface = obj.iface;
+        let signature: Vec<ArgType> = interface::event_def(iface, opcode as u32)
+            .map(|def| def.args.to_vec())
+            .unwrap_or_default();
+        let (msg, rest) = wire::parse_message(&conn.upstream_read_buf, &signature, fdq)
+            .map_err(|e| ProxyError::Other(format!("upstream parse: {e}")))?;
+        conn.upstream_read_buf = rest.to_vec();
+        forward_kwin_event(conn, obj.role, iface, msg, fdq)?;
+    }
+}
+
+/// 处理 KWin registry 事件（global/global_remove）：记录 + 向 app 广播/移除。
+fn handle_registry_event(conn: &mut Conn, opcode: u16, msg: &Message) {
+    match opcode {
+        0 => {
+            // global(name, interface, version)
+            if let (Some(Argument::Uint(name)), Some(Argument::Str(Some(iface))), Some(Argument::Uint(version))) =
+                (msg.args.first(), msg.args.get(1), msg.args.get(2))
+            {
+                let before = conn.globals.len();
+                record_upstream_global(conn, *name, iface.as_bytes(), *version);
+                if conn.globals.len() > before {
+                    // 新 global：若 app 已 get_registry，补广播给 app。
+                    if conn.app_got_registry {
+                        if let Some(entry) = conn.globals.get(name).cloned() {
+                            let _ = broadcast_one_global(conn, &entry);
+                        }
+                    }
+                }
+            }
+        }
+        1 => {
+            // global_remove(name)
+            if let Some(Argument::Uint(name)) = msg.args.first() {
+                if let Some(entry) = conn.globals.remove(name) {
+                    if conn.app_got_registry {
+                        let _ = remove_one_global(conn, entry.app_name);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 广播单个新 global 给 app。
+fn broadcast_one_global(conn: &mut Conn, entry: &GlobalEntry) -> Result<()> {
+    let iface_c = std::ffi::CString::new(entry.iface.name).unwrap();
+    let msg = Message::new(
+        conn.server_registry,
+        0,
+        vec![
+            Argument::Uint(entry.app_name),
+            Argument::Str(Some(iface_c)),
+            Argument::Uint(entry.advertised),
+        ],
+    );
+    conn.write_app(&msg, &[])
+}
+
+/// 向 app 发 global_remove。
+fn remove_one_global(conn: &mut Conn, app_name: u32) -> Result<()> {
+    let msg = Message::new(conn.server_registry, 1, vec![Argument::Uint(app_name)]);
+    conn.write_app(&msg, &[])
+}
+
+/// 转发一条 KWin 事件到 app。
+fn forward_kwin_event(
+    conn: &mut Conn,
+    role: Role,
+    iface: &'static InterfaceDef,
+    msg: Message,
+    fdq: &mut VecDeque<OwnedFd>,
+) -> Result<()> {
+    if super::proxy_debug_enabled() {
+        eprintln!(
+            "automate proxy: [ev] {} op={} args={:?}",
+            iface.name,
+            msg.opcode,
+            msg.args.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>()
+        );
+    }
+
+    // 输入闸门：closed 时停转发真实输入（Pointer/Keyboard）。
+    if !conn.input_gate_open && matches!(role, Role::Pointer | Role::Keyboard) {
+        return Ok(());
+    }
+    // tap 钩子（录制）。
+    if matches!(role, Role::Pointer | Role::Keyboard) {
+        emit_taps(conn, role, &msg);
+    }
+
+    let server_sender = conn.to_server(msg.sender_id);
+
+    // 事件 new_id：建 server 侧孪生对象 + 映射。
+    let mut out_args: Vec<Argument> = Vec::with_capacity(msg.args.len());
+    let mut fds_to_send: Vec<OwnedFd> = Vec::new();
+    let ev_def = interface::event_def(iface, msg.opcode as u32);
+    for (i, arg) in msg.args.iter().enumerate() {
+        match arg {
+            Argument::Object(id) => out_args.push(Argument::Object(conn.to_server(*id))),
+            Argument::NewId(id) => {
+                if *id == NULL_ID {
+                    out_args.push(Argument::NewId(NULL_ID));
+                } else {
+                    let child_name = ev_def
+                        .and_then(|d| d.args.get(i))
+                        .and_then(interface::arg_child)
+                        .unwrap_or("");
+                    let Some(child_iface) = interface::by_name(child_name) else {
+                        out_args.push(Argument::NewId(NULL_ID));
+                        continue;
+                    };
+                    let child_version = conn
+                        .objects
+                        .upstream_object(msg.sender_id)
+                        .map(|o| o.version.min(child_iface.version))
+                        .unwrap_or(child_iface.version);
+                    let app_id = conn.objects.alloc_server_id();
+                    let child_role = object::role_for_interface(child_iface.name);
+                    conn.objects.add_server(app_id, child_iface, child_version);
+                    conn.link(app_id, *id);
+                    conn.track_created(child_role, app_id, &msg);
+                    out_args.push(Argument::NewId(app_id));
+                }
+            }
+            Argument::Fd(fd) => {
+                let dup = bookkeeping::dup_fd(fd.as_fd());
+                fds_to_send.push(dup);
+                out_args.push(Argument::Fd(unsafe {
+                    std::os::fd::OwnedFd::from(std::os::fd::BorrowedFd::borrow_raw(
+                        dup.as_raw_fd(),
+                    ))
+                }));
+            }
+            other => out_args.push(other.clone()),
         }
     }
 
-    /// fd 转发保活：dup 一份并簿记保持活到连接关闭（send_event/send_request
-    /// 入队延迟发送，dispatch 时才 SCM_RIGHTS 发送 RawFd；原 OwnedFd 在转发
-    /// 函数返回后 drop 关 fd 会导致 dispatch 发送失效 fd）。
-    fn dup_keepalive(&self, fd: &OwnedFd) -> RawFd {
-        let dup = dup_fd(fd.as_fd());
-        let raw = dup.as_raw_fd();
-        self.fd_keepalive.lock().unwrap().push(dup);
-        raw
-    }
+    let out = Message::new(server_sender, msg.opcode, out_args);
+    conn.write_app(&out, &fds_to_send)?;
 
-    /// upstream 对象 id -> server 对象 id。
-    fn map_object_server(&self, id: &CId) -> SId {
-        if id.is_null() {
-            SId::null()
-        } else {
-            self.u2s.get(id).cloned().unwrap_or_else(SId::null)
+    // wl_callback.done：销毁 server 侧 callback（destructor 语义）。
+    if role == Role::Callback && msg.opcode == 0 {
+        if let Some(server_cb) = conn.objects.server_object(msg.sender_id).map(|o| o.protocol_id) {
+            // 找映射的 app callback id（u2s: kwin sender -> server）。
+            let app_cb = conn.to_server(msg.sender_id);
+            if app_cb != NULL_ID {
+                conn.objects.unlink_server(app_cb);
+            }
+            let _ = server_cb;
         }
     }
+    Ok(())
+}
 
+// ------------------------------------------------------------------
+// 簿记（capture / 注入）—— 迁移自旧 conn.rs
+// ------------------------------------------------------------------
+
+impl Conn {
     /// 转发前记录协议专属状态（capture 簿记）。
-    fn track_request(&mut self, role: Role, msg: &Message<SId, OwnedFd>) {
+    fn track_request(&mut self, role: Role, msg: &Message) {
         match role {
             Role::Surface => {
-                // wl_surface.attach(buffer, x, y)：记录 attach 的 buffer（shm/dmabuf 都记）。
+                // wl_surface.attach(buffer, x, y)：opcode 1。
                 if msg.opcode == 1 {
                     if let Some(Argument::Object(buf)) = msg.args.first() {
-                        let attached = (!buf.is_null())
-                            .then(|| self.buffers.get(buf).and_then(retain_frame))
+                        let attached = (*buf != NULL_ID)
+                            .then(|| self.buffers.get(buf).and_then(bookkeeping::retain_frame))
                             .flatten();
-                        let entry = self.surfaces.entry(msg.sender_id.clone()).or_default();
+                        let entry = self.surfaces.entry(msg.sender_id).or_default();
                         entry.attached = attached;
                     }
                 }
-                // wl_surface.commit：递增 commit 计数。
+                // wl_surface.commit：opcode 6。
                 if msg.opcode == 6 {
-                    let entry = self.surfaces.entry(msg.sender_id.clone()).or_default();
+                    let entry = self.surfaces.entry(msg.sender_id).or_default();
                     entry.commit_count += 1;
                 }
             }
             Role::ShmPool => {
-                // wl_shm_pool.resize(pool, size)。
+                // wl_shm_pool.resize：opcode 2。
                 if msg.opcode == 2 {
                     if let Some(Argument::Int(size)) = msg.args.first() {
                         if let Some(pool) = self.shm_pools.get_mut(&msg.sender_id) {
@@ -466,9 +1105,6 @@ impl Conn {
                     }
                 }
             }
-            // zwp_linux_buffer_params_v1：add(1) 记录 dmabuf plane（拦截 fd），
-            // create(2)/create_immed(3) 记录 buffer 几何（w/h/format/flags）。
-            // 请求照常转发到 upstream（KWin 创建对应 buffer），proxy 只做簿记。
             Role::DmaBufParams => match msg.opcode {
                 // add(fd, plane_idx, offset, stride, modifier_hi, modifier_lo)
                 1 => {
@@ -476,12 +1112,11 @@ impl Conn {
                     let mut uints = Vec::new();
                     for arg in &msg.args {
                         match arg {
-                            Argument::Fd(f) => fd = Some(dup_fd(f.as_fd())),
+                            Argument::Fd(f) => fd = Some(bookkeeping::dup_fd(f.as_fd())),
                             Argument::Uint(v) => uints.push(*v),
                             _ => {}
                         }
                     }
-                    // 协议顺序固定：plane_idx / offset / stride / modifier_hi / modifier_lo。
                     if let (Some(fd), Some(&idx), Some(&off), Some(&st), Some(&hi), Some(&lo)) = (
                         fd,
                         uints.first(),
@@ -493,7 +1128,7 @@ impl Conn {
                         if let Some(params) = self.dmabuf_params.get_mut(&msg.sender_id) {
                             params.planes.insert(
                                 idx,
-                                DmaBufPlane {
+                                bookkeeping::DmaBufPlane {
                                     fd,
                                     offset: off,
                                     stride: st,
@@ -504,7 +1139,7 @@ impl Conn {
                     }
                 }
                 // create(width, height, format, flags)
-                2 => {
+                2 | 3 => {
                     if let Some(params) = self.dmabuf_params.get_mut(&msg.sender_id) {
                         let mut ints = Vec::new();
                         for arg in &msg.args {
@@ -514,28 +1149,6 @@ impl Conn {
                                 _ => {}
                             }
                         }
-                        if ints.len() >= 4 {
-                            params.width = ints[0];
-                            params.height = ints[1];
-                            params.format = ints[2] as u32;
-                            params.flags = ints[3] as u32;
-                        }
-                    }
-                }
-                // create_immed(buffer_id, width, height, format, flags)：
-                // 几何记录与 create 相同；buffer 在 track_created 关联。
-                3 => {
-                    if let Some(params) = self.dmabuf_params.get_mut(&msg.sender_id) {
-                        let mut ints = Vec::new();
-                        for arg in &msg.args {
-                            match arg {
-                                Argument::Int(v) => ints.push(*v),
-                                Argument::Uint(v) => ints.push(*v as i32),
-                                _ => {}
-                            }
-                        }
-                        // create_immed 的 args = [new_id, w, h, format, flags]，
-                        // Int/Uint 只有 w/h/format/flags 四个。
                         if ints.len() >= 4 {
                             params.width = ints[0];
                             params.height = ints[1];
@@ -546,9 +1159,6 @@ impl Conn {
                 }
                 _ => {}
             },
-            // zwp_text_input_v3 状态机：enable(1)/disable(2) 置 pending，
-            // commit(7) 时 pending 生效（inject_text 据此决定走 text-input
-            // 还是 evdev 键表）。
             Role::TextInput => match msg.opcode {
                 1 => self.text_input_pending_enabled = true,
                 2 => self.text_input_pending_enabled = false,
@@ -562,29 +1172,25 @@ impl Conn {
         }
     }
 
-    /// 注册新建对象（带 new_id 的请求）的 capture/注入簿记。
-    fn track_created(&mut self, role: Role, new_server: &SId, msg: &Message<SId, OwnedFd>) {
+    /// 注册新建对象（带 new_id 的请求/事件）的簿记。
+    fn track_created(&mut self, role: Role, new_server: u32, msg: &Message) {
         match role {
-            // wl_shm.create_pool(new_id, fd, size)
             Role::ShmPool => {
                 let mut fd = None;
                 let mut size = 0;
                 for arg in &msg.args {
                     match arg {
-                        Argument::Fd(f) => fd = Some(dup_fd(f.as_fd())),
+                        Argument::Fd(f) => fd = Some(bookkeeping::dup_fd(f.as_fd())),
                         Argument::Int(v) => size = *v,
                         _ => {}
                     }
                 }
                 if let Some(fd) = fd {
-                    self.shm_pools
-                        .insert(new_server.clone(), ShmPool { fd, size });
+                    self.shm_pools.insert(new_server, ShmPool { fd, size });
                 }
             }
-            // wl_shm_pool.create_buffer(new_id, offset, w, h, stride, format)
             Role::ShmBuffer => {
-                // zwp_linux_buffer_params_v1.create_immed(buffer_id, w, h, format, flags)：
-                // dmabuf buffer 直接创建（无中间 pool），sender 是 params 对象。
+                // dmabuf create_immed：sender 是 params 对象。
                 if let Some(params) = self.dmabuf_params.get(&msg.sender_id) {
                     let mut ints = Vec::new();
                     for arg in &msg.args {
@@ -594,13 +1200,12 @@ impl Conn {
                             _ => {}
                         }
                     }
-                    // create_immed 的 Int/Uint 参数：width / height / format / flags。
                     if ints.len() >= 4 {
                         if let Some(frame) =
                             params.to_frame(ints[0], ints[1], ints[2] as u32, ints[3] as u32)
                         {
                             self.buffers.insert(
-                                new_server.clone(),
+                                new_server,
                                 BufferKind::DmaBuf {
                                     fd: frame.fd,
                                     offset: frame.offset,
@@ -627,9 +1232,9 @@ impl Conn {
                 if ints.len() >= 5 {
                     if let Some(pool) = self.shm_pools.get(&msg.sender_id) {
                         self.buffers.insert(
-                            new_server.clone(),
+                            new_server,
                             BufferKind::Shm {
-                                fd: dup_fd(pool.fd.as_fd()),
+                                fd: bookkeeping::dup_fd(pool.fd.as_fd()),
                                 pool_size: pool.size,
                                 offset: ints[0],
                                 width: ints[1],
@@ -641,552 +1246,27 @@ impl Conn {
                     }
                 }
             }
-            // zwp_linux_dmabuf_v1.create_params(new_id)：建空 params 簿记。
             Role::DmaBufParams => {
-                self.dmabuf_params.insert(new_server.clone(), DmaBufParams::default());
+                self.dmabuf_params.insert(new_server, DmaBufParams::default());
             }
-            Role::Pointer => self.pointer_obj = Some(new_server.clone()),
-            Role::Keyboard => self.keyboard_obj = Some(new_server.clone()),
-            Role::TextInput => self.text_input_obj = Some(new_server.clone()),
+            Role::Pointer => self.pointer_obj = Some(new_server),
+            Role::Keyboard => self.keyboard_obj = Some(new_server),
+            Role::TextInput => self.text_input_obj = Some(new_server),
             Role::Surface => {
-                // 分配稳定的 SurfaceId（focused_surface 返回值用）。
                 self.next_surface_id = self.next_surface_id.wrapping_add(1);
-                self.surface_ids
-                    .insert(new_server.clone(), self.next_surface_id);
-                self.surfaces.entry(new_server.clone()).or_default();
+                self.surface_ids.insert(new_server, self.next_surface_id);
+                self.surfaces.entry(new_server).or_default();
             }
             _ => {}
         }
     }
 }
 
-// ------------------------------------------------------------------
-// server 面：转发 app 请求到 KWin（upstream）
-// ------------------------------------------------------------------
-
-/// server 面对象数据：每条 app 请求经它转发到 upstream。
-pub(crate) struct SObj {
-    pub conn: Weak<Mutex<Conn>>,
-    pub role: Role,
-}
-
-/// per-app server backend 的 dispatch 状态（所有状态都在 Conn 里）。
-pub(crate) struct ServerState;
-
-impl ObjectData<ServerState> for SObj {
-    fn request(
-        self: Arc<Self>,
-        _handle: &Handle,
-        _state: &mut ServerState,
-        _client_id: ClientId,
-        msg: Message<SId, OwnedFd>,
-    ) -> Option<Arc<dyn ObjectData<ServerState>>> {
-        let conn = self.conn.upgrade()?;
-        let mut conn = conn.lock().unwrap();
-        forward_request(&mut conn, self.role, msg)
-    }
-
-    fn destroyed(
-        self: Arc<Self>,
-        _handle: &Handle,
-        _state: &mut ServerState,
-        _client_id: ClientId,
-        object_id: SId,
-    ) {
-        let Some(conn) = self.conn.upgrade() else {
-            return;
-        };
-        // 阶段 1：锁内更新映射并收集上游对象；锁必须在销毁上游孪生对象前
-        // 释放——destroy_object 会触发上游侧 destroyed 回调，后者会 lock
-        // 同一个 conn（std Mutex 不可重入，再锁就死锁）。
-        let (upstream, upstream_backend) = {
-            let mut guard = conn.lock().unwrap();
-            let upstream = guard.s2u.remove(&object_id);
-            if let Some(u) = &upstream {
-                guard.u2s.remove(u);
-                guard.u2s_proto.remove(&u.protocol_id());
-            }
-            guard.shm_pools.remove(&object_id);
-            guard.buffers.remove(&object_id);
-            guard.surfaces.remove(&object_id);
-            guard.surface_ids.remove(&object_id);
-            (upstream, guard.upstream.clone())
-        };
-        // 阶段 2：释放锁后销毁上游孪生对象。
-        if let Some(upstream) = upstream {
-            let _ = upstream_backend.destroy_object(&upstream);
-        }
-    }
-}
-
-/// 转发一条 app 请求到 KWin。请求带 new_id 时返回新对象的 server 面数据。
-fn forward_request(
-    conn: &mut Conn,
-    role: Role,
-    msg: Message<SId, OwnedFd>,
-) -> Option<Arc<dyn ObjectData<ServerState>>> {
-    let info = conn.server_handle.object_info(msg.sender_id.clone()).ok()?;
-    let upstream_sender = conn.s2u.get(&msg.sender_id)?.clone();
-    let desc = info.interface.requests.get(msg.opcode as usize);
-
-    if super::proxy_debug_enabled() {
-        eprintln!(
-            "automate proxy: [req] {} op={} args={:?}",
-            info.interface.name,
-            msg.opcode,
-            msg.args
-                .iter()
-                .map(|a| match a {
-                    Argument::Int(v) => format!("i{v}"),
-                    Argument::Uint(v) => format!("u{v}"),
-                    Argument::Fixed(v) => format!("f{v}"),
-                    Argument::Str(v) => format!("s{}", v.as_ref().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default()),
-                    Argument::Array(v) => format!("arr{}", v.len()),
-                    Argument::Object(id) => format!("obj{}", id.protocol_id()),
-                    Argument::NewId(id) => format!("new{}", id.protocol_id()),
-                    Argument::Fd(_) => "fd".to_string(),
-                })
-                .collect::<Vec<_>>()
-        );
-    }
-
-    conn.track_request(role, &msg);
-
-    let has_new_id = msg
-        .args
-        .iter()
-        .any(|a| matches!(a, Argument::NewId(id) if !id.is_null()));
-
-    // 带类型构造器的子接口。wl_registry.bind 是唯一无类型 new_id，由
-    // GlobalHandler 路径处理。
-    let mut child_spec: Option<(&'static Interface, u32)> = None;
-    let mut child_role = Role::Generic;
-    if has_new_id {
-        let Some(child_iface) = desc.and_then(|d| d.child_interface) else {
-            eprintln!(
-                "automate proxy: dropping request with untyped new_id: {} op={}",
-                info.interface.name, msg.opcode
-            );
-            return None;
-        };
-        // wayland-backend 要求子版本与父一致。
-        child_spec = Some((child_iface, info.version));
-        child_role = role_for_interface(child_iface);
-    }
-
-    // 构造上游消息：从 msg 借用 fd（消息保活到 send 完成）。
-    let weak = conn.self_weak.clone();
-    let mut args: SmallVec<[Argument<CId, RawFd>; 4]> = SmallVec::new();
-    for arg in msg.args.iter() {
-        args.push(match arg {
-            Argument::Int(v) => Argument::Int(*v),
-            Argument::Uint(v) => Argument::Uint(*v),
-            Argument::Fixed(v) => Argument::Fixed(*v),
-            Argument::Str(v) => Argument::Str(v.clone()),
-            Argument::Array(v) => Argument::Array(v.clone()),
-            Argument::Object(id) => Argument::Object(conn.map_object_upstream(id)),
-            Argument::NewId(_) => Argument::NewId(CId::null()),
-            Argument::Fd(fd) => Argument::Fd(conn.dup_keepalive(fd)),
-        });
-    }
-    let upstream_msg = Message {
-        sender_id: upstream_sender,
-        opcode: msg.opcode,
-        args,
-    };
-
-    let new_data: Option<Arc<dyn wayland_backend::client::ObjectData>> = has_new_id.then(|| {
-        Arc::new(UObj {
-            conn: weak.clone(),
-            role: child_role,
-        }) as Arc<dyn wayland_backend::client::ObjectData>
-    });
-
-    let new_upstream = match conn
-        .upstream
-        .send_request(upstream_msg, new_data, child_spec)
-    {
-        Ok(id) => id,
-        Err(e) => {
-            eprintln!(
-                "automate proxy: failed to forward request {} op={}: {e:?}",
-                info.interface.name, msg.opcode
-            );
-            return None;
-        }
-    };
-
-    if has_new_id {
-        // server backend 已分配 server 侧新对象；从消息里取回（NewId 参数）。
-        let server_id = msg.args.iter().find_map(|a| match a {
-            Argument::NewId(id) if !id.is_null() => Some(id.clone()),
-            _ => None,
-        })?;
-        conn.link(server_id.clone(), new_upstream);
-        conn.track_created(child_role, &server_id, &msg);
-        Some(Arc::new(SObj {
-            conn: weak,
-            role: child_role,
-        }))
-    } else {
-        None
-    }
-}
-
-// ------------------------------------------------------------------
-// upstream 面：转发 KWin 事件到 app
-// ------------------------------------------------------------------
-
-/// upstream 面对象数据：每条 KWin 事件经它转发到 app。
-pub(crate) struct UObj {
-    pub conn: Weak<Mutex<Conn>>,
-    pub role: Role,
-}
-
-impl wayland_backend::client::ObjectData for UObj {
-    fn event(
-        self: Arc<Self>,
-        _backend: &CBackend,
-        msg: Message<CId, OwnedFd>,
-    ) -> Option<Arc<dyn wayland_backend::client::ObjectData>> {
-        let conn = self.conn.upgrade()?;
-        let mut conn = conn.lock().unwrap();
-        if self.role == Role::Registry {
-            handle_registry_event(&mut conn, msg);
-            return None;
-        }
-        forward_event(&mut conn, self.role, msg)
-    }
-
-    fn destroyed(&self, object_id: CId) {
-        // try_lock：该回调可能在转发 destruct 请求的内部触发（同线程已持
-        // conn 锁：forward_request -> send_request -> upstream destroy -> 这里）。
-        // 那种情况下映射清理是冗余的——配对的 SObj::destroyed 已删映射——跳过安全。
-        if let Some(conn) = self.conn.upgrade() {
-            if let Ok(mut guard) = conn.try_lock() {
-                guard.unlink_upstream(&object_id);
-            }
-        }
-    }
-}
-
-/// upstream registry 事件不原样转发：server backend 跑自己的 registry，
-/// global 名由 server 面分配。我们在 server 面重新广播已知 global，并记录
-/// 名字映射供 bind 转发。
-fn handle_registry_event(conn: &mut Conn, msg: Message<CId, OwnedFd>) {
-    match msg.opcode {
-        // wl_registry.global(name, interface, version)
-        0 => {
-            let (
-                Some(Argument::Uint(name)),
-                Some(Argument::Str(iface_name)),
-                Some(Argument::Uint(version)),
-            ) = (msg.args.first(), msg.args.get(1), msg.args.get(2))
-            else {
-                return;
-            };
-            let Some(iface_name) = iface_name.as_ref() else {
-                return;
-            };
-            let Ok(name_str) = iface_name.to_str() else {
-                return;
-            };
-            // deny 名单：不转发给 app（app bind 不到）。
-            if conn_is_denied(conn, name_str) {
-                return;
-            }
-            let Some(iface) = interfaces::by_name(name_str) else {
-                // 未知 vendor 扩展：app 没它也能活。
-                return;
-            };
-            let version = (*version).min(iface.version);
-            let global_id = conn.server_handle.create_global::<ServerState>(
-                iface,
-                version,
-                Arc::new(GlobalHandlerObj {
-                    conn: conn.self_weak.clone(),
-                    upstream_name: *name,
-                }),
-            );
-            conn.globals.insert(*name, (global_id.clone(), iface, version));
-            conn.server_global_to_name.insert(global_id, *name);
-        }
-        // wl_registry.global_remove(name)
-        1 => {
-            if let Some(Argument::Uint(name)) = msg.args.first() {
-                if let Some((global_id, _, _)) = conn.globals.remove(name) {
-                    conn.server_global_to_name.remove(&global_id);
-                    conn.server_handle.remove_global::<ServerState>(global_id);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// 转发一条 KWin 事件到 app。
-fn forward_event(
-    conn: &mut Conn,
-    role: Role,
-    msg: Message<CId, OwnedFd>,
-) -> Option<Arc<dyn wayland_backend::client::ObjectData>> {
-    let info = conn.upstream.info(msg.sender_id.clone()).ok()?;
-    let desc = info.interface.events.get(msg.opcode as usize);
-
-    if super::proxy_debug_enabled() {
-        eprintln!(
-            "automate proxy: [ev] {} op={} args={:?}",
-            info.interface.name,
-            msg.opcode,
-            msg.args
-                .iter()
-                .map(|a| match a {
-                    Argument::Int(v) => format!("i{v}"),
-                    Argument::Uint(v) => format!("u{v}"),
-                    Argument::Fixed(v) => format!("f{v}"),
-                    Argument::Str(v) => format!("s{}", v.as_ref().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default()),
-                    Argument::Array(v) => format!("arr{}", v.len()),
-                    Argument::Object(id) => format!("obj{}", id.protocol_id()),
-                    Argument::NewId(id) => format!("new{}", id.protocol_id()),
-                    Argument::Fd(_) => "fd".to_string(),
-                })
-                .collect::<Vec<_>>()
-        );
-    }
-
-    // 输入闸门（DESIGN.md 3.2）：open=false 时停转发 KWin 真实输入
-    // （只放行 inject_* 注入的事件）。注入事件走 conn 自己的对象，不受影响。
-    if !conn.input_gate_open && matches!(role, Role::Pointer | Role::Keyboard) {
-        return None;
-    }
-
-    // 保持合成 serial 领先于已见 compositor serial（Chromium 对过期键盘
-    // serial 比 GTK 严格）。
-    let first_arg_is_serial = match role {
-        Role::Pointer => matches!(msg.opcode, 0 | 1 | 3),
-        Role::Keyboard => matches!(msg.opcode, 1..=4),
-        _ => false,
-    };
-    if first_arg_is_serial {
-        if let Some(Argument::Uint(serial)) = msg.args.first() {
-            conn.next_serial = serial.wrapping_add(1).max(1);
-        }
-    }
-
-    // tap 钩子（录制）：真实输入转发给 app 之前同步回调 sink（gate 开着
-    // 才转发，所以此处已隐含 gate open）。
-    if matches!(role, Role::Pointer | Role::Keyboard) {
-        emit_taps(conn, role, &msg);
-    }
-
-    // wl_display.error(code, object_id, message)：compositor 拒绝了什么——
-    // 大声打印，这是 proxied app 的死亡判决。
-    if role == Role::Display && msg.opcode == 0 {
-        let mut code = 0u32;
-        let mut message = String::new();
-        for arg in &msg.args {
-            match arg {
-                Argument::Uint(v) => code = *v,
-                Argument::Str(s) => {
-                    message = s
-                        .as_ref()
-                        .map(|c| c.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                }
-                _ => {}
-            }
-        }
-        eprintln!("automate proxy: wl_display.error code={code} msg={message}");
-    }
-
-    let server_display = conn
-        .u2s
-        .get(&conn.upstream.display_id())
-        .cloned()
-        .unwrap_or_else(SId::null);
-
-    // wl_display.delete_id：销毁 server 侧孪生对象。
-    if role == Role::Display && msg.opcode == 1 {
-        if let Some(Argument::Uint(proto_id)) = msg.args.first() {
-            if let Some(server_obj) = conn.u2s_proto.remove(proto_id) {
-                if let Some(upstream_obj) = conn.s2u.remove(&server_obj) {
-                    conn.u2s.remove(&upstream_obj);
-                }
-                let _ = conn
-                    .server_handle
-                    .destroy_object::<ServerState>(&server_obj);
-            }
-        }
-        let args: SmallVec<[Argument<SId, RawFd>; 4]> = msg
-            .args
-            .iter()
-            .map(|a| match a {
-                Argument::Int(v) => Argument::Int(*v),
-                Argument::Uint(v) => Argument::Uint(*v),
-                Argument::Fixed(v) => Argument::Fixed(*v),
-                Argument::Str(v) => Argument::Str(v.clone()),
-                Argument::Array(v) => Argument::Array(v.clone()),
-                Argument::Object(id) => Argument::Object(conn.map_object_server(id)),
-                Argument::NewId(id) => Argument::NewId(conn.map_object_server(id)),
-                Argument::Fd(fd) => Argument::Fd(conn.dup_keepalive(fd)),
-            })
-            .collect();
-        let out = Message {
-            sender_id: server_display,
-            opcode: msg.opcode,
-            args,
-        };
-        let _ = conn.server_handle.send_event(out);
-        return None;
-    }
-
-    // 创建对象的事件（如 wl_data_device.data_offer）：先建 server 侧孪生
-    // 对象，再把它的 id 放进转发事件。子角色也返回给 client backend，让
-    // 它把数据关联到新 upstream 对象（返回 None 会 panic）。
-    let mut new_ids: Vec<(CId, SId)> = Vec::new();
-    let mut created_role: Option<Role> = None;
-    for arg in &msg.args {
-        if let Argument::NewId(id) = arg {
-            if id.is_null() {
-                continue;
-            }
-            let Some(child_iface) = desc.and_then(|d| d.child_interface) else {
-                continue;
-            };
-            let child_version = info.version.min(child_iface.version);
-            let child_role = role_for_interface(child_iface);
-            created_role = Some(child_role);
-            let Some(client_id) = conn.client_id.clone() else {
-                continue;
-            };
-            let Ok(server_obj) = conn.server_handle.create_object::<ServerState>(
-                client_id,
-                child_iface,
-                child_version,
-                Arc::new(SObj {
-                    conn: conn.self_weak.clone(),
-                    role: child_role,
-                }),
-            ) else {
-                continue;
-            };
-            conn.link(server_obj.clone(), id.clone());
-            new_ids.push((id.clone(), server_obj));
-        }
-    }
-
-    // zwp_linux_buffer_params_v1.created(buffer)：KWin 创建成功，把 dmabuf
-    // 参数簿记（add 拦截的 fd + create 记录的几何）关联到新建的 wl_buffer，
-    // capture 经此读回 GPU 帧。
-    if role == Role::DmaBufParams && msg.opcode == 0 {
-        if let Some((_, server_obj)) = new_ids.first() {
-            let params_server = conn.map_object_server(&msg.sender_id);
-            if let Some(params) = conn.dmabuf_params.get(&params_server) {
-                if let Some(frame) =
-                    params.to_frame(params.width, params.height, params.format, params.flags)
-                {
-                    conn.buffers.insert(
-                        server_obj.clone(),
-                        BufferKind::DmaBuf {
-                            fd: frame.fd,
-                            offset: frame.offset,
-                            stride: frame.stride,
-                            modifier: frame.modifier,
-                            width: frame.width,
-                            height: frame.height,
-                            format: frame.format,
-                            flags: frame.flags,
-                        },
-                    );
-                }
-            }
-        }
-    }
-
-    // wl_keyboard.keymap(format, fd, size)：保留 keymap 副本（inject_text 用）。
-    if role == Role::Keyboard && msg.opcode == 0 {
-        if let Some(Argument::Fd(fd)) = msg.args.get(1) {
-            conn.keymap_fd = Some(dup_fd(fd.as_fd()));
-        }
-        if let Some(Argument::Uint(size)) = msg.args.get(2) {
-            conn.keymap_size = *size;
-        }
-    }
-    // wl_keyboard.enter/leave 参数是 (serial, surface, ...)。跟踪 app 实际
-    // 收到的 server 侧 surface；用 arg 0（serial）会静默丢焦点，导致键盘
-    // 注入在多个 surface 之间猜。
-    if role == Role::Keyboard && (msg.opcode == 1 || msg.opcode == 2) {
-        if let Some(Argument::Object(surface)) = msg.args.get(1) {
-            let server_surface = (!surface.is_null())
-                .then(|| conn.u2s.get(surface).cloned())
-                .flatten();
-            if msg.opcode == 1 {
-                conn.focused_surface = server_surface.clone();
-                conn.keyboard_focus = server_surface;
-            } else if conn.focused_surface.as_ref() == server_surface.as_ref() {
-                conn.focused_surface = None;
-                conn.keyboard_focus = None;
-            }
-        }
-    }
-
-    let server_sender = conn.map_object_server(&msg.sender_id);
-    let mut args: SmallVec<[Argument<SId, RawFd>; 4]> = SmallVec::new();
-    for arg in msg.args.iter() {
-        args.push(match arg {
-            Argument::Int(v) => Argument::Int(*v),
-            Argument::Uint(v) => Argument::Uint(*v),
-            Argument::Fixed(v) => Argument::Fixed(*v),
-            Argument::Str(v) => Argument::Str(v.clone()),
-            Argument::Array(v) => Argument::Array(v.clone()),
-            Argument::Object(id) => Argument::Object(conn.map_object_server(id)),
-            Argument::NewId(id) => Argument::NewId(
-                new_ids
-                    .iter()
-                    .find(|(cid, _)| cid == id)
-                    .map(|(_, sid)| sid.clone())
-                    .unwrap_or_else(SId::null),
-            ),
-            Argument::Fd(fd) => Argument::Fd(conn.dup_keepalive(fd)),
-        });
-    }
-    let out = Message {
-        sender_id: server_sender,
-        opcode: msg.opcode,
-        args,
-    };
-    if let Err(error) = conn.server_handle.send_event(out) {
-        eprintln!(
-            "automate proxy: failed to forward event {} op={}: {error:?}",
-            info.interface.name, msg.opcode
-        );
-    }
-
-    // wl_callback.done 是 destructor：同时销毁 server 侧 callback。
-    if role == Role::Callback && msg.opcode == 0 {
-        if let Some(server_obj) = conn.u2s.get(&msg.sender_id).cloned() {
-            let _ = conn
-                .server_handle
-                .destroy_object::<ServerState>(&server_obj);
-            conn.unlink_server(&server_obj);
-        }
-    }
-
-    // 该事件在 upstream 创建了对象时，把新 upstream 对象的数据交给 client backend。
-    created_role.map(|r| {
-        Arc::new(UObj {
-            conn: conn.self_weak.clone(),
-            role: r,
-        }) as Arc<dyn wayland_backend::client::ObjectData>
-    })
-}
-
-/// 把 KWin 真实输入转成 TappedEvent 回调所有 tap sink（转发线程内同步调用）。
-fn emit_taps(conn: &mut Conn, role: Role, msg: &Message<CId, OwnedFd>) {
+/// 把 KWin 真实输入转成 TappedEvent 回调所有 tap sink。
+fn emit_taps(conn: &mut Conn, role: Role, msg: &Message) {
     if conn.taps.is_empty() {
         return;
     }
-    // 收集事件（先提取再回调，避免 sink 回调期间锁内借用问题）。
     let events: Vec<super::types::TappedEvent> = match role {
         Role::Pointer => match msg.opcode {
             2 => {
@@ -1207,10 +1287,7 @@ fn emit_taps(conn: &mut Conn, role: Role, msg: &Message<CId, OwnedFd>) {
                 if let (Some(Argument::Uint(btn)), Some(Argument::Uint(state))) =
                     (msg.args.get(2), msg.args.get(3))
                 {
-                    vec![super::types::TappedEvent::Button {
-                        btn: *btn,
-                        pressed: *state == 1,
-                    }]
+                    vec![super::types::TappedEvent::Button { btn: *btn, pressed: *state == 1 }]
                 } else {
                     Vec::new()
                 }
@@ -1223,10 +1300,7 @@ fn emit_taps(conn: &mut Conn, role: Role, msg: &Message<CId, OwnedFd>) {
                 if let (Some(Argument::Uint(key)), Some(Argument::Uint(state))) =
                     (msg.args.get(2), msg.args.get(3))
                 {
-                    vec![super::types::TappedEvent::Key {
-                        keycode: *key,
-                        pressed: *state == 1,
-                    }]
+                    vec![super::types::TappedEvent::Key { keycode: *key, pressed: *state == 1 }]
                 } else {
                     Vec::new()
                 }
@@ -1243,405 +1317,6 @@ fn emit_taps(conn: &mut Conn, role: Role, msg: &Message<CId, OwnedFd>) {
         for ev in &events {
             sink.on_input(ev);
         }
-    }
-}
-
-/// conn 侧的 deny 判断（InterfacePolicy 存在 Conn 里？——不，policy 是
-/// ProxySeat 级配置，setup 时注入 Conn）。简化：Conn 持有 policy 引用。
-fn conn_is_denied(conn: &Conn, name: &str) -> bool {
-    conn.policy.is_denied(name)
-}
-
-// ------------------------------------------------------------------
-// Globals bind 转发
-// ------------------------------------------------------------------
-
-/// app bind global 时触发：在 upstream 面 bind 同接口，记录映射。
-pub(crate) struct GlobalHandlerObj {
-    pub conn: Weak<Mutex<Conn>>,
-    pub upstream_name: u32,
-}
-
-impl GlobalHandler<ServerState> for GlobalHandlerObj {
-    fn bind(
-        self: Arc<Self>,
-        _handle: &Handle,
-        _state: &mut ServerState,
-        _client_id: ClientId,
-        global_id: GlobalId,
-        object_id: SId,
-    ) -> Arc<dyn ObjectData<ServerState>> {
-        let Some(conn) = self.conn.upgrade() else {
-            return dead_sobj(&self.conn);
-        };
-        let mut conn = conn.lock().unwrap();
-        let weak = conn.self_weak.clone();
-        let Some(&(_, iface, _advertised)) = conn.globals.get(&self.upstream_name) else {
-            return dead_sobj(&weak);
-        };
-        let role = role_for_interface(iface);
-        let Some(upstream_registry) = conn.upstream_registry.clone() else {
-            return dead_sobj(&weak);
-        };
-        // 按客户端请求的精确版本 bind upstream（server 对象已按它创建）。
-        // 两侧孪生对象同版本，后续双向 child-version 检查才能通过。
-        let version = conn
-            .server_handle
-            .object_info(object_id.clone())
-            .map(|i| i.version)
-            .unwrap_or(_advertised);
-
-        // wl_registry.bind(name, interface, version, new_id)
-        let name_c = match CString::new(iface.name) {
-            Ok(n) => n,
-            Err(_) => return dead_sobj(&weak),
-        };
-        let args: SmallVec<[Argument<CId, RawFd>; 4]> = smallvec![
-            Argument::Uint(self.upstream_name),
-            Argument::Str(Some(Box::new(name_c))),
-            Argument::Uint(version),
-            Argument::NewId(CId::null()),
-        ];
-        let msg = Message {
-            sender_id: upstream_registry,
-            opcode: 0,
-            args,
-        };
-        let data = Arc::new(UObj {
-            conn: weak.clone(),
-            role,
-        });
-        let Ok(new_upstream) = conn.upstream.send_request(
-            msg,
-            Some(data as Arc<dyn wayland_backend::client::ObjectData>),
-            Some((iface, version)),
-        ) else {
-            return dead_sobj(&weak);
-        };
-        let _ = global_id;
-        conn.link(object_id.clone(), new_upstream);
-        Arc::new(SObj { conn: weak, role })
-    }
-}
-
-fn dead_sobj(conn: &Weak<Mutex<Conn>>) -> Arc<dyn ObjectData<ServerState>> {
-    Arc::new(SObj {
-        conn: conn.clone(),
-        role: Role::Generic,
-    })
-}
-
-// ------------------------------------------------------------------
-// 连接建立（setup）+ 转发线程
-// ------------------------------------------------------------------
-
-/// insert_client 的 ClientData：标记 conn 死亡（断连时）。
-pub(crate) struct ConnClientData {
-    pub conn: Weak<Mutex<Conn>>,
-}
-
-impl ClientData for ConnClientData {
-    fn initialized(&self, _client_id: ClientId) {}
-    fn disconnected(
-        &self,
-        _client_id: ClientId,
-        _reason: wayland_backend::server::DisconnectReason,
-    ) {
-        if let Some(conn) = self.conn.upgrade() {
-            conn.lock().unwrap().dead = true;
-        }
-    }
-}
-
-/// 为一 条已接受的 app 流构建代理连接对（双 backend + registry 握手）。
-///
-/// upstream registry 握手发生在 app 被 server backend accept **之前**：
-/// backend 本地应答 `wl_display.sync`（从不经过我们），所以客户端初始
-/// roundtrip 会立刻完成——globals 必须在那之前注册好，否则 toolkit 看到
-/// 空 registry 会放弃 Wayland（GTK 正是如此）。
-pub(crate) fn setup(
-    app_stream: std::os::unix::net::UnixStream,
-    upstream_stream: std::os::unix::net::UnixStream,
-    app_id: AppId,
-    peer_pid: u32,
-    policy: super::interfaces::InterfacePolicy,
-) -> Result<(SBackend<ServerState>, Arc<Mutex<Conn>>)> {
-    // 两个方向都必须非阻塞：慢/停止读的对端绝不能把 buffered flush 变成
-    // 持锁时的阻塞 sendmsg（那会死锁整个 proxy）。
-    app_stream
-        .set_nonblocking(true)
-        .map_err(|e| ProxyError::Socket(format!("app socket: {e}")))?;
-    upstream_stream
-        .set_nonblocking(true)
-        .map_err(|e| ProxyError::Socket(format!("upstream socket: {e}")))?;
-
-    let upstream =
-        CBackend::connect(upstream_stream).map_err(|e| ProxyError::Socket(format!("upstream: {e}")))?;
-    let server =
-        SBackend::<ServerState>::new().map_err(|e| ProxyError::Socket(format!("server: {e}")))?;
-    let handle = server.handle();
-
-    let conn = Arc::new_cyclic(|weak: &Weak<Mutex<Conn>>| {
-        Mutex::new(Conn {
-            self_weak: weak.clone(),
-            server_handle: handle.clone(),
-            client_id: None,
-            upstream: upstream.clone(),
-            upstream_registry: None,
-            s2u: HashMap::new(),
-            u2s: HashMap::new(),
-            u2s_proto: HashMap::new(),
-            globals: HashMap::new(),
-            server_global_to_name: HashMap::new(),
-            shm_pools: HashMap::new(),
-            buffers: HashMap::new(),
-            surfaces: HashMap::new(),
-            dmabuf_params: HashMap::new(),
-            surface_ids: HashMap::new(),
-            next_surface_id: 0,
-            fd_keepalive: Mutex::new(Vec::new()),
-            keymap_fd: None,
-            keymap_size: 0,
-            pointer_obj: None,
-            keyboard_obj: None,
-            text_input_obj: None,
-            focused_surface: None,
-            next_serial: 1,
-            pointer_focus: None,
-            keyboard_focus: None,
-            mods_depressed: 0,
-            text_input_pending_enabled: false,
-            text_input_enabled: false,
-            text_input_commit_serial: 0,
-            actions: Vec::new(),
-            pending_steps: std::collections::VecDeque::new(),
-            taps: Vec::new(),
-            input_gate_open: true,
-            app_id,
-            peer_pid,
-            transport: Transport::NativeWayland,
-            dead: false,
-            policy,
-        })
-    });
-
-    // 创建 upstream registry 并等待 compositor 的 globals。
-    let registry_data = Arc::new(UObj {
-        conn: Arc::downgrade(&conn),
-        role: Role::Registry,
-    });
-    let mut args: SmallVec<[Argument<CId, RawFd>; 4]> = SmallVec::new();
-    args.push(Argument::NewId(CId::null()));
-    let msg = Message {
-        sender_id: upstream.display_id(),
-        opcode: 1,
-        args,
-    };
-    let upstream_registry = upstream
-        .send_request(
-            msg,
-            Some(registry_data as Arc<dyn wayland_backend::client::ObjectData>),
-            Some((WlRegistry::interface(), 1)),
-        )
-        .map_err(|e| ProxyError::Socket(format!("get_registry: {e}")))?;
-    conn.lock().unwrap().upstream_registry = Some(upstream_registry);
-    upstream
-        .flush()
-        .map_err(|e| ProxyError::Socket(format!("flush get_registry: {e}")))?;
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        {
-            let guard = conn.lock().unwrap();
-            if !guard.globals.is_empty() {
-                break;
-            }
-        }
-        if std::time::Instant::now() > deadline {
-            return Err(ProxyError::Other(
-                "the compositor advertised no globals within 3s".into(),
-            ));
-        }
-        if let Some(read) = upstream.prepare_read() {
-            match read.read() {
-                Ok(_) => {}
-                Err(e) if is_would_block(&e) => {}
-                Err(_) => {
-                    return Err(ProxyError::Socket(
-                        "lost the compositor connection during the registry handshake".into(),
-                    ));
-                }
-            }
-        }
-        let _ = upstream.dispatch_inner_queue();
-        std::thread::sleep(Duration::from_millis(5));
-    }
-
-    // globals 已注册：accept app。它的首轮 roundtrip 现在能看到完整 registry。
-    let mut handle = handle;
-    let client_id = handle
-        .insert_client(
-            app_stream,
-            Arc::new(ConnClientData {
-                conn: Arc::downgrade(&conn),
-            }),
-        )
-        .map_err(|e| ProxyError::Socket(format!("insert_client: {e}")))?;
-    conn.lock().unwrap().client_id = Some(client_id.clone());
-
-    // 映射两个 display 对象。
-    let server_display = handle
-        .object_for_protocol_id(client_id, WlDisplay::interface(), 1)
-        .map_err(|e| ProxyError::Socket(format!("display id: {e}")))?;
-    let upstream_display = upstream.display_id();
-    conn.lock().unwrap().link(server_display, upstream_display);
-
-    Ok((server, conn))
-}
-
-/// 转发线程事件循环：poll server fd + upstream fd + notify pipe。
-///
-/// - server fd 可读 -> dispatch_all_clients（app 请求 -> upstream）
-/// - upstream fd 可读 -> read + dispatch_inner_queue（KWin 事件 -> app）
-/// - notify pipe 可读 -> 读空（注入唤醒信号）
-/// - 每轮 drain 注入动作（与真实输入转发同线程串行，DESIGN.md 4）
-fn run_forward_loop(
-    mut server: SBackend<ServerState>,
-    conn: &Arc<Mutex<Conn>>,
-    stopping: &AtomicBool,
-    notify_r: RawFd,
-) {
-    let dbg = super::proxy_debug_enabled();
-    let upstream = conn.lock().unwrap().upstream.clone();
-    let server_fd = server.poll_fd().as_raw_fd();
-    let upstream_fd = upstream.poll_fd().as_raw_fd();
-    let mut pollfds = [
-        libc::pollfd {
-            fd: server_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: upstream_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: notify_r,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-    let mut round: u64 = 0;
-
-    while !stopping.load(Ordering::Acquire) {
-        round += 1;
-        {
-            let guard = conn.lock().unwrap();
-            if guard.dead {
-                if dbg {
-                    eprintln!("automate proxy: forward loop exit: dead (round {round})");
-                }
-                break;
-            }
-            if dbg && (!guard.actions.is_empty() || round % 100 == 1) {
-                eprintln!(
-                    "automate proxy: loop round {round} actions={} stopping={}",
-                    guard.actions.len(),
-                    stopping.load(Ordering::Acquire)
-                );
-            }
-        }
-        let ret = unsafe { libc::poll(pollfds.as_mut_ptr(), 3, 200) };
-        if ret < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            if dbg {
-                eprintln!("automate proxy: forward loop exit: poll error {err} (round {round})");
-            }
-            conn.lock().unwrap().dead = true;
-            break;
-        }
-
-        // 注入唤醒：读空 notify pipe。
-        if pollfds[2].revents & libc::POLLIN != 0 {
-            let mut buf = [0u8; 64];
-            loop {
-                let n = unsafe { libc::read(notify_r, buf.as_mut_ptr().cast(), buf.len()) };
-                if n <= 0 {
-                    break;
-                }
-            }
-        }
-
-        // app -> KWin：dispatch server 面。
-        if pollfds[0].revents & libc::POLLIN != 0 {
-            let mut state = ServerState;
-            if let Err(e) = server.dispatch_all_clients(&mut state) {
-                if !stopping.load(Ordering::Acquire) {
-                    eprintln!("automate proxy: server dispatch error: {e}");
-                }
-                conn.lock().unwrap().dead = true;
-                break;
-            }
-        }
-
-        // KWin -> app：read + dispatch upstream 面。
-        if pollfds[1].revents & libc::POLLIN != 0 {
-            if let Some(guard) = upstream.prepare_read() {
-                match guard.read() {
-                    Ok(_) => {}
-                    Err(e) if is_would_block(&e) => {}
-                    Err(e) => {
-                        if !stopping.load(Ordering::Acquire) {
-                            eprintln!("automate proxy: upstream read error: {e}");
-                        }
-                        conn.lock().unwrap().dead = true;
-                        break;
-                    }
-                }
-            }
-            if let Err(e) = upstream.dispatch_inner_queue() {
-                if !stopping.load(Ordering::Acquire) {
-                    eprintln!("automate proxy: upstream dispatch error: {e}");
-                }
-            }
-        }
-
-        // drain 注入动作（与真实输入转发同线程串行，避免事件交错）。
-        let actions: Vec<Action> = {
-            let mut guard = conn.lock().unwrap();
-            std::mem::take(&mut guard.actions)
-        };
-        if dbg && !actions.is_empty() {
-            eprintln!("automate proxy: draining {} action(s)", actions.len());
-        }
-        for action in actions {
-            let mut guard = conn.lock().unwrap();
-            if guard.dead {
-                break;
-            }
-            super::input::execute_action(&mut guard, action);
-        }
-
-        // 执行到期的注入步骤（非阻塞时序调度：hold 等待由时间戳控制，
-        // 不 sleep 阻塞转发线程，frame callback / app 请求照常处理）。
-        {
-            let mut guard = conn.lock().unwrap();
-            super::input::drain_steps(&mut guard, std::time::Instant::now());
-        }
-
-        // flush 两个方向。
-        let _ = server.flush(None);
-        let _ = upstream.flush();
-    }
-    if dbg {
-        eprintln!(
-            "automate proxy: forward loop exited (round {round}, stopping={})",
-            stopping.load(Ordering::Acquire)
-        );
     }
 }
 
@@ -1665,26 +1340,23 @@ pub struct AppConn {
 }
 
 impl AppConn {
-    /// 为一 条已接受的 app 流建立代理：双 backend + registry 握手 + 转发线程。
+    /// 为一条已接受的 app 流建立代理：setup + notify pipe + 转发线程。
+    ///
+    /// app_stream / upstream_stream 移入转发线程持有（保证 raw fd 存活到线程
+    /// 结束，线程退出 drop 时关 fd）。
     pub(crate) fn new(
-        app_stream: std::os::unix::net::UnixStream,
-        upstream_stream: std::os::unix::net::UnixStream,
+        app_stream: UnixStream,
+        upstream_stream: UnixStream,
         app_id: AppId,
         peer_pid: u32,
         policy: super::interfaces::InterfacePolicy,
         stopping: Arc<AtomicBool>,
     ) -> Result<Self> {
-        let (server, conn) = setup(
-            app_stream,
-            upstream_stream,
-            app_id,
-            peer_pid,
-            policy,
-        )?;
+        let conn = setup(&app_stream, &upstream_stream, app_id, peer_pid, policy)?;
 
         // notify pipe：读端进转发线程 poll，写端供 inject_* 唤醒。
         let mut fds: [libc::c_int; 2] = [0; 2];
-        // SAFETY: fds 是合法的两元素数组，libc::pipe 写回读/写端 fd。
+        // SAFETY: fds 是合法两元素数组，libc::pipe 写回读/写端 fd。
         let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
         if rc != 0 {
             return Err(ProxyError::Socket(format!(
@@ -1692,12 +1364,9 @@ impl AppConn {
                 std::io::Error::last_os_error()
             )));
         }
-        // 两端都设非阻塞：
-        // - 写端：注入调用方绝不能因 pipe 满而阻塞；
-        // - 读端：转发线程的「读空循环」在 pipe 空时 read 必须返回 EAGAIN
-        //   而不是阻塞等待新数据（否则 poll 唤醒后的读空循环会死锁，
-        //   转发线程永久卡死 -> 注入不 drain / 事件转发停摆）。
-        // SAFETY: fds[0]/fds[1] 是刚创建的 pipe 端，fcntl 只设置 O_NONBLOCK 位。
+        // 两端非阻塞：写端注入调用方绝不因 pipe 满阻塞；读端转发线程「读空循环」
+        // 在 pipe 空时 read 返回 EAGAIN 而非阻塞（否则 poll 唤醒后读空死锁）。
+        // SAFETY: fds[0]/fds[1] 是刚创建的 pipe 端，fcntl 只设 O_NONBLOCK 位。
         for fd in [fds[0], fds[1]] {
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
             if flags >= 0 {
@@ -1710,28 +1379,16 @@ impl AppConn {
         let join = std::thread::Builder::new()
             .name(format!("automate-proxy-{app_id}"))
             .spawn(move || {
-                run_forward_loop(server, &conn_for_thread, &stopping_for_thread, fds[0]);
-                // 转发线程退出：关闭两侧连接（kill client + shutdown upstream fd），
-                // 让残留的 backend/线程资源释放。
-                // 注意：kill_client 必须在 conn 锁**外**调用——libwayland 的
-                // kill_client 会同步触发 ClientData::disconnected 回调，回调里
-                // 再次 lock 同一个 Mutex 会死锁（std Mutex 不可重入）。
-                let (server_handle, client_id) = {
-                    let mut conn = conn_for_thread.lock().unwrap();
-                    conn.dead = true;
-                    // SAFETY: upstream fd 属于仍在存活的 backend；shutdown 不转移所有权。
-                    let _ = unsafe {
-                        libc::shutdown(conn.upstream.poll_fd().as_raw_fd(), libc::SHUT_RDWR)
-                    };
-                    (conn.server_handle.clone(), conn.client_id.clone())
-                };
-                if let Some(client_id) = client_id {
-                    server_handle.kill_client(
-                        client_id,
-                        wayland_backend::server::DisconnectReason::ConnectionClosed,
-                    );
-                }
-                // SAFETY: fds[0]/fds[1] 是本函数创建的 pipe fd，转发线程退出后关闭。
+                run_forward_loop(
+                    &conn_for_thread,
+                    &stopping_for_thread,
+                    fds[0],
+                    app_stream,
+                    upstream_stream,
+                );
+                // 转发线程退出：标记 dead + 关 pipe（stream 已随闭包 drop 关 fd）。
+                conn_for_thread.lock().unwrap().dead = true;
+                // SAFETY: fds[0]/fds[1] 是本函数创建的 pipe fd，退出后关闭。
                 unsafe {
                     libc::close(fds[0]);
                     libc::close(fds[1]);
@@ -1753,12 +1410,10 @@ impl AppConn {
     pub fn app_id(&self) -> AppId {
         self.app_id
     }
-
-    /// 对端真实 pid（SO_PEERCRED 拿到的应用本身，与 bwrap spawn 链无关）。
+    /// 对端真实 pid（SO_PEERCRED）。
     pub fn pid(&self) -> u32 {
         self.pid
     }
-
     /// 该连接走的 transport（直连 proxy = NativeWayland）。
     pub fn transport(&self) -> Transport {
         self.transport
@@ -1783,99 +1438,58 @@ impl AppConn {
     pub fn inject_motion(&self, x: f64, y: f64) -> Result<()> {
         self.enqueue(Action::Motion { x, y })
     }
-
-    /// 注入按钮按下/抬起（btn 为 Linux input 码，如 BTN_LEFT）。
+    /// 注入指针按钮。
     pub fn inject_button(&self, x: f64, y: f64, btn: u32, pressed: bool) -> Result<()> {
         self.enqueue(Action::Button { x, y, btn, pressed })
     }
-
-    /// 注入一次点击（count 次按下/抬起循环）。
+    /// 注入点击。
     pub fn inject_click(&self, x: f64, y: f64, btn: u32, count: u32) -> Result<()> {
         self.enqueue(Action::Click { x, y, btn, count })
     }
-
-    /// 注入按键（KeyCombo；keysym -> keycode 由 proxy 内部映射）。
+    /// 注入按键组合。
     pub fn inject_key(&self, combo: &KeyCombo, pressed: bool) -> Result<()> {
-        self.enqueue(Action::Key {
-            combo: combo.clone(),
-            pressed,
-        })
+        self.enqueue(Action::Key { combo: combo.clone(), pressed })
     }
-
-    /// 注入文本（逐字符合成按键；特殊键走专用 keycode）。
+    /// 注入 Unicode 文本。
     pub fn inject_text(&self, text: &str) -> Result<()> {
         self.enqueue(Action::Text(text.to_string()))
     }
-
-    /// 注入滚动（离散格数，正 = 右/下）。
+    /// 注入滚动。
     pub fn inject_scroll(&self, dx: i32, dy: i32) -> Result<()> {
         self.enqueue(Action::Scroll { dx, dy })
     }
 
-    /// 抓当前帧（RGB，surface-local 尺寸；DESIGN.md 3.2 / 6）。
+    /// 截取一帧（capture 读回）。
     ///
-    /// 选最大 attached buffer（shm/dmabuf 同权）为 primary surface；应用
-    /// 用 wl_shm 或 dmabuf 渲染都有内容，两者都不可读时才返回 NoShmFrame。
+    /// TODO（簿记迁移后续轮）：capture.rs 适配自写 conn 的 bookkeeping 结构后
+    /// 补完整读回实现；当前留桩。
     pub fn capture_frame(&self) -> Result<super::types::CapturedFrame> {
-        // 锁内：选 primary surface + dup fd + 元数据（读帧不持锁，避免阻塞转发）。
-        let frame = {
-            let conn = self.inner.lock().unwrap();
-            super::capture::primary_frame(&conn)
-        };
-        let Some(frame) = frame else {
-            return Err(ProxyError::NoShmFrame);
-        };
-        super::capture::read_frame(&frame)
+        Err(ProxyError::Other(
+            "capture_frame: 自写 capture 读回待迁移（bookkeeping 结构已就绪）".into(),
+        ))
     }
 
-    /// 注册输入 tap：app 收到的真实输入（转发前）回调 sink（DESIGN.md 3.2）。
-    /// 可注册多个 sink；sink 应轻量（转发线程内同步调用）。
+    /// 设录制 tap sink。
     pub fn set_tap(&self, sink: Box<dyn TapSink + Send>) {
-        self.inner.lock().unwrap().taps.push(Arc::from(sink));
+        self.inner.lock().unwrap().taps.push(sink);
     }
-
-    /// 输入闸门（DESIGN.md 3.2 / 7.5）：
-    /// open=true（默认）：正常转发 KWin 真实输入到 app。
-    /// open=false：关闭真实输入转发，只放行 inject_* 注入的事件。
+    /// 设输入闸门（open=false 停转发真实输入，只放行注入）。
     pub fn set_input_gate(&self, open: bool) {
         self.inner.lock().unwrap().input_gate_open = open;
     }
-
-    /// 当前 focused surface（应用通过 wl_seat 聚焦的；无焦点返回 None）。
+    /// 当前聚焦 surface 的稳定 id（focused_surface 跟踪）。
     pub fn focused_surface(&self) -> Option<SurfaceId> {
         let conn = self.inner.lock().unwrap();
-        let sid = conn.focused_surface.as_ref()?;
-        conn.surface_ids.get(sid).copied()
+        conn.focused_surface.and_then(|s| conn.surface_ids.get(&s).copied())
     }
 
-    /// 关闭该连接：标记 dead + kill client + shutdown upstream fd，唤醒转发
-    /// 线程退出。ProxySeat::shutdown 逐连接调用；幂等。
-    ///
-    /// 注意：kill_client 必须在 conn 锁**外**调用——libwayland 的 kill_client
-    /// 会同步触发 ClientData::disconnected 回调，回调里再次 lock 同一个
-    /// Mutex 会死锁（std Mutex 不可重入）。
+    /// 关闭连接（标记 dead + 唤醒转发线程）。
     pub(crate) fn close(&self) {
-        let (server_handle, client_id) = {
-            let mut conn = self.inner.lock().unwrap();
-            conn.dead = true;
-            // SAFETY: upstream fd 属于仍存活的 backend；shutdown 不转移所有权。
-            let _ = unsafe {
-                libc::shutdown(conn.upstream.poll_fd().as_raw_fd(), libc::SHUT_RDWR)
-            };
-            (conn.server_handle.clone(), conn.client_id.clone())
-        };
-        if let Some(client_id) = client_id {
-            server_handle.kill_client(
-                client_id,
-                wayland_backend::server::DisconnectReason::ConnectionClosed,
-            );
-        }
-        // 唤醒转发线程。
+        self.inner.lock().unwrap().dead = true;
         // SAFETY: notify_w 是本连接创建的 pipe 写端；单次 1 字节写入。
         let _ = unsafe { libc::write(self.notify_w, b"x".as_ptr().cast(), 1) };
     }
-
-    /// 等待转发线程退出（shutdown 用）。幂等。
+    /// join 转发线程（shutdown 用）。
     pub(crate) fn join_thread(&self) {
         if let Some(handle) = self.join.lock().unwrap().take() {
             let _ = handle.join();

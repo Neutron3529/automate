@@ -30,3 +30,15 @@
 ## 调试手段
 - **strace 被 Yama ptrace_scope=1 挡**：看不到子进程细节；换 Xwayland 源码事件循环分析 / 上游 issue / proxy debug 日志（AUTOMATE_PROXY_DEBUG=1）。
 - **PROTON_LOG=1 proton 日志不被 console-linux.txt 捕获**：proton stderr 被 Steam 吞；proton crash 原因难从日志获取。
+
+## 自写 wayland 重写（2026-12-11，DESIGN.md 8.13）
+- **sync 根因排查方法**：es2gears 段错误别只盯 op 码/版本——用 `WAYLAND_DEBUG=1` 抓 es2gears 协议日志对比直连 vs 经 proxy（看 `wl_callback.done` 的 serial 真/假）；再用 wl-proxy 做链式对照（垫在前头 / 手动改本地应答）隔离唯一变量。本案根因是 sync 本地应答破坏 roundtrip 时序，不是协议版本错位。
+- **gdb 分析段错误**：core dump 走 systemd-coredump（`coredumpctl list` / `coredumpctl dump -1 -o <file>` 提取）；`gdb -batch -ex bt <bin> <core>` 看崩栈；`disassemble /r <func>` 看 call 目标（本案 rip=0x20 = 函数指针垃圾）。
+- **临时 crate 验证单模块**：主 crate 编译不过时（重写中间态），把单模块（如 wire.rs）+ 生成表复制到独立临时 crate（/tmp/xxx）跑单元测试验证逻辑，不破坏主 crate、不依赖主 crate 编译通过。
+- **build.rs 生成 enum 代码**：生成的 variant 引用要带类型前缀（`ArgType::Object(&"wl_surface")`）——static/const 初始化里裸写 `Object(...)` 会「cannot find value」；带生命周期参数的 variant（`Object(&'static str)`）即使 child 空也要带参数（`ArgType::Object(&"")`），不能裸用。
+- **OwnedFd 不能 derive(Clone)**：含 `Fd(OwnedFd)` 的 enum 不能 `#[derive(Clone)]`（OwnedFd 独占所有权，clone 需 dup 有副作用）；转发用 move，需要副本时显式 dup。
+- **CStr vs CString**：`as_bytes_with_nul` 是 CString 的方法，CStr 没有；要含 NUL 字节用 `CString::as_bytes_with_nul()` 或 `CStr::to_bytes_with_nul()`。wayland string 解析：`CStr::from_bytes_with_nul(data)` 后 `.to_owned()` 转 CString。
+- **wayland wire format fd 语义**：fd 参数**不占 wire 字节**、length 字段不含 fd，fd 纯经 SCM_RIGHTS 控制消息按参数顺序传递（参考 wayland-backend rs/wire.rs 验证 + 单测）。recvmsg/sendmsg 用 `libc::{cmsghdr, iovec, msghdr, recvmsg, sendmsg, SCM_RIGHTS, SOL_SOCKET}`——**libc 没有 `control` 模块**（别写 `use libc::control`）。
+- **parse_message 返回借用要显式生命周期**：`fn parse_message<'a>(raw: &'a [u8], ...) -> Result<(Message, &'a [u8]), _>`，否则 E0106 missing lifetime。
+- **apply_patch 路径相对 session 工作目录**：工作目录 /me/test 时，automate 内文件路径写 `automate/Cargo.toml`（直接写 `/me/test/automate/...` 或 `Cargo.toml` 会解析错/找不到）。
+- **宿主复现稳定**：es2gears 经 proxy seat 5 轮全段错误（SIGSEGV）；proxy 转发消息数恒定（136）= 确定性崩溃非 flake。

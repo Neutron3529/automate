@@ -845,6 +845,55 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 - 修复方向（待决策）：① 升级 wayland-protocols 依赖到与 KWin 6.8.3 匹配版本 ② xdg-shell/dmabuf 等复杂接口版本协商对齐（proxy bind 版本 = app bind 版本全链一致）③ 复杂接口字节透明转发（难，需对象映射）。
 - 对照：es2gears_wayland **直连 KWin 不崩**（libdecor 正常三齿轮渲染）= proxy 转发是唯一差异变量。
 
+### 8.13 自写 wayland 支持重写（主人裁定 2026-12-11，进行中）
+
+**根因结论（es2gears 经 proxy 段错误，已实锤）**：
+- 旧实现用 wayland-backend 内置 `wl_display.sync` → 立即应答 `done(0)`，破坏 roundtrip 时序承诺（协议规定 done 发出时 client 之前的请求已处理完 + 相关事件已发送）。
+- es2gears/libdecor 强依赖该承诺：initial commit 后 sync 等 configure，收到假 `done(0)` 时 KWin 还没处理 commit、configure 事件没到 → libdecor frame 状态机错乱 → `libdecor_frame_commit` 调到垃圾指针（rip=0x20）→ SIGSEGV。
+- **证据链**（链式对照实验，es2gears → wl-proxy → automate → KWin）：① 直连 KWin 不崩；② 经旧 proxy 崩（WAYLAND_DEBUG 见 `done(0)`）；③ 经 wl-proxy（转发 sync 真实 roundtrip）不崩（done 带真实 serial）；④ 经 wl-proxy + 手动改本地应答 `done(0)`（`WL_LOCAL_SYNC=1` 开关）崩——**唯一变量 = sync 是否真实 roundtrip**。
+- 旧假设（8.12「wayland-protocols 0.32 与 KWin 6.8.3 版本事件序错位」）**排除**：`xdg_toplevel op=2` 是 xdg-shell v7 的 configure_bounds（合法事件），KWin/libdecor/proxy 三方都用 v7 表，op 码一致；dmabuf feedback 序列（format_table+tranche+done）也正常。真因是 sync 时序，非 op 码错位。
+
+**主人决策**：参考 wl_proxy 架构**自写整个 wayland 支持**（不引入 wl-proxy crate / 不 patch wayland-backend），理由：防日后上游供应链攻击 + 尽可能少第三方依赖。约束：xml 读宿主机（`/usr/share/wayland/wayland.xml` + `/usr/share/wayland-protocols/**/*.xml`）、自写生成器、接口升级重新编译即同步、删不再需要的 crate（wayland-client/backend/protocols）、smallvec 换 Vec/VecDeque。
+
+**架构（自写模块，src/proxy/）**：
+- `build.rs`：自写 xml 解析器（零第三方），从宿主机 xml 生成接口定义表（OUT_DIR/wayland_interfaces.rs，177 接口）。
+- `interface.rs`：include! 生成表 + 查找（by_name/request_def/event_def/arg_child）。ArgType 带 child（`Object(&str)`/`NewId(&str)`）。
+- `wire.rs`：消息编解码（8 字节头 sender_id(u32)+opcode(u16)+length(u16)；length=含头总长、不含 fd；**fd 不占 wire 字节**经 SCM_RIGHTS 按序传递）+ recv_raw/send_raw（SCM_RIGHTS）+ parse_message/write_message。
+- `object.rs`：对象模型（ObjectTable：server/upstream 对象表 + protocol_id 双向映射 s2u/u2s + id 分配）+ Role 标签（role_for_interface）。
+- `bookkeeping.rs`：capture/注入簿记结构（ShmPool/DmaBufPlane/DmaBufParams/BufferKind/ShmFrame/DmaBufFrame/AttachedFrame/SurfaceState/Action + dup_fd/retain_frame，从旧 conn.rs 迁移）。
+- `conn.rs`：核心转发（Conn 结构 + setup 双 socket + upstream registry 握手 + 转发循环 poll 双 fd + 请求转发 app→KWin + 事件转发 KWin→app + **sync 拦截** + global 广播 + bind + 簿记 track_request/track_created/emit_taps + AppConn 对外句柄）。旧 conn.rs 备份 `/tmp/conn_old.rs.bak`。
+- 周边（**待迁移**）：`input.rs`（注入执行 + keycode）、`interfaces.rs`（InterfacePolicy）、`probe.rs`（transport 观测）、`capture.rs`（读回）、`types.rs`（保留）、`mod.rs`（ProxySeat/accept loop 接入）。
+
+**sync 拦截机制（根因修复，conn.rs `forward_display_request` opcode 0）**：
+- app 发 `wl_display.sync(new_id callback)` → proxy **不本地应答**，而是：登记 app callback 对象 + KWin 面分配 callback id + 建对象 + link 映射 + 转发 sync 到 KWin（upstream_display id=1）。
+- KWin 真实处理完回 `wl_callback.done(serial)` → 事件转发（forward_kwin_event）经 u2s 映射回 app callback id + 转发给 app（callback.done 后 unlink_server 销毁孪生对象）。
+- app 收到真实 `done(serial)` = 真实 roundtrip（wl-proxy 式）。
+
+**关键设计点**：
+- new_id 语义：client 分配。app 请求 new_id（app 分配 server 面 id）→ proxy 转发 KWin 时分配 KWin 面 id + link；KWin 事件 new_id（KWin 分配）→ proxy 转发 app 时分配 server 面 id + link。
+- global 广播：upstream registry 握手收 KWin globals（record_upstream_global 裁剪版本 min(kwin, iface) + 分配 app 面 name）；app get_registry 时 broadcast_globals；运行期新 global 补广播（broadcast_one_global）、global_remove 转发（remove_one_global）。
+- fd 处理：转发时 dup fd（bookkeeping::dup_fd）+ SCM_RIGHTS 发送；capture 簿记 dup 保留（app 销毁 buffer 后仍可读）。
+- 对象 id：u32 protocol_id（NULL_ID=0）；ObjectTable 管理分配/映射/销毁。
+- socket 生命周期：conn 只持 raw fd；UnixStream 本体由 AppConn 移入转发线程闭包持有，线程退出 drop 关 fd。
+
+**已完成**：build.rs 生成器（验证 177 接口）/ interface.rs（测试过）/ wire.rs（编解码+fd 测试过）/ object.rs（映射测试过）/ bookkeeping.rs / conn.rs 骨架（核心转发+sync 拦截+AppConn，**未编译验证**）。
+
+**剩余工作（新会话续作清单）**：
+1. `input.rs` 迁移：keycode_for_key + execute_action + drain_steps + InjectStep（conn.rs 的 pending_steps/Action 队列用）。
+2. `interfaces.rs` 改：InterfacePolicy（deny 名单）去掉 wayland-protocols/wayland_client 依赖（旧 registry! 宏删，by_name 改用 interface.rs）。
+3. `probe.rs` 迁移：probe_upstream_output/ProbeInfo（去 wayland 依赖）。
+4. `capture.rs` 适配：用 bookkeeping 结构 + 新 conn API（AppConn::capture_frame 当前留桩 Err）。
+5. `mod.rs` 接入：mod 声明（interface/wire/object/bookkeeping/conn）+ ProxySeat/accept loop 适配新 conn（AppConn::new 签名、setup 返回 Arc<Mutex<Conn>> 不返回 SBackend）+ 调整 pub use。
+6. 编译调试验证（cargo build/test）+ 单元测试全过。
+7. **es2gears 验收**：经新 proxy 不再段错误（sync 修复生效）+ 截图三齿轮。
+
+**验证方法**：
+- `bash /me/test/repro_wayland.sh`（5 轮 es2gears 经 proxy_seat_smoke + 截图；成功=无 EGLUT 错误+截图三齿轮）。
+- es2gears `WAYLAND_DEBUG=1` 对比直连 vs 经 proxy 的事件流（看 done serial 真/假）。
+- `cargo test`（wire/object/interface 单元测试 + record_smoke）。
+- `CARGO_HOME=/me/test/.cargo-home`（/me/fakehome/.cargo 只读，已复制缓存）。
+- 环境：KWin 6.8.3（WAYLAND_DISPLAY=wayland-1）+ /dev/dri 可用 + XDG_RUNTIME_DIR=/run/user/1000 可写 + libdecor 0.2.5（xdg-shell v7）。
+
 ---
 
 ## 9. 待确认项（实施中落实）

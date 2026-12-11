@@ -45,16 +45,10 @@ libc = "0.2"
 # kwin-mouse-loc 已移除（M2 遗留鼠标控制器 crate：process_vm_readv 读 KWin 内存 +
 # keyboard feature 用 uinput 虚拟输入，有鼠标控制副作用；clicker DSL 键名解析改复用
 # proxy::input::keycode_for_key）。
-# Phase 2：proxy MITM 模块依赖（复用边界：只 wayland-* / libc / thiserror / smallvec，
-# 不引用 smithay re-export，保证 proxy 模块日后可整体提取为独立 crate，见 DESIGN.md 2）。
-wayland-client = "0.31"
-wayland-backend = "0.3"
-# unstable：zv1/zv3 接口（decoration/xdg_output/idle_inhibit/pointer_constraints/
-# text_input_v3/input_timestamps/pointer_gestures/tablet 等）门控在此 feature；
-# 删 smithay 前经 feature 统一由 smithay 开启，删后需 automate 自声明（主人裁定清理 smithay）。
-wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 thiserror = "2"
-smallvec = "1"
+# wayland 支持自实现（主人裁定：防供应链攻击 + 尽可能少第三方依赖）：
+# wayland-client/backend/protocols 与 smallvec 移除——proxy 改用自写 wire 层 +
+# build.rs 从宿主机 wayland xml 生成的接口定义表（src/proxy/ + build.rs）。
 # Phase 3：结构化录制/回放（rec-core crate 独立逻辑；宿主薄层 src/recording.rs
 # re-export + proxy 适配；serde JSON 序列化，不兼容旧 M/B-K 格式）。
 rec-core = { path = "crates/rec-core" }
