@@ -837,6 +837,14 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 
 **验证非确定性观察（2026-12-11 续 3）**：es2gears_wayland 连 proxy seat 行为**非确定性**——一次跑（proxy_seat_fix.log）es2gears 走到 bind wl_shm 阶段（proxy 转发 wl_shm format/wp_presentation 事件后 forward loop dead round 47）；多次跑（dbg2/3/4）es2gears 在 bind global **之前**就 EGLUT 失败（proxy 0 条转发消息）。EGLUT: failed to initialize EGL display 发生在 EGL wayland 平台初始化（eglGetPlatformDisplay/eglInitialize 阶段，bind global 前），与 proxy 转发语义无关的可能性存在；但 fix.log 那次 es2gears 走得更远说明 proxy 转发对部分路径工作。深度定位需要稳定验证环境（es2gears 非确定性 + test-client 编译依赖失败）或者主人环境复现 + `AUTOMATE_PROXY_DEBUG=1` 日志对照。
 
+**宿主复现根因定位（2026-12-11 续 4，主人跑 repro_wayland.sh 5 轮）**：
+- 宿主环境 es2gears_wayland 经 proxy seat **5 轮全部段错误**（SIGSEGV 核心已转储，非沙箱的 EGLUT）+ proxy 转发消息数恒 136 + 任务栏窗口图标一闪（es2gears 创建窗口后崩）。
+- **gdb core dump 崩栈**：`libdecor_frame_commit`（libdecor-0.so.0）← libffi 回调 ← libwayland-client `wl_display_dispatch_queue_pending` ← libdecor-gtk 插件 = es2gears 经 libdecor（xdg-decoration/装饰协议）处理窗口装饰时解析 proxy 转发的事件错 → 段错误。
+- **op 码错位实锤**：崩溃点日志 `xdg_toplevel op=2 args=[i2048,i1208]`——xdg_toplevel 事件只有 op0=configure / op1=configure_bounds，op=2 不存在 = proxy 转发的事件 op 码和 xdg-shell xml 事件序错位；feedback 事件 op 码同样与 linux-dmabuf xml 表错位（op2/op4 带数组 vs xml 无 args）。
+- 根因 = proxy 转发的事件 op 码/序与 es2gears/libdecor 解析序不一致（版本协商/序错位假设强化：proxy bind upstream 版本链 object_info.version vs es2gears bind 版本，或 wayland-protocols 0.32 接口定义与 KWin 6.8.3 内嵌序不一致）。
+- 修复方向（待决策）：① 升级 wayland-protocols 依赖到与 KWin 6.8.3 匹配版本 ② xdg-shell/dmabuf 等复杂接口版本协商对齐（proxy bind 版本 = app bind 版本全链一致）③ 复杂接口字节透明转发（难，需对象映射）。
+- 对照：es2gears_wayland **直连 KWin 不崩**（libdecor 正常三齿轮渲染）= proxy 转发是唯一差异变量。
+
 ---
 
 ## 9. 待确认项（实施中落实）
