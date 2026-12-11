@@ -3,7 +3,8 @@
 //! 验证「控制平面重连：TCP + clicker DSL + 注入后端 ControlledApp + rec 指令」：
 //!
 //! 1. seat.launch(test-client)（Wayland 路）+ 等渲染就绪；
-//! 2. control::spawn_server（TCP）+ write_port_files（端口落盘）+ spawn_injection_consumer；
+//! 2. control::spawn_server（TCP）+ write_port_files（端口占用标记落盘 ports/<port>）
+//!    + spawn_injection_consumer；
 //! 3. 注入后端验证（Injection -> 消费线程 drain -> ControlledApp 注入 API，DESIGN.md 3.11）：
 //!    - Motion{loc} -> conn.inject_motion + loc 跟踪（TCP "l" 回显验证）；
 //!    - Button{btn,pressed} -> conn.inject_button（test-client CLICK，capture 对比 palette）；
@@ -111,11 +112,27 @@ fn main() {
     control::write_port_files(port).expect("write_port_files");
     println!("[control] TCP listening on 127.0.0.1:{port}, port files -> {port_dir}");
 
-    // 验证端口落盘。
-    let port_file = Path::new(&port_dir).join("port");
+    // 验证端口占用标记落盘（ports/<port>，文件名 = 端口号，内容 = pid；
+    // 旧 port/pid 文件已废弃——主人裁定 2026-12-11）。
+    let port_file = Path::new(&port_dir).join(control::PORTS_DIR_NAME).join(port.to_string());
     let info_file = Path::new(&port_dir).join("info.json");
-    println!("[ok?] 端口落盘: port={} info.json={}", port_file.exists(), info_file.exists());
+    let content = std::fs::read_to_string(&port_file).unwrap_or_default();
+    println!(
+        "[ok?] 端口落盘: ports/{port}={} 内容pid={} info.json={}",
+        port_file.exists(),
+        content.trim(),
+        info_file.exists()
+    );
     assert!(port_file.exists() && info_file.exists(), "端口落盘失败");
+    // 内容 = 进程 pid（读取方 crash 残留检测依据：/proc/<pid> 存在 = 存活）。
+    assert_eq!(
+        content.trim(),
+        std::process::id().to_string(),
+        "ports/<port> 内容应为 pid: {content:?}"
+    );
+    // 旧 port/pid 文件不再写（废弃）。
+    assert!(!Path::new(&port_dir).join("port").exists(), "旧 port 文件不应再写");
+    assert!(!Path::new(&port_dir).join("pid").exists(), "旧 pid 文件不应再写");
 
     control::spawn_injection_consumer(app.clone(), queue.clone(), loc.clone());
 
@@ -258,8 +275,8 @@ fn main() {
     app.stop();
     seat.shutdown();
     // feature 开：清理 tmp 目录；feature 关（默认/release）：port_dir 是 automate
-    // 正常运行目录（/me/fakehome/automate），不删（写入的 port/pid/info.json 属
-    // 正常运行产物，删掉反而破坏其他工具发现端口）。
+    // 正常运行目录（/me/fakehome/automate），不删（写入的 ports/<port> + info.json
+    // 属正常运行产物，删掉反而破坏其他工具发现端口）。
     #[cfg(feature = "debug")]
     let _ = std::fs::remove_dir_all(&port_dir);
     let _ = std::fs::remove_dir_all(&rec_dir);

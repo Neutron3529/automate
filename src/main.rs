@@ -6,8 +6,8 @@
 //! 编排（DESIGN.md 7.1 启动时序）：
 //!   AutomateSeat::new（双路全开：proxy seat + bridge）
 //!     → seat.launch（bwrap 沙箱 spawn + transport 观测 + 绑定 ControlledApp）
-//!     → 控制平面 ready（TCP listen + 端口落盘）+ 注入消费线程
-//!     → 主循环等子进程退出（launcher signal.stop()）→ 退出回收。
+//!     → 控制平面 ready（TCP listen + 端口占用标记落盘 ports/<port>）+ 注入消费线程
+//!     → 主循环等子进程退出（launcher signal.stop()）→ 退出回收（清理端口标记 + shutdown）。
 //!
 //! smithay 嵌套 compositor 模块（state/winit/handlers/grabs/input）与旧 record.rs
 //! （M/B-K 录制）已移除；录制由 recording.rs 结构化接管（rec 指令 / --record）。
@@ -134,7 +134,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // src/seat.rs / src/control/batch.rs）。
     seat.set_focus_recorder(worker.focus_recorder());
 
-    // 控制平面 ready（TCP listen + 端口落盘）+ 注入消费线程（DESIGN.md 7.1 / 7.3）。
+    // 控制平面 ready（TCP listen + 端口占用标记落盘）+ 注入消费线程（DESIGN.md 7.1 / 7.3）。
+    // 端口占用标记：PORT_DIR/ports/<port>（文件名 = 端口号，内容 = pid；读取方
+    // 据此发现端口 + 做 crash 残留检测，见 control::write_port_files）。
     let queue = Arc::new(InjectionQueue::new());
     let loc = Arc::new(Mutex::new((0.0, 0.0)));
     let port = control::spawn_server(queue.clone(), loc.clone(), recorder, app.clone(), worker, play_stop)?;
@@ -153,8 +155,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 挂起；LoopSignal 经 internal fd 唤醒）。
     event_loop.run(None, &mut (), |_| {})?;
 
-    // 退出时回收（DESIGN.md 7.1）：kill 应用进程树（launcher 退出回收线程已 kill，
-    // 重复 ESRCH 忽略）+ seat.shutdown（关 proxy 连接 / listener / bridge / socket）。
+    // 退出时回收（DESIGN.md 7.1）：清理端口占用标记（ports/<port>，幂等）+ kill
+    // 应用进程树（launcher 退出回收线程已 kill，重复 ESRCH 忽略）+ seat.shutdown
+    // （关 proxy 连接 / listener / bridge / socket）。
+    control::remove_port_files(port);
     app.stop();
     seat.shutdown();
     info!("automate exited");

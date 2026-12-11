@@ -1,7 +1,8 @@
 //! 控制平面：TCP 服务 + clicker DSL + 结构化录制（rec 指令）。
 //!
 //! 协议：127.0.0.1 行文本。每行一条 clicker 指令（语法与 clicker 一致，见
-//! commands/ 目录）；响应按行写回 socket。端口写进 /me/fakehome/automate/port。
+//! commands/ 目录）；响应按行写回 socket。端口占用标记写进
+//! /me/fakehome/automate/ports/<port>（ports 文件夹，文件名 = 端口号，内容 = pid）。
 //!
 //! 指令集（clicker 原样）：
 //!   click [x y] / cr|clickright [x y] / m|move [x y]   坐标缺省 = 当前指针位置
@@ -86,9 +87,15 @@ use crate::{
     seat::ControlledApp,
 };
 
+/// 端口/信息落盘根目录（ports/<port> 端口占用标记 + info.json 运行时信息）。
 pub const PORT_FILE_DIR: &str = "/me/fakehome/automate";
 /// rec stop 无参 + launch 未指定 record_path 时的默认落盘路径（结构化 JSON）。
 pub const DEFAULT_REC_PATH: &str = "/me/fakehome/automate/recording.json";
+/// 端口占用标记文件夹名：PORT_DIR/ports/ 下以端口号命名的文件（如 ports/41419）。
+/// 文件存在 = 该端口正被 automate 占用；内容 = automate 进程 pid（读取方据此做
+/// crash 残留检测：/proc/<pid> 存在 = 存活，不存在 = crash 残留可跳过）。
+/// 旧版「port 单文件写端口号」已废弃（主人裁定 2026-12-11）。
+pub const PORTS_DIR_NAME: &str = "ports";
 
 /// 起 TCP 控制平面；返回绑定端口。每连接一个线程、独立指令表会话。
 ///
@@ -124,18 +131,41 @@ pub fn spawn_server(
     Ok(port)
 }
 
-/// 端口/pid/wayland socket 信息落盘，供外部自动化客户端发现。
-/// AUTOMATE_PORT_DIR 覆盖目录（feature gate 隔离：--features debug 时生效；
-/// 默认/release 落 PORT_FILE_DIR，见 debug.rs）。
+/// 端口/信息落盘根目录：AUTOMATE_PORT_DIR 覆盖（feature gate 隔离：--features
+/// debug 时生效；默认/release 落 PORT_FILE_DIR，见 debug.rs）。
 pub fn port_dir() -> PathBuf {
     debug::port_dir().unwrap_or_else(|| PathBuf::from(PORT_FILE_DIR))
 }
 
+/// 端口占用标记 + 运行时信息落盘，供外部自动化客户端发现（ports 文件夹存储，
+/// 主人裁定 2026-12-11：端口号存储不应写进 port 单文件）。
+///
+/// 存储布局（PORT_DIR 下）：
+/// - `ports/<port>`：端口占用标记。文件名 = 端口号（文件存在 = 该端口正被
+///   automate 占用），内容 = automate 进程 pid——读取方（rec-gui /
+///   replay-3529.sh 等）读文件名得端口号，读内容 pid 做 crash 残留检测
+///   （/proc/<pid> 存在 = 存活；不存在 = 残留，跳过）。
+/// - `info.json`：运行时信息（port/pid/build_time/wayland_display），非端口
+///   发现核心（保留：外部工具可参考 build_time/wayland_display）。
+///
+/// 旧版 port/pid 文件已废弃：ports/<port> 内容 = pid 覆盖 pid 文件功能，
+/// info.json 也含 pid 字段；remove_port_files 对称清理时顺带删掉残留的旧
+/// port/pid 文件（保持目录干净）。
+///
+/// AUTOMATE_PORT_DIR 覆盖目录（feature gate 隔离：--features debug 时生效；
+/// 默认/release 落 PORT_FILE_DIR，见 debug.rs）。
 pub fn write_port_files(port: u16) -> std::io::Result<()> {
-    let dir = port_dir();
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("port").display().to_string(), format!("{port}\n"))?;
-    std::fs::write(dir.join("pid").display().to_string(), format!("{}\n", std::process::id()))?;
+    write_port_files_in(&port_dir(), port)
+}
+
+/// write_port_files 的目录参数化实现（供单元测试注入临时目录；公开入口
+/// [write_port_files] 用 [port_dir] 默认目录）。
+fn write_port_files_in(dir: &std::path::Path, port: u16) -> std::io::Result<()> {
+    let ports_dir = dir.join(PORTS_DIR_NAME);
+    std::fs::create_dir_all(&ports_dir)?;
+    // 端口占用标记：ports/<port>（文件名 = 端口号），内容 = pid（crash 残留检测）。
+    std::fs::write(ports_dir.join(port.to_string()).display().to_string(), format!("{}\n", std::process::id()))?;
+    // info.json：运行时信息（port/pid/build_time/wayland_display；非端口发现核心）。
     std::fs::write(
         dir.join("info.json").display().to_string(),
         format!(
@@ -146,6 +176,28 @@ pub fn write_port_files(port: u16) -> std::io::Result<()> {
         ),
     )?;
     Ok(())
+}
+
+/// 对称清理：删除本进程的端口占用标记（ports/<port>）+ 残留的旧 port/pid 文件。
+///
+/// 幂等：文件不存在不报错（删除失败一律忽略——清理失败不应阻塞退出）。
+/// automate 正常退出时 ports/<port> 必须删掉；crash 残留由读取方 pid 存活
+/// 检测兜底（/proc/<pid> 不存在 = 残留，跳过）。
+///
+/// info.json 不删（运行时信息，非端口占用标记）；ports/ 文件夹保留（下次
+/// 启动还会用，空文件夹无副作用）。
+pub fn remove_port_files(port: u16) {
+    remove_port_files_in(&port_dir(), port)
+}
+
+/// remove_port_files 的目录参数化实现（供单元测试；公开入口用 [port_dir]）。
+fn remove_port_files_in(dir: &std::path::Path, port: u16) {
+    // ports/<port>：本进程的端口占用标记（存在才删）。
+    let _ = std::fs::remove_file(dir.join(PORTS_DIR_NAME).join(port.to_string()));
+    // 旧版残留清理：port/pid 文件（已废弃的旧存储，存在才删——避免旧 port
+    // 文件内容（端口号）误导仍按旧格式读取的外部程序）。
+    let _ = std::fs::remove_file(dir.join("port"));
+    let _ = std::fs::remove_file(dir.join("pid"));
 }
 
 fn handle_client(
@@ -1023,5 +1075,72 @@ mod tests {
         assert_eq!(plan.r#loop.get(), Some(1));
         assert!((plan.pacing - 0.5).abs() < f32::EPSILON);
         assert_eq!(plan.events.len(), 1);
+    }
+
+    // ------------------------------------------------------------------
+    // 端口落盘（ports 文件夹存储，主人裁定 2026-12-11：port 单文件 -> ports/<port>）
+    // ------------------------------------------------------------------
+
+    /// 独立临时目录（测试并行跑，按 tag 区分避免互踩）。
+    fn tmp_port_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("automate-port-test-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// write_port_files_in：ports/<port> 文件存在 + 内容 = pid；info.json 存在；
+    /// 旧 port/pid 文件不再写（废弃）。
+    #[test]
+    fn write_port_files_creates_ports_folder() {
+        let dir = tmp_port_dir("write");
+        write_port_files_in(&dir, 41419).unwrap();
+        // ports/<port>：文件名 = 端口号，内容 = 当前进程 pid（crash 残留检测依据）。
+        let port_file = dir.join(PORTS_DIR_NAME).join("41419");
+        assert!(port_file.exists());
+        let content = std::fs::read_to_string(&port_file).unwrap();
+        assert_eq!(content.trim(), std::process::id().to_string());
+        // info.json：运行时信息（含 port/pid/build_time/wayland_display）。
+        assert!(dir.join("info.json").exists());
+        // 旧 port/pid 文件不再写（废弃：ports/<port> 内容 = pid 覆盖 pid 文件功能）。
+        assert!(!dir.join("port").exists());
+        assert!(!dir.join("pid").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// remove_port_files_in：删 ports/<port>（幂等，重复删不报错）；顺带删旧
+    /// port/pid 残留；info.json 保留；目录不存在也不报错。
+    #[test]
+    fn remove_port_files_is_idempotent() {
+        let dir = tmp_port_dir("remove");
+        // 模拟残留：旧 port/pid 文件 + 新 ports/<port>。
+        std::fs::write(dir.join("port"), "41419\n").unwrap();
+        std::fs::write(dir.join("pid"), "123\n").unwrap();
+        write_port_files_in(&dir, 41419).unwrap();
+        remove_port_files_in(&dir, 41419);
+        assert!(!dir.join(PORTS_DIR_NAME).join("41419").exists());
+        assert!(!dir.join("port").exists());
+        assert!(!dir.join("pid").exists());
+        assert!(dir.join("info.json").exists()); // info.json 保留（非端口占用标记）
+        // 幂等：重复删不报错（文件已不存在，remove_file NotFound 忽略）。
+        remove_port_files_in(&dir, 41419);
+        // 端口文件路径不存在也幂等（不 panic 不报错）。
+        remove_port_files_in(&dir, 9999);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 多端口：两个端口文件并存；删一个只删一个（未来多 control plane 设计）。
+    #[test]
+    fn remove_port_files_supports_multiple_ports() {
+        let dir = tmp_port_dir("multi");
+        write_port_files_in(&dir, 41419).unwrap();
+        write_port_files_in(&dir, 44135).unwrap();
+        assert!(dir.join(PORTS_DIR_NAME).join("41419").exists());
+        assert!(dir.join(PORTS_DIR_NAME).join("44135").exists());
+        // 删 41419：只删 41419，44135 保留。
+        remove_port_files_in(&dir, 41419);
+        assert!(!dir.join(PORTS_DIR_NAME).join("41419").exists());
+        assert!(dir.join(PORTS_DIR_NAME).join("44135").exists());
+        remove_port_files_in(&dir, 44135);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

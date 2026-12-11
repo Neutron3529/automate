@@ -1,7 +1,7 @@
 //! rec-gui —— automate 录制图形界面（iced）。
 //!
 //! 主人中期目标「编辑录制内容的图形界面」交付物（2026-12-11）：
-//! - 连接控制平面（host/port 输入 + 端口文件发现 + 测试连接）；
+//! - 连接控制平面（host/port 输入 + 端口发现（ports 文件夹） + 测试连接）；
 //! - 发送录制命令（rec arm / mark start / mark end / stop / export）；
 //! - 编辑录制结果（加载 JSON -> 事件列表 -> 删除/interp/移动/插入/Loop/ScaleGap/
 //!   pacing/按 Mark 裁剪 -> 保存）；
@@ -86,7 +86,7 @@ enum Message {
 impl App {
     fn new() -> Self {
         let port_dir = control::DEFAULT_PORT_DIR.to_string();
-        // 启动即发现端口（端口文件存在则填入）。
+        // 启动即发现端口（ports/ 文件夹有存活端口文件则填入；旧 port 文件已废弃）。
         let port = control::discover_port(&port_dir).unwrap_or_default();
         Self {
             host: "127.0.0.1".to_string(),
@@ -564,5 +564,48 @@ mod tests {
         rec.version = rec_core::RECORDING_VERSION;
         rec.pacing = -1.0;
         assert!(!rec_core::validate(&rec).is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // 端口发现（ports 文件夹存储，主人裁定 2026-12-11：port 单文件 -> ports/<port>）
+    // ------------------------------------------------------------------
+
+    /// discover_port：读 ports/ 文件夹（文件名 = 端口号，内容 = pid）：
+    /// - 有效端口文件（内容 = 存活 pid）-> 返回端口号；
+    /// - crash 残留（pid 不存活）-> 跳过；全部无效/无文件 -> Err；
+    /// - 多端口文件 -> 返回最小端口号（升序第一个存活）。
+    #[test]
+    fn discover_port_reads_ports_folder() {
+        let dir = std::env::temp_dir().join(format!("rec-gui-port-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("ports")).unwrap();
+        let dir_str = dir.to_str().unwrap().to_string();
+
+        // 有效端口文件：内容 = 当前进程 pid（存活）。
+        std::fs::write(dir.join("ports").join("41419"), format!("{}\n", std::process::id())).unwrap();
+        assert_eq!(control::discover_port(&dir_str).unwrap(), "41419");
+
+        // crash 残留：内容 = 不存在 pid（u32::MAX 远超 pid_max，必不存活）-> 跳过；
+        // 41419 仍存活，discover 返回 41419（残留文件不反映真实占用，不返回它）。
+        std::fs::write(dir.join("ports").join("44135"), format!("{}\n", u32::MAX)).unwrap();
+        assert_eq!(control::discover_port(&dir_str).unwrap(), "41419", "残留文件应被跳过");
+
+        // 只剩残留文件（44135）：无存活端口 -> Err。
+        std::fs::remove_file(dir.join("ports").join("41419")).unwrap();
+        assert!(control::discover_port(&dir_str).is_err(), "全残留时应 Err");
+
+        // 恢复有效端口 + 多端口：升序返回最小端口号（40000 < 41419）。
+        std::fs::write(dir.join("ports").join("41419"), format!("{}\n", std::process::id())).unwrap();
+        std::fs::write(dir.join("ports").join("40000"), format!("{}\n", std::process::id())).unwrap();
+        assert_eq!(control::discover_port(&dir_str).unwrap(), "40000");
+
+        // 无效文件：内容非 pid（乱写）-> 跳过。
+        std::fs::write(dir.join("ports").join("42000"), "not-a-pid\n").unwrap();
+        assert_eq!(control::discover_port(&dir_str).unwrap(), "40000");
+
+        // 非数字文件名（其他文件）-> 跳过。
+        std::fs::write(dir.join("ports").join("readme.txt"), "x\n").unwrap();
+        assert_eq!(control::discover_port(&dir_str).unwrap(), "40000");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
