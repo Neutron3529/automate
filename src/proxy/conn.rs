@@ -704,9 +704,13 @@ fn forward_app_request(conn: &mut Conn, role: Role, iface: &'static InterfaceDef
                 } else {
                     // 分配 KWin 侧 new_id + 建对象 + 映射。
                     let kwin_id = conn.objects.alloc_upstream_id();
-                    if let Some((child_iface, version, child_role)) = child_spec {
+                    if let Some((child_iface, version, _child_role)) = child_spec {
                         conn.objects.add_upstream(kwin_id, child_iface, version);
-                        conn.track_created(child_role, kwin_id, &msg);
+                        // track_created 是 server 面（app）簿记（shm_pools/buffers/
+                        // pointer_obj/keyboard_obj/surface_ids 的 key 都是 app 面 id），
+                        // 移到下面 server 侧登记块传 app_id 调用；此处传 kwin_id 会让
+                        // 簿记 key 错位（track_request 的 attach 用 app id 查 buffers
+                        // 查不到 → capture 永远 NoShmFrame，注入 sender 错位）。
                         conn.link(*id, kwin_id);
                     }
                     out_args.push(Argument::NewId(kwin_id));
@@ -725,11 +729,17 @@ fn forward_app_request(conn: &mut Conn, role: Role, iface: &'static InterfaceDef
     let out = Message::new(upstream_sender, msg.opcode, out_args);
     conn.write_upstream(&out, &[])?;
 
-    // new_id：server 侧对象已由 app 分配（app 的 new_id），登记 + 映射。
+    // new_id：server 侧对象已由 app 分配（app 的 new_id），登记 + 映射 + 簿记。
     if has_new_id {
         if let Some(Argument::NewId(app_id)) = msg.args.iter().find(|a| matches!(a, Argument::NewId(x) if *x != NULL_ID)) {
-            if let Some((child_iface, version, _)) = child_spec {
+            if let Some((child_iface, version, child_role)) = child_spec {
                 conn.objects.add_server(*app_id, child_iface, version);
+                // track_created 登记 server 面（app）簿记：pointer_obj/keyboard_obj/
+                // surface_ids/surfaces/shm_pools/buffers 的 key 都是 app 面 id，传
+                // *app_id（对齐 forward_kwin_event 的 NewId 分支传 app_id）。之前
+                // upstream 块误传 kwin_id 导致簿记 key 错位（注入 sender 是 KWin 面
+                // id 被 app libwayland 当 unknown 丢弃、capture attach 查不到 buffer）。
+                conn.track_created(child_role, *app_id, &msg);
             }
         }
     }
