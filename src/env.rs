@@ -22,9 +22,12 @@ const GAMING_DEFAULTS: &[(&str, &str)] = &[
     ("__VK_LAYER_NV_optimus", "NVIDIA_only"),
     ("__GLX_VENDOR_LIBRARY_NAME", "nvidia"),
     // proton/wine + DXVK 调优（gaming 同款清单）。
-    // PROTON_ENABLE_WAYLAND 移除（主人裁定 2026-12-10）：proton 的 Wayland 路对
-    // Windows 游戏（PvZ 等）会崩溃（黑屏 + 连接 ~10s 死）；X11/bridge 路正常。
-    // 不注入让 proton 默认走 X11/bridge（bridge Xwayland rootful 2560x1600）。
+    // PROTON_ENABLE_WAYLAND=1（主人裁定 2026-12-11 加回）：让 proton/wine 走
+    // Wayland 路（不依赖 Xwayland bridge）。1667166（12-10）曾移除——当时是
+    // 旧架构（wayland-backend），proton wayland 路对 PvZ 崩溃（黑屏+连接 ~10s
+    // 死）；自写重写（8f3819c+）后新架构重新启用，配合屏蔽 x11 走纯 wayland 路
+    // （避免 Xwayland bridge 全屏黑屏 + X11 路录制/注入缺失）。
+    ("PROTON_ENABLE_WAYLAND", "1"),
     ("WINEDLLOVERRIDES", "winhttp,version=n,b"),
     ("DXVK_FRAME_RATE", "60"),
     ("PROTON_ENABLE_NVAPI", "1"),
