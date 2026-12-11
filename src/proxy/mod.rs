@@ -18,6 +18,9 @@ mod probe;
 /// 引用 KeyCombo/ModMask/TapSink/TappedEvent/ProxyError 等类型。
 pub mod types;
 
+/// x11 feature gate（主人指令 2026-12-11）：X11Bridge/relay 支持独立编译单元，
+/// 关 feature 时不编译（wayland-only）。标注未完成，开发跟 rootless 一起。
+#[cfg(feature = "x11")]
 pub mod x11_bridge;
 
 pub use conn::AppConn;
@@ -28,6 +31,7 @@ pub use types::{
     AppId, CapturedFrame, KeyCombo, ModMask, ProxyError, Result, SurfaceId, TapSink,
     TappedEvent, Transport,
 };
+#[cfg(feature = "x11")]
 pub use x11_bridge::{x_query_screen_info, X11Bridge, XScreenInfo};
 
 use std::os::fd::{AsFd, AsRawFd};

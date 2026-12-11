@@ -6,9 +6,29 @@ edition = "2024"
 # feature gate（见 DESIGN.md 8.9）：debug feature 默认关（release 二进制不含
 # debug env 读取代码），`cargo build --features debug` / `cargo test --features
 # debug` 时开启（debug/test 场景）。
+#
+# x11 feature（主人指令 2026-12-11）：x11/xwayland 支持独立成 feature gate。
+# **标注未完成**：rootless -wm client 坑未解（DESIGN.md 8.10）+ relay 认证
+# Xconnect auth 格式待解（DESIGN.md 8.11）；开发目标跟 rootless 放在一起做
+# （TODO.md 远期目标）。默认开（保持 bridge Xwayland 双路全开工作路径）；
+# `--no-default-features` 关 x11 跑 wayland-only（X11Bridge/relay/x11 bridge
+# smoke 不编译，seat/detect 的 X11 行为跳过）。
 [features]
-default = []
+default = ["x11"]
 debug = []
+x11 = []
+
+# x11 工具 bin 随 x11 feature 编译（关 feature 时不编译）。x11_proto.rs 是
+# x11_relay.rs 的模块（mod 引用），不单独声明 bin。
+[[bin]]
+name = "x11_relay"
+path = "src/bin/x11_relay.rs"
+required-features = ["x11"]
+
+[[bin]]
+name = "x11_bridge_smoke"
+path = "src/bin/x11_bridge_smoke.rs"
+required-features = ["x11"]
 
 [workspace]
 members = ["test-client", "crates/rec-core", "crates/rec-gui"]

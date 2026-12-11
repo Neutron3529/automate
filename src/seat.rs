@@ -43,12 +43,13 @@ use crate::{
     detect::{self, ObservedTransport},
     launcher,
     proxy::{
-        probe_upstream_output, AppConn, AppId, CapturedFrame, KeyCombo, ModMask, ProxyError,
-        ProxySeat, Result, SeatConfig as ProxySeatConfig, TapSink, TappedEvent, Transport,
-        X11Bridge,
+        AppConn, AppId, CapturedFrame, KeyCombo, ModMask, ProxyError, ProxySeat, Result,
+        SeatConfig as ProxySeatConfig, TapSink, TappedEvent, Transport,
     },
     recording::{Recorder, RecCommand},
 };
+#[cfg(feature = "x11")]
+use crate::proxy::{probe_upstream_output, X11Bridge};
 
 /// 指针按钮码（Linux input 事件码，如 BTN_LEFT = 0x110）。
 /// DESIGN.md 3.6 的 `PointerButton` 用 u32 input 码实现（proxy 注入 API 同款）。
@@ -265,7 +266,12 @@ pub struct AutomateSeat {
     proxy: ProxySeat,
     /// X11 bridge（双路全开启动即建；bridge spawn 失败降级仅 Wayland 路 = None）。
     /// Mutex：cleanup_unused_route / shutdown 要可变访问（launch(&self) 内部可变性）。
+    /// x11 feature 关时字段保留（类型 Option<()>，访问处 cfg gate 跳过）保持
+    /// 结构体布局稳定（wayland-only）。
+    #[cfg(feature = "x11")]
     bridge: Mutex<Option<X11Bridge>>,
+    #[cfg(not(feature = "x11"))]
+    bridge: Mutex<Option<()>>,
     /// 已启动应用（app_id -> ControlledApp；shutdown 时逐个 stop 清理）。
     apps: Mutex<HashMap<AppId, ControlledApp>>,
     /// 主循环信号（透传给 launcher::spawn_target）。
@@ -284,6 +290,7 @@ impl AutomateSeat {
         info!("proxy seat started: {} -> {}", proxy.socket_name(), proxy.socket_path().display());
 
         // bridge（双路全开：启动即建；方案 B socket 见 DESIGN.md 8.8）。
+        #[cfg(feature = "x11")]
         let socket_dir = cfg
             .bridge_socket_dir
             .unwrap_or_else(|| PathBuf::from(consts::X11_SOCKET_DIR));
@@ -293,7 +300,9 @@ impl AutomateSeat {
         // 过低。启动前探测 upstream compositor 输出：物理分辨率（-geometry）+
         // 本机 DPI（-dpi，96 * 缩放比例）。探测失败 fallback 640x480/96（与
         // Xwayland 缺省一致，行为不回退）。
+        #[cfg(feature = "x11")]
         let upstream_socket = proxy.upstream_socket_path();
+        #[cfg(feature = "x11")]
         let (geom, dpi) = match probe_upstream_output(&upstream_socket) {
             Ok(info) => {
                 info!("bridge geometry/dpi probed: {}x{} @ {}dpi", info.phys_width, info.phys_height, info.dpi);
@@ -304,6 +313,7 @@ impl AutomateSeat {
                 ((640, 480), 96)
             }
         };
+        #[cfg(feature = "x11")]
         let bridge = match X11Bridge::spawn(&proxy, &socket_dir, geom, dpi) {
             Ok(b) => {
                 info!("x11 bridge spawned: display={} pid={}", b.display(), b.pid());
@@ -314,9 +324,12 @@ impl AutomateSeat {
                 None
             }
         };
+        #[cfg(not(feature = "x11"))]
+        let bridge: Option<()> = None;
 
         // 等 bridge Xwayland 连入 proxy seat（登记 AppConn）：让 launch 的「spawn 前
         // 快照」包含 bridge 连接，差分干净（不会把 bridge 连接误当目标应用的新增连接）。
+        #[cfg(feature = "x11")]
         if let Some(b) = &bridge {
             wait_for_bridge_conn(&proxy, b.pid(), Duration::from_secs(3));
         }
@@ -351,6 +364,7 @@ impl AutomateSeat {
 
         // xdisplay：bridge 在则用其 display 号；bridge 缺失（降级）传 0
         // （DISPLAY=:0 直连真实 X，X11 路失效，符合 DESIGN.md 5 降级语义）。
+        #[cfg(feature = "x11")]
         let xdisplay = self
             .bridge
             .lock()
@@ -358,6 +372,8 @@ impl AutomateSeat {
             .as_ref()
             .map(|b| b.display_number())
             .unwrap_or(0);
+        #[cfg(not(feature = "x11"))]
+        let xdisplay = 0;
         let bwrap_pid = launcher::spawn_target(
             &args,
             self.loop_signal.clone(),
@@ -376,6 +392,7 @@ impl AutomateSeat {
 
         // ⑤ cleanup_unused_route（不对称清理：Wayland kill bridge / X11 保留 /
         // Both+Unknown 保留双路）。
+        #[cfg(feature = "x11")]
         detect::cleanup_unused_route(observed, &mut self.bridge.lock().unwrap());
 
         // ⑥ 绑定 AppConn → ControlledApp。
@@ -432,24 +449,33 @@ impl AutomateSeat {
     /// bridge 缺失（降级仅 Wayland 路）时跳过观测（observe_transport 需要 &X11Bridge），
     /// 返回 Unknown（绑定阶段保守处理）。
     fn observe_transport_threaded(&self, bwrap_pid: u32) -> ObservedTransport {
-        let guard = self.bridge.lock().unwrap();
-        match &*guard {
-            Some(bridge) => {
-                let proxy = &self.proxy;
-                let delay = self.recheck_delay;
-                // scoped thread：借用 self.proxy / bridge（guard 解引用）的引用，
-                // launch 期间 self 活着，引用安全；join 等观测完成（transport 确定）。
-                std::thread::scope(|s| {
-                    let h = s.spawn(move || {
-                        detect::observe_transport(bwrap_pid, proxy, bridge, delay)
-                    });
-                    h.join().unwrap_or(ObservedTransport::Unknown)
-                })
+        #[cfg(feature = "x11")]
+        {
+            let guard = self.bridge.lock().unwrap();
+            match &*guard {
+                Some(bridge) => {
+                    let proxy = &self.proxy;
+                    let delay = self.recheck_delay;
+                    // scoped thread：借用 self.proxy / bridge（guard 解引用）的引用，
+                    // launch 期间 self 活着，引用安全；join 等观测完成（transport 确定）。
+                    std::thread::scope(|s| {
+                        let h = s.spawn(move || {
+                            detect::observe_transport(bwrap_pid, proxy, bridge, delay)
+                        });
+                        h.join().unwrap_or(ObservedTransport::Unknown)
+                    })
+                }
+                None => {
+                    warn!("observe_transport: bridge absent, skip (wayland-only degraded)");
+                    ObservedTransport::Unknown
+                }
             }
-            None => {
-                warn!("observe_transport: bridge absent, skip (wayland-only degraded)");
-                ObservedTransport::Unknown
-            }
+        }
+        #[cfg(not(feature = "x11"))]
+        {
+            let _ = bwrap_pid;
+            warn!("observe_transport: x11 feature off, skip (wayland-only)");
+            ObservedTransport::Unknown
         }
     }
 
@@ -472,7 +498,9 @@ impl AutomateSeat {
                 return Ok(conn);
             }
         }
-        // X11 路（或 Unknown 保守）：绑 bridge 的 AppConn。
+        // X11 路（或 Unknown 保守）：绑 bridge 的 AppConn。x11 feature 关时跳过
+        // （wayland-only 无 X11 路，Unknown 无新增直连直接 ConnectionClosed）。
+        #[cfg(feature = "x11")]
         if matches!(observed, ObservedTransport::X11 | ObservedTransport::Unknown) {
             let bridge_pid = self.bridge.lock().unwrap().as_ref().map(|b| b.pid());
             if let Some(bpid) = bridge_pid {
@@ -501,6 +529,7 @@ impl AutomateSeat {
             }
         }
         // kill bridge（如果还在；X11Bridge Drop 幂等，kill 后残留文件清理）。
+        #[cfg(feature = "x11")]
         if let Some(mut b) = self.bridge.lock().unwrap().take() {
             b.kill();
         }
@@ -518,6 +547,7 @@ impl AutomateSeat {
 ///
 /// X11Bridge::spawn 返回时 Xwayland 可能刚启动还没连入 proxy socket（异步）；等它
 /// 登记后再让 launch 做「spawn 前快照」，避免 bridge 连接混进目标应用的新增连接差分。
+#[cfg(feature = "x11")]
 fn wait_for_bridge_conn(proxy: &ProxySeat, bridge_pid: u32, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {

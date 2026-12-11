@@ -31,6 +31,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+// x11_proto 是模块（src/x11_proto.rs，移出 src/bin/ 避免 Cargo 自动发现当 bin）。
+#[path = "../x11_proto.rs"]
 mod x11_proto;
 use x11_proto::{event_len, get_image_reply_payload, parse_reply, parse_request, GET_IMAGE_REQUEST};
 

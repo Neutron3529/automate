@@ -29,6 +29,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+// x11 feature gate（主人指令 2026-12-11）：X11 路检测（bridge fd socket 对比）
+// 关 feature 时不编译（wayland-only 不做 transport 观测）。
+#[cfg(feature = "x11")]
 use crate::proxy::{ProxySeat, X11Bridge};
 
 /// 观测到的 transport（DESIGN.md 3.9）。
@@ -63,6 +66,7 @@ pub const DEFAULT_RECHECK_DELAY: Duration = Duration::from_secs(5);
 /// 应在 launch 编排的独立线程跑（内部轮询 + 延迟再确认，不卡主线程）。
 /// bwrap_pid = launcher::spawn_target 返回的 bwrap 主进程 pid（非真身）；
 /// recheck_delay = 延迟再确认间隔（首次命中后等这么久再查一遍是否双路混用）。
+#[cfg(feature = "x11")]
 pub fn observe_transport(
     bwrap_pid: u32,
     proxy: &ProxySeat,
@@ -169,6 +173,7 @@ pub fn observe_transport(
 /// - X11 → 保留 bridge + proxy（应用的 X11 路依赖它们，关不得；本就无额外
 ///   浪费）；
 /// - Both / Unknown → 保留双路（保守，不误杀）。
+#[cfg(feature = "x11")]
 pub fn cleanup_unused_route(observed: ObservedTransport, bridge: &mut Option<X11Bridge>) {
     match observed {
         ObservedTransport::Wayland => {
@@ -190,6 +195,7 @@ pub fn cleanup_unused_route(observed: ObservedTransport, bridge: &mut Option<X11
 
 /// 递归收集进程树：/proc/<pid>/task/<pid>/children（内核接口，列出直接子进程
 /// pid，空格分隔）。root_pid 自身也算入。进程已退出 / children 不存在时跳过。
+#[cfg(feature = "x11")]
 fn collect_process_tree(root_pid: u32) -> HashSet<u32> {
     let mut tree = HashSet::new();
     let mut stack = vec![root_pid];
@@ -214,6 +220,7 @@ fn collect_process_tree(root_pid: u32) -> HashSet<u32> {
 /// 格式：`Num RefCount Protocol Flags Type St Inode Path`（实测空格分隔，
 /// Path 可能为空 = 连接 socket；abstract socket 以 @ 开头，DESIGN.md 3.9）。
 /// inode 第 7 列（1-based）、Path 第 8 列；header 行（"Num ..."）跳过。
+#[cfg(feature = "x11")]
 fn parse_proc_net_unix() -> HashMap<u64, (u8, Option<String>)> {
     let mut map = HashMap::new();
     let Ok(content) = std::fs::read_to_string("/proc/net/unix") else {
@@ -238,6 +245,7 @@ fn parse_proc_net_unix() -> HashMap<u64, (u8, Option<String>)> {
 }
 
 /// 某进程 fd 中的 socket inode 集合（readlink `socket:[inode]`）。
+#[cfg(feature = "x11")]
 fn socket_inodes_of(pid: u32) -> HashSet<u64> {
     let mut inodes = HashSet::new();
     let fd_dir = format!("/proc/{pid}/fd");
@@ -255,6 +263,7 @@ fn socket_inodes_of(pid: u32) -> HashSet<u64> {
 }
 
 /// 解析 readlink 目标 "socket:[inode]" 得 inode。
+#[cfg(feature = "x11")]
 fn parse_socket_inode(target: &Path) -> Option<u64> {
     let s = target.to_str()?;
     let rest = s.strip_prefix("socket:[")?;
@@ -268,7 +277,12 @@ fn parse_socket_inode(target: &Path) -> Option<u64> {
 /// listener 的 Path（St=03 + Path=socket 实体路径）；客户端 connected 端无
 /// Path（St=03）。设计文档 3.9 的「无 Path」结论适用于客户端侧；bridge 侧
 /// 观测取「St=03 且（无 Path 或 Path == bridge socket 路径）」双条件兼容。
-fn bridge_accepts_x11_client(bridge_pid: u32, baseline: &HashSet<u64>, socket_path: &Path) -> bool {
+#[cfg(feature = "x11")]
+fn bridge_accepts_x11_client(
+    bridge_pid: u32,
+    baseline: &HashSet<u64>,
+    socket_path: &Path,
+) -> bool {
     let unix = parse_proc_net_unix();
     let current = socket_inodes_of(bridge_pid);
     for inode in current.difference(baseline) {
@@ -296,6 +310,7 @@ fn bridge_accepts_x11_client(bridge_pid: u32, baseline: &HashSet<u64>, socket_pa
 /// 误判风险：目标进程树的进程持有非 X11/Wayland 的 connected socket（如 app
 /// 自身 IPC socket）且 Wayland 路未命中时，会误判为 X11 路。smoke/常见场景
 /// （app 只有 X11 或 Wayland 连接之一）不受影响。
+#[cfg(feature = "x11")]
 fn process_tree_has_connected_socket(tree: &HashSet<u32>) -> bool {
     let unix = parse_proc_net_unix();
     for pid in tree {

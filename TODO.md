@@ -3,9 +3,10 @@
 > 主人裁定 2026-12-10：后续任务由其他 agent 接手；本文件记录未完成目标防止遗忘。
 > 踩坑记录见 [PITFALLS.md](PITFALLS.md)；诊断工具已移 `tools` branch（本体 master 不含）。
 
-## 中期目标（优先）
-- [ ] **编辑录制内容的图形界面**：recording.rs 录制内容的编辑 UI（时间线/轨道编辑、mark/片段调整、导出）。
-  - 现状：recording.rs 有结构化录制/回放（rec/ arm/mark/stop/export/replay 指令、控制平面 DSL）；control_smoke 覆盖回放语义。GUI 编辑器未做。
+## 中期目标（主人指令 2026-12-11 优先清单）
+- [ ] **1. 修复对 wayland 的支持，允许执行 wayland 应用**（最高优先）：es2gears_wayland 直连 proxy seat EGLUT 失败（forward loop dead round 28/47）；[req] 序列 dmabuf_v1 op2/op0 + feedback_v1 op0 + wp_presentation op0 多轮重试；假设 = proxy 的 wayland-protocols 0.32 接口定义与 KWin 6.8.3 版本事件序错位（feedback 事件 op 码与 xml 表对不上）；fd 保活修复已做（1564fcd）但根因仍在。详见 DESIGN.md 8.12。
+- [ ] **2. 完善录制回放 gui**：rec-gui crate（iced 0.14）已有连接控制平面/rec 命令/编辑录制/重放全功能 + 截图验证；扩展编辑录制内容 UI（时间线/轨道编辑、mark/片段调整、导出）。wayland 支持修好 + PROTON_ENABLE_WAYLAND 加回后测试回放系统和 gui。
+- [ ] **3. 增加 x11 支持**：feature gate 化已完成（2026-12-11：Cargo.toml `x11` feature 默认开 + proxy/x11_bridge.rs mod gate + seat/detect 行为 gate + bin required-features + x11_proto.rs 移出 src/bin/）；**标注未完成**，开发目标跟 rootless 放在一起做（见远期目标）。
 
 ## FPS / 性能
 - [x] **解除 vsync 限制查真实帧率（调研完成，实测待主人环境）**：
@@ -15,6 +16,7 @@
   - 现状：rootful glxgears ~282 vs KWin 对照 ~299（均 vsync 限制）；真实帧率待主人环境实测（若关 vsync 可行再做开/不开 automate 对比）。
 
 ## 远期目标（主人裁定暂不做，中期优先）
+- [ ] **x11 支持开发（跟 rootless 一起）**：bridge Xwayland rootless -wm client 坑未解 + relay 认证 Xconnect auth 格式待解；x11 feature gate 已独立（Cargo.toml），开发完成前默认开但标注未完成。
 - [ ] **X11 relay 方案落地**（主人想法，2026-12-11 原型验证，见 DESIGN.md 8.11）：automate 不启动 Xwayland、只转发 X11 协议到外部 Xwayland。原型 `src/bin/x11_relay.rs` 转发机制验证工作（abstract socket 监听 + 握手 MITM + 字节透明代理），但 KWin Xwayland 认证拒绝 relay 授权字段（reason "Authorization required..."），窗口显示验证被阻塞。X 协议解析器 `src/bin/x11_proto.rs` 已写（请求/响应/事件/错误头 + GetImage opcode 73 + capture 像素，6 单测过），relay 集成 capture 截图（PPM/raw），认证解决后可验证。落地前需：① 解决认证（XAUTHORITY 格式破解 / 主人提供 cookie / 无认证 Xwayland 外部提供）② capture 端到端验证。Wayland 路现状已天然延迟转发（程序连入才连 upstream），无需改。
 - [ ] **rootless -wm client 方案**：bridge Xwayland rootless 模式 WM 深挖。2026-12-11 源码级调研（Xwayland 24.1.15）：WM 识别 = root 上 SubstructureRedirect mask 的 client（`wm_client_id`，xwl_change_window_attributes）；`wm_client_id` 无清除逻辑（WM 断开残留）；坑未 100% 定位（strace 被 Yama 挡）。修复方向：WM client 保持连接 + 完整 WM 事件循环（处理 MapRequest）/ 上游报 issue / 试新版本。详见 DESIGN.md 8.10 调研补充。
   - 现状替代：rootful（-geometry 物理 + -dpi + -fullscreen + 放置 WM client），工作正常。
