@@ -125,8 +125,8 @@ impl AutoDevice {
             rec,
             stop,
             app,
-            interval: 50,
-            half_interval: Duration::from_millis(25),
+            interval: 100,
+            half_interval: Duration::from_millis(50),
             capslock: open_capslock(),
             prev_loc: (0.0, 0.0),
         }
@@ -182,9 +182,13 @@ impl AutoDevice {
     }
 
     pub fn click_key(&mut self, code: u32) {
+        // press 持续 half_interval，release 持续 half_interval（给游戏处理时间）。
+        // 主人反馈 PvZ/wine 输入太快没响应：press/release 各留 half_interval 时长，
+        // 保证游戏检测到 press 和 release 事件（type 连续多键时尤其需要）。
         self.queue.push(Injection::Key { code, pressed: true });
         std::thread::sleep(self.half_interval);
         self.queue.push(Injection::Key { code, pressed: false });
+        std::thread::sleep(self.half_interval);
     }
 }
 
