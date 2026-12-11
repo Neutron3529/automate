@@ -833,6 +833,8 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 
 **EGLUT 根因进展（2026-12-11 续）**：proxy debug [ev] 序列显示 feedback 事件 op 码与 wayland-protocols xml 事件表**对不上**（xml：op0=format/op1=modifier/op2=created/op3=failed/op4=done/op5=format_table/op6=main_device/op7-10=tranche_*；日志 op1 带 fd + u18032、op2 arr8、op4 arr8、op5 arr236、op6 u0、op3 done 语义错位）。es2gears 的 [req] 模式 = 反复 `get_default_feedback(op2 new_id)` → `feedback op0`（destroy/重试）多轮后放弃 = EGL dmabuf 初始化读 feedback 事件失败重试。根因假设：proxy 对 feedback 事件（带 fd 的 tranche/format 数组）的转发语义错（op 码/数组/fd 映射），待对照 xml arg 表 + wayland-backend 接口定义深挖。
 
+**根因假设链补充（2026-12-11 续 2）**：conn.rs:902 proxy advertise global 版本 = `min(KWin_adv, iface_ver)`，bind 协商版本 = advertised。Wayland 版本裁剪语义下被跳过的事件（since > 协商版本）字节流里**不出现**（不占位），proxy 按 0.32 全序解析 KWin 字节流时把后续事件字节错位解析成前序事件 → opcode/args 错 → 转发给 es2gears 错 → 重试失败。验证方向：打印 proxy advertise/bind 协商版本 vs KWin advertise 版本；修复方向：版本协商对齐（advertise 版本 = bind 协商版本）或者 feedback 等复杂事件字节透明转发。
+
 ---
 
 ## 9. 待确认项（实施中落实）
