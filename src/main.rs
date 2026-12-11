@@ -126,10 +126,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let play_stop = Arc::new(AtomicBool::new(false));
     let worker = control::batch::spawn_batch_worker(app.clone(), play_stop.clone());
 
-    // 聚焦 rec 命令接线（rec 架构重构阶段 3）：转发线程识别 focus/unfocus 聚焦
-    // 事件 -> WorkerFocusRecorder -> batch worker（回放期间保持窗口聚焦，不放入
-    // 录制 json；见 src/proxy/focus.rs / src/control/batch.rs）。
-    app.conn().set_focus_recorder(worker.focus_recorder());
+    // 聚焦 rec 命令接线（rec 架构重构阶段 4：多 app 支持）：转发线程识别
+    // focus/unfocus 聚焦事件 -> WorkerFocusRecorder -> batch worker（回放期间
+    // 保持窗口聚焦，不放入录制 json）。经 seat.set_focus_recorder 接线到
+    // ProxySeat：launch 已存在 app + 后续新连接（目标程序自建连接不经 launch
+    // 也接线）全部覆盖，多 app 共享同一 rec 命令通道（见 src/proxy/mod.rs /
+    // src/seat.rs / src/control/batch.rs）。
+    seat.set_focus_recorder(worker.focus_recorder());
 
     // 控制平面 ready（TCP listen + 端口落盘）+ 注入消费线程（DESIGN.md 7.1 / 7.3）。
     let queue = Arc::new(InjectionQueue::new());

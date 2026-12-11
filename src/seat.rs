@@ -43,7 +43,7 @@ use crate::{
     launcher,
     proxy::{
         AppConn, AppId, CapturedFrame, KeyCombo, ModMask, ProxyError, ProxySeat, Result,
-        SeatConfig as ProxySeatConfig, TapSink, TappedEvent, Transport,
+        SeatConfig as ProxySeatConfig, TapSink, TappedEvent, Transport, focus::FocusRecorder,
     },
     recording::{Recorder, RecCommand},
 };
@@ -562,6 +562,18 @@ impl AutomateSeat {
     /// proxy seat 句柄（集成层扩展访问：connected_apps/app 等）。
     pub fn proxy(&self) -> &ProxySeat {
         &self.proxy
+    }
+
+    /// 聚焦 rec 命令钩子接线（阶段 4：多 app 支持）。
+    ///
+    /// 转发 [ProxySeat::set_focus_recorder]：保存 + 接线所有已登记连接
+    /// （launch 的 app）+ 后续新连接自动接线（listener accept 创建 AppConn
+    /// 后，见 proxy/mod.rs listener_loop）——目标程序自建连接不经 launch 也
+    /// 覆盖。main.rs 在 spawn_batch_worker 后调用：worker.focus_recorder()
+    /// 共享同一 [FocusRecorder] 实例（多 app 共用一个 rec 命令通道），回放
+    /// 期间保持所有 app 的窗口聚焦（阶段 3 语义，见 control/batch.rs ④.5）。
+    pub fn set_focus_recorder(&self, recorder: Arc<dyn FocusRecorder>) {
+        self.proxy.set_focus_recorder(recorder);
     }
 }
 

@@ -48,6 +48,18 @@
 //!   rec 命令 -> batch worker，不放入录制 json）；回放期间 worker 保持
 //!   窗口聚焦（unfocus 恢复聚焦，游戏后台不暂停）。
 
+//! rec 架构重构阶段 4（rec replay 搬进 worker + 多 app focus_recorder 接线）：
+//! - `rec replay <path> [speed]`：**统一回放路径**——parse_recording -> 转
+//!   BatchPlan（loop=1 单轮；speed 映射 pacing 间隔倍率）-> submit 到指令处理
+//!   子线程（[batch::BatchWorkerHandle::submit_play]，与 play 同一
+//!   WorkerJob::Play 路径）：循环展开/按时间序调度/input gate/回放期间聚焦
+//!   保持（④.5）/stop 保护全复用；TCP client 线程只解析 + 提交，非阻塞
+//!   立即响应（异步语义，与 play 统一——旧同步路径 replay 阻塞 TCP 线程
+//!   回放，回放期间窗口失活无法干预聚焦，阶段 3 遗留问题）；
+//! - 多 app focus_recorder 接线：ProxySeat 对每条连接接线 WorkerFocusRecorder
+//!   （launch 已存在 app + 后续新连接，见 proxy/mod.rs / seat.rs），不再只
+//!   接线 launch 返回的单个 app。
+
 pub mod device;
 pub mod batch;
 
@@ -55,7 +67,7 @@ use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -70,7 +82,7 @@ use tracing::{info, warn};
 use crate::{
     debug,
     proxy::{KeyCombo, ModMask, focus::FocusFilterPolicy},
-    recording::{self, Recorder, RecCommand},
+    recording::{self, BatchPlan, LoopCount, Recorder, RecCommand, Recording},
     seat::ControlledApp,
 };
 
@@ -414,6 +426,11 @@ impl Session {
 
 /// rec 指令（结构化录制；DESIGN.md 3.11，接 recording::RecCommand）。
 ///
+/// 阶段 4：`replay` 子指令统一回放路径——parse_recording -> 转 BatchPlan
+/// （loop=1 单轮 + speed 缩放 pacing）-> submit 到指令处理子线程
+/// （[batch::BatchWorkerHandle::submit_play]），复用 play 的调度/聚焦保持/
+/// stop 保护（见 [parse_rec_replay_args] / [rec_to_batch_plan]）。
+///
 /// 子指令：arm / mark start / mark end / stop [path] / replay <path> [speed] / export。
 fn run_rec(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
     match rest.first().copied() {
@@ -453,32 +470,35 @@ fn run_rec(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
                 Err(e) => vec![format!("err rec save: {e}")],
             }
         }
-        // 回放：parse_recording -> replay（ReplayTarget = AppConn；内部处理
-        // 循环展开/ScaleGap/Motion interp/input gate，DESIGN.md 7.5）。
-        // speed 可选（>1 加速：pacing /= speed）。
-        Some("replay") => match rest.get(1) {
-            None => vec!["err rec replay needs <path> [speed]".to_string()],
-            Some(p) => {
-                let speed = rest
-                    .get(2)
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(1.0)
-                    .max(0.01);
-                match recording::parse_recording(Path::new(p)) {
-                    Err(e) => vec![format!("err rec replay: {e}")],
-                    Ok(mut rec) => {
-                        let n = rec.events.len();
-                        rec.pacing /= speed;
-                        device.stop.store(false, Ordering::SeqCst);
-                        // replay 阻塞按时间序注入（TCP client 线程独立，不卡其他 client）。
-                        // conn() 返回 &Arc<AppConn>，as_ref() 取 &AppConn（ReplayTarget impl 在 AppConn 上）。
-                        match recording::replay(&rec, device.app.conn().as_ref()) {
-                            Ok(()) => vec![format!("replay done: {n} events")],
-                            Err(e) => vec![format!("err replay: {e}")],
-                        }
+        // 回放（rec 架构重构阶段 4：统一回放路径）：parse_recording -> 转
+        // BatchPlan（loop=1 单轮；speed 映射 pacing 间隔倍率）-> submit 到
+        // 指令处理子线程（WorkerJob::Play）。循环展开/按时间序调度/input
+        // gate/**回放期间聚焦保持（④.5）**/stop 保护全复用 play 路径；TCP
+        // client 线程只解析 + 提交，非阻塞立即响应（异步语义，与 play 统一）。
+        // 旧路径（recording::replay 同步回放，TCP 线程阻塞按时间序注入）保留
+        // 于 rec-core（record_smoke 等独立验证用），控制平面不再调用——同步
+        // 回放无法做聚焦保持（回放期间窗口失活无法干预，阶段 3 遗留问题）。
+        // speed 可选（>1 加速：pacing /= speed；解析失败回退 1.0）。
+        Some("replay") => match parse_rec_replay_args(rest) {
+            Err(e) => vec![e],
+            Ok(args) => match recording::parse_recording(&args.path) {
+                Err(e) => vec![format!("err rec replay: {e}")],
+                Ok(mut rec) => {
+                    let n = rec.events.len();
+                    // 转 BatchPlan（speed 缩放 pacing）后提交 worker：
+                    // submit_play 内部清 play_stop（stop 只停旧 job，不影响
+                    // 新提交回放）；device.stop（clicker 循环标志）不在此重置
+                    // ——与 play 命令语义一致（回放与 clicker 循环解耦）。
+                    let plan = rec_to_batch_plan(&mut rec, args.speed);
+                    let pacing = plan.pacing;
+                    match device.worker.submit_play(plan) {
+                        Ok(()) => vec![format!(
+                            "replay submitted: {n} events, pacing={pacing} (async; stop to cancel)"
+                        )],
+                        Err(e) => vec![format!("err replay submit: {e}")],
                     }
                 }
-            }
+            },
         },
         // 结构化导出（单行紧凑 JSON；主人裁定④留接口供日后图形界面）。
         Some("export") => {
@@ -491,6 +511,54 @@ fn run_rec(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
                 .to_string(),
         ],
     }
+}
+
+// ---------------------------------------------------------------- rec replay 参数解析 + 转换（阶段 4，纯逻辑供单元测试）
+
+/// rec replay 参数（[parse_rec_replay_args] 输出；run_rec 执行用）。
+#[derive(Debug, Clone, PartialEq)]
+struct RecReplayArgs {
+    /// 录制文件路径（recording json）。
+    path: PathBuf,
+    /// 回放速度倍率（>1 加速；pacing /= speed，见 [rec_to_batch_plan]）。
+    speed: f32,
+}
+
+/// rec replay 参数解析（纯逻辑，供单元测试；错误消息 = 用户可见响应行）。
+///
+/// 语法：`rec replay <path> [speed]`（rest 含子命令 "replay" 本身，
+/// [parse_focus_command] 同款约定）：
+/// - 缺路径 -> 报错（path 必选）；
+/// - speed 缺省/解析失败 -> 1.0（不报错，与旧实现一致：坏参数回退默认而非拒绝）；
+/// - speed 下限 0.01（防 0/负数除零——pacing /= speed）。
+fn parse_rec_replay_args(rest: &[&str]) -> Result<RecReplayArgs, String> {
+    match rest.get(1).copied() {
+        None => Err("err rec replay needs <path> [speed]".to_string()),
+        Some(p) => {
+            let speed = rest
+                .get(2)
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(1.0)
+                .max(0.01);
+            Ok(RecReplayArgs {
+                path: PathBuf::from(p),
+                speed,
+            })
+        }
+    }
+}
+
+/// Recording -> BatchPlan 转换（rec replay 统一回放路径的核心，纯逻辑供单元测试）。
+///
+/// - loop = 1（[LoopCount::times(1)]）：rec replay 单轮回放（录一次放一次；
+///   批量循环由 play 命令的 loop 字段表达，rec replay 不承担）；
+/// - pacing 按 speed 缩放：`rec.pacing /= speed`（speed>1 加速 -> 间隔倍率
+///   变小 -> 回放变快，与旧同步路径语义一致）；
+/// - events 原样（[BatchPlan::from_recording] 克隆；循环展开/ScaleGap/Motion
+///   interp 由 worker 的 [crate::recording::expand] 在子线程做，与 play 一致）。
+fn rec_to_batch_plan(rec: &mut Recording, speed: f32) -> BatchPlan {
+    rec.pacing /= speed;
+    BatchPlan::from_recording(rec, LoopCount::times(1))
 }
 
 /// play 指令：批量指令 JSON（BatchPlan）-> 指令处理子线程异步回放（阶段 2）。
@@ -888,5 +956,72 @@ mod tests {
         assert!(err.contains("unknown focus subcommand"));
         let err = parse_focus_command(&[]).unwrap_err();
         assert!(err.contains("focus needs"));
+    }
+
+    // ------------------------------------------------------------------
+    // 阶段 4：rec replay 参数解析 + Recording -> BatchPlan 转换
+    // ------------------------------------------------------------------
+
+    /// parse_rec_replay_args：路径必选；speed 缺省 1.0、可解析、下限 0.01、
+    /// 坏值回退 1.0（与旧实现一致：坏 speed 不报错回退默认）。
+    #[test]
+    fn parse_rec_replay_args_path_and_speed() {
+        // 缺路径报错。
+        let err = parse_rec_replay_args(&["replay"]).unwrap_err();
+        assert!(err.contains("rec replay needs"));
+        // 缺 speed：回退 1.0。
+        let a = parse_rec_replay_args(&["replay", "rec.json"]).unwrap();
+        assert_eq!(a.path, PathBuf::from("rec.json"));
+        assert!((a.speed - 1.0).abs() < f32::EPSILON);
+        // speed 解析。
+        let a = parse_rec_replay_args(&["replay", "rec.json", "2.5"]).unwrap();
+        assert!((a.speed - 2.5).abs() < f32::EPSILON);
+        // speed 下限：0 / 负数 -> 0.01（防 pacing /= speed 除零）。
+        let a = parse_rec_replay_args(&["replay", "rec.json", "0"]).unwrap();
+        assert!((a.speed - 0.01).abs() < f32::EPSILON);
+        let a = parse_rec_replay_args(&["replay", "rec.json", "-3"]).unwrap();
+        assert!((a.speed - 0.01).abs() < f32::EPSILON);
+        // speed 坏值（非数字）：回退 1.0。
+        let a = parse_rec_replay_args(&["replay", "rec.json", "xx"]).unwrap();
+        assert!((a.speed - 1.0).abs() < f32::EPSILON);
+    }
+
+    /// rec_to_batch_plan：loop=1 单轮；pacing 按 speed 缩放（speed>1 加速 =
+    /// 间隔倍率变小）；events 原样克隆（原 rec 未被消费）。
+    #[test]
+    fn rec_to_batch_plan_conversion() {
+        let mut rec = Recording {
+            version: crate::recording::RECORDING_VERSION,
+            events: vec![
+                crate::recording::RecordEvent::Motion { x: 1.0, y: 2.0, ts_ms: 0, interp: false },
+                crate::recording::RecordEvent::Button { btn: 0x110, pressed: true, ts_ms: 100 },
+            ],
+            pacing: 2.0,
+        };
+        // speed=1：pacing 不变。
+        let plan = rec_to_batch_plan(&mut rec, 1.0);
+        assert_eq!(plan.r#loop.get(), Some(1));
+        assert!((plan.pacing - 2.0).abs() < f32::EPSILON);
+        assert_eq!(plan.events.len(), 2);
+        // speed=2：pacing /= 2（加速，间隔倍率减半）。
+        let plan = rec_to_batch_plan(&mut rec, 2.0);
+        assert!((plan.pacing - 1.0).abs() < f32::EPSILON);
+        // speed=4：pacing 再 /= 4。
+        let plan = rec_to_batch_plan(&mut rec, 4.0);
+        assert!((plan.pacing - 0.25).abs() < f32::EPSILON);
+        // events 克隆（plan 与原 rec 独立）。
+        assert_eq!(plan.events, rec.events);
+    }
+
+    /// rec replay JSON round-trip：Recording JSON -> parse（serde 等价路径）->
+    /// rec_to_batch_plan（loop=1 + pacing 缩放）。
+    #[test]
+    fn rec_replay_json_to_plan() {
+        let json = r#"{"version":1,"events":[{"Motion":{"x":1.0,"y":2.0,"ts_ms":0,"interp":false}}],"pacing":1.0}"#;
+        let mut rec: Recording = serde_json::from_str(json).unwrap();
+        let plan = rec_to_batch_plan(&mut rec, 2.0);
+        assert_eq!(plan.r#loop.get(), Some(1));
+        assert!((plan.pacing - 0.5).abs() < f32::EPSILON);
+        assert_eq!(plan.events.len(), 1);
     }
 }

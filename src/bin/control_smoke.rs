@@ -13,6 +13,7 @@
 //!    goto/pop 的响应格式；坐标语义 surface-local，DESIGN.md 6）；
 //! 5. rec 指令验证（recording::RecCommand）：arm（Arming 态）/ mark（指令接通）/
 //!    stop（save JSON，阶段 2 起保存子线程化）/ export（紧凑 JSON）/ replay（构造 Recording 注入 test-client）。
+//!    阶段 4：replay 统一回放路径（parse_recording -> BatchPlan -> worker 异步回放）。
 //! 6. play 指令验证（rec 架构重构阶段 2）：批量指令 JSON 提交（子线程异步回放）
 //!    + stop 停回放（无限循环保护路径）。
 //!
@@ -207,7 +208,9 @@ fn main() {
     println!("[ok] rec export（紧凑 JSON）");
 
     // rec replay <path>：构造 Recording（Motion + Button 点击）注入 test-client。
-    // replay 走 recording::replay（ReplayTarget = AppConn；input gate + 循环展开 + interp）。
+    // 阶段 4：rec replay 统一回放路径——parse_recording -> 转 BatchPlan ->
+    // submit 到指令处理子线程（WorkerJob::Play，与 play 同一回放路径：input
+    // gate + 循环展开 + interp + 聚焦保持 + stop 保护；异步非阻塞响应）。
     let replay_path = format!("{rec_dir}/replay.json");
     std::fs::write(
         &replay_path,
@@ -220,11 +223,12 @@ fn main() {
     .expect("write replay json");
     let resp = client.send(&format!("rec replay {replay_path}"));
     println!("[rec] replay -> {resp}");
-    // replay done 响应 = parse_recording + replay -> ReplayTarget(AppConn) inject 链路成功
-    // （注入失败会报 "err replay: Inject..."；test-client 收到 CLICK 见 stdout 日志）。
-    assert!(resp.contains("replay done"), "rec replay 失败: {resp}");
-    std::thread::sleep(Duration::from_millis(300));
-    println!("[ok] rec replay（parse_recording -> replay -> ReplayTarget 注入；done 响应 = 注入链路通）");
+    // replay submitted 响应 = parse_recording + BatchPlan 转换 + submit 成功
+    // （解析失败报 "err rec replay: ..."；提交失败报 "err replay submit: ..."；
+    // 回放执行在子线程异步做，注入结果见 test-client stdout 日志）。
+    assert!(resp.contains("replay submitted"), "rec replay 失败: {resp}");
+    std::thread::sleep(Duration::from_millis(400));
+    println!("[ok] rec replay（parse_recording -> BatchPlan -> worker 异步回放；submitted 响应 = 提交链路通）");
 
     // ---- 6. play 指令验证（阶段 2：批量指令 JSON -> 子线程异步回放）----
     println!("\n== play 指令（批量指令 JSON，子线程异步回放）==");

@@ -5,6 +5,11 @@
 //! client 面）。每条 app 连接独立一个 `AppConn`（双 socket 转发器），
 //! `on_new_connection` 回调暴露对端真实 pid（SO_PEERCRED）。
 //!
+//! 聚焦 rec 命令钩子（rec 架构重构阶段 4：多 app 接线）：[ProxySeat::set_focus_recorder]
+//! 保存 + 接线所有连接（已登记连接遍历补接，listener 新建连接后自动接线，
+//! 见 listener_loop）——多 app 场景（seat 多次 launch / 目标程序自建连接）
+//! 全部覆盖，回放期间保持所有 app 的窗口聚焦（见 control/batch.rs ④.5）。
+//!
 //! 复用边界：本模块只依赖自写 wire 层 + interface 表（build.rs 从宿主机 xml
 //! 生成）+ libc/thiserror（见 DESIGN.md 2），不引用 automate 专属类型。
 //! wayland-client/backend/protocols 依赖已全部移除（主人裁定 2026-12-11）。
@@ -81,6 +86,8 @@ struct SeatHandle {
     stopping: Arc<AtomicBool>,
     next_app_id: Arc<AtomicU64>,
     policy: InterfacePolicy,
+    /// 聚焦 rec 命令钩子（阶段 4：新连接自动接线；Inner 共享 Arc clone）。
+    focus_recorder: Arc<Mutex<Option<Arc<dyn focus::FocusRecorder>>>>,
 }
 
 impl Default for SeatConfig {
@@ -119,6 +126,14 @@ struct Inner {
     next_app_id: Arc<AtomicU64>,
     /// 接口策略（每条连接 setup 时注入）。
     policy: InterfacePolicy,
+    /// 聚焦 rec 命令钩子（阶段 4：多 app 接线）。
+    ///
+    /// 保存 + 接线所有连接：[ProxySeat::set_focus_recorder] 接线已登记连接；
+    /// listener 新建连接（AppConn 创建成功）后自动接线（见 listener_loop）。
+    /// 多 app 场景（seat 多次 launch / 目标程序自建连接）全部覆盖。
+    /// [focus::FocusRecorder] trait 在 proxy::focus（模块内类型），不破坏
+    /// ProxySeat 复用边界（不引用 automate 专属类型）。
+    focus_recorder: Arc<Mutex<Option<Arc<dyn focus::FocusRecorder>>>>,
 }
 
 impl ProxySeat {
@@ -201,6 +216,7 @@ impl ProxySeat {
                 accept_thread: Mutex::new(None),
                 next_app_id: Arc::new(AtomicU64::new(1)),
                 policy: cfg.interface_policy,
+                focus_recorder: Arc::new(Mutex::new(None)),
             }),
         };
         seat.spawn_accept_loop(listener);
@@ -259,6 +275,31 @@ impl ProxySeat {
         self.inner.callbacks.lock().unwrap().push(cb);
     }
 
+    /// 设聚焦 rec 命令钩子（阶段 4：多 app 接线；main.rs 接线
+    /// [crate::control::batch::WorkerFocusRecorder] 用）。
+    ///
+    /// 保存 + 接线所有已登记连接；后续新连接（listener accept 创建 AppConn
+    /// 后）自动接线（见 listener_loop）。多 app 场景（seat 多次 launch /
+    /// 目标程序自建连接不经 launch）全部覆盖——多 app 共享同一
+    /// [focus::FocusRecorder] 实例（一个 rec 命令通道），回放期间保持所有
+    /// app 的窗口聚焦（阶段 3 语义，见 control/batch.rs ④.5）。
+    ///
+    /// 接线前已存在的连接由本方法遍历补接；接线后新连接由 listener_loop
+    /// 自动接（先 push 进 apps 再读 recorder 接线；本方法先保存 recorder 再
+    /// clone apps 遍历——两种时序都覆盖，无漏接竞态，见方法内注释）。
+    pub fn set_focus_recorder(&self, recorder: Arc<dyn focus::FocusRecorder>) {
+        // 先保存 recorder（保证 listener 新建连接读到的都是最新），再遍历补接
+        // 已登记连接。顺序关键（消除漏接竞态）：listener 新建连接时先 push
+        // 进 apps 再读 recorder 接线——若 push 发生在本次 clone apps 之后，
+        // listener 读到的必是本次保存的 recorder（本次保存先于 clone 完成）；
+        // 若 push 先于 clone，本次 clone 已含该连接由遍历补接。两种时序都覆盖。
+        *self.inner.focus_recorder.lock().unwrap() = Some(recorder.clone());
+        let apps = self.inner.apps.lock().unwrap().clone();
+        for app in &apps {
+            app.set_focus_recorder(recorder.clone());
+        }
+    }
+
     /// 关闭 seat：断开所有 app 连接、停 listener、清 socket 文件。幂等。
     pub fn shutdown(&self) {
         let dbg = proxy_debug_enabled();
@@ -303,6 +344,7 @@ impl ProxySeat {
             stopping: self.inner.stopping.clone(),
             next_app_id: self.inner.next_app_id.clone(),
             policy: self.inner.policy.clone(),
+            focus_recorder: self.inner.focus_recorder.clone(),
         });
         let seat_ref = seat.clone();
         let handle = std::thread::Builder::new()
@@ -366,7 +408,15 @@ fn listener_loop(listener: &std::os::unix::net::UnixListener, seat: &SeatHandle)
                         if proxy_debug_enabled() {
                             eprintln!("automate seat: AppConn ready app_id={app_id}");
                         }
-                        seat.apps.lock().unwrap().push(Arc::new(app));
+                        let app_arc = Arc::new(app);
+                        seat.apps.lock().unwrap().push(app_arc.clone());
+                        // 阶段 4：新连接自动接线聚焦 rec 命令钩子（多 app：
+                        // 目标程序自建连接不经 seat.launch 也接线，回放期间
+                        // 保持窗口聚焦；无 recorder 未接线则跳过——接线前已
+                        // 存在的连接由 ProxySeat::set_focus_recorder 遍历补接）。
+                        if let Some(r) = seat.focus_recorder.lock().unwrap().clone() {
+                            app_arc.set_focus_recorder(r);
+                        }
                         // 触发所有 on_new_connection 回调。回调应轻量（文档约定），
                         // 持锁遍历调用：回调里不应再调 seat 方法（会死锁）。
                         let callbacks = seat.callbacks.lock().unwrap();
