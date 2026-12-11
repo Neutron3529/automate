@@ -803,6 +803,32 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 - relay 代理循环集成（`src/bin/x11_relay.rs`）：程序→上游方向按请求头 length 算整块转发 + 识别 GetImage（opcode 73）记录 capture（width/height 从请求解析）；上游→程序方向按 type（0=Reply/1=Event/2=Error）算整块转发 + capture armed 时收集 GetImage 响应像素存 PPM（depth 32 RGBA→RGB；非 32 存 raw + 警告）。
 - 验证限制：认证阻塞（上游拒绝 relay 授权字段）导致 capture 端到端验证未做成；解析器单元测试全过，集成代码编译过。认证解决后可直接验证截图。
 
+**认证格式研究结论（2026-12-11 续，源码 + 五轮实验穷举）**：
+- 源码确认（xserver os/connection.c xConnClientPrefix 注释 + os/auth.c）：server 解析 Xconnect 前缀 = byteOrder(1)+pad(1)+majorVersion(CARD16)+minorVersion(CARD16)+nbytesAuthProto(CARD16)+nbytesAuthString(CARD16) = 10 bytes（无 name-length/data-length 字段）；CheckAuthorization 匹配 protocols[0] = name_length 18 + "MIT-MAGIC-COOKIE-1"（不含 \0）。
+- 五轮实验穷举（reason 链）：12 bytes 标准格式 → name-length 误读为 nbytesAuthProto=0 → "no authorization protocol"；加 hostname → minor 误读 ≠0 → "Protocol version mismatch"；10 bytes 前缀+units → "not supported"；10 bytes+bytes 单位 → 阻塞（server 读 units×4 字节等不够）；units=18/16 填 72/64 字节 → 不阻塞但仍 "not supported"（server 传 name_length = units×4 = 72 ≠ 18）。
+- 未解：Xlib 客户端实际怎么构造让 name_length=18 匹配（Xtrans/libX11 源码 gitlab/github 均需认证拿不到；strace 被 Yama 挡）。**需要 Xtrans/Xlib 源码或抓包 Xlib 实际 Xconnect 字节**才能精确定位 relay 授权字段格式。
+- 结论：relay 认证 MITM 框架已实现（握手消费 + 上游连接 + ConnectionSetup 转发 + 字节透明代理），授权字段格式待上述源码/抓包解决。
+
+### 8.12 Wayland 原生程序验证 + PROTON Wayland 调查（2026-12-11，主人指令）
+
+**Wayland 原生 gears 验证**：
+- `es2gears_wayland` **直连 KWin（wayland-1）渲染成功**（截图三齿轮窗口显示，EGL/wgpu 软件路径可用，无需 /dev/dri）✅
+- 经 automate 包装（bwrap 沙箱 + proxy seat）**失败**：`EGLUT: failed to initialize native display` + ConnectionClosed。根因假设 = DSH 沙箱嵌套限制：automate launcher 的 bwrap `--dev-bind / /` 不递归绑定 /me/test（DSH 沙箱的独立 mount）→ bwrap 里 proxy socket（/me/test/xdg-runtime/automate-seat-*）不可达 → EGL 初始化失败。**主人环境（/me/test 是普通目录，bwrap 可达）需重测验证 automate Wayland 路对真实 Wayland 程序的支持**。
+- 同环境限制下 seat_smoke（test-client 经 automate）也失败（ConnectionClosed/NoCompositor），无法在沙箱内区分「bwrap 嵌套限制」vs「proxy 转发 bug」。
+
+**PROTON_ENABLE_WAYLAND=1 调查方向**（主人怀疑 automate Wayland 路支持有问题）：
+- proxy Wayland 路 = server backend 跑自己 registry + 双向透明转发 + 对象簿记（SObj/CObj + globals 映射）；xdg configure/toplevel/surface 透明转发不特殊处理；dmabuf create_params 簿记 + feedback 事件透明转发（前会话 agent-11 审查无 bug）。
+- 前会话症状（PROTON_ENABLE_WAYLAND=1）：黑屏 2048x1280 + 连接 ~10s 死（forward loop exit dead round 6/15/86）+ proton stderr 无日志；移除注入走 X11/bridge 已验证成功（主人重测成功）= 实用解法已落地。
+- 假设方向：① proton Wayland 路对 proxy 转发的请求序列敏感（dmabuf feedback tranche / xdg configure 时序）② 连接死根因待定位（strace 被 Yama 挡）③ 也可能 proton Wayland 路本身实验性问题（前会话结论）。
+- 调查限制：当前沙箱无法跑 proton/PvZ（无 GPU + 无 Steam 环境），深度定位需主人环境 + `AUTOMATE_PROXY_DEBUG=1` 日志（需 --features debug 构建）。
+
+**关键发现（2026-12-11 续，主人截图 bwrap 验证 + proxy seat 直连实验）**：
+- 主人宿主验证：`gaming es2gears_wayland`（bwrap 包装）**运行正常**（三齿轮窗口）= bwrap 不破坏 Wayland 程序，排除 bwrap 挂载假设。
+- 本喵 DSH 沙箱绕过 bwrap 直连 proxy seat（`proxy_seat_smoke` 起 seat + es2gears_wayland 连入）：**EGLUT 失败**（failed to initialize EGL display）= **proxy 转发对真实 EGL 应用有问题**（非 bwrap 环境限制），主人怀疑方向确认。
+- proxy debug（AUTOMATE_PROXY_DEBUG=1）[req] 序列：es2gears EGL 初始化发 `zwp_linux_dmabuf_v1 op=2/op=0` + `zwp_linux_dmabuf_feedback_v1 op=0` + `wp_presentation op=0` 多轮重复（14 条）后 `forward loop exit: dead (round 28)`。
+- 假设方向（待深度定位）：① dmabuf feedback 事件转发（tranche 数组 / fd 传递）对 EGL 应用有 bug（es2gears 期望 feedback tranche 但 proxy 转发错/缺）② dmabuf create_params（op=2）簿记/转发错 ③ wp_presentation op=0 转发错 ④ 连接死（round 28）因果待定位（es2gears 先退出 vs proxy 先死）。
+- 深度定位需：EGL wayland 初始化序列分析 + dmabuf 协议 op 语义（wayland-protocols zwp_linux_dmabuf_v1/feedback_v1 请求 op 表）+ proxy conn.rs 转发代码审查；test-client（自定义 Wayland 客户端）经 proxy 正常（前会话 seat_smoke 全绿）= bug 在 EGL/dmabuf 特有路径而非通用转发。
+
 ---
 
 ## 9. 待确认项（实施中落实）

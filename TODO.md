@@ -20,6 +20,8 @@
   - 现状替代：rootful（-geometry 物理 + -dpi + -fullscreen + 放置 WM client），工作正常。
 
 ## 已知局限 / 小问题
+- [ ] **relay 认证 Xconnect auth 格式待解**（2026-12-11）：server 语义已部分确认（10 bytes 前缀 major/minor CARD16 + auth 字段 units×4 读取 + CheckAuthorization name_length 匹配 18），但 Xlib 实际格式拿不到源码（Xtrans/libX11 gitlab/github 需认证）+ 五轮实验穷举无解。需 Xtrans/Xlib 源码或抓包 Xlib 实际 Xconnect 字节。详见 DESIGN.md 8.11。
+- [ ] **proxy Wayland 路对 EGL 应用有 bug**（2026-12-11 关键发现）：es2gears_wayland 直连 proxy seat（绕过 bwrap）EGLUT 失败 + forward loop exit dead (round 28)；[req] 序列 dmabuf_v1 op2/op0 + feedback_v1 op0 + wp_presentation op0 多轮。假设方向 dmabuf feedback 转发 / create_params 簿记 / presentation 转发。需深度定位（EGL 初始化序列 + dmabuf 协议 op 语义 + conn.rs 审查）。详见 DESIGN.md 8.12。
 - [ ] **五 smoke 回归需主人环境**（2026-12-11 确认）：DSH 会话沙箱 `/run/user/1000` 只读 + bwrap 嵌套受限 + 无 `/dev/dri`，seat/x11_bridge/control/proxy smoke 的 launch 链报 ConnectionClosed/NoCompositor（stash 对照旧版同样失败 = 环境限制非回归）。纯逻辑验证已绿：cargo test --lib 10 + record_smoke 全过 + rec-gui 3 过。cargo 缓存需 `CARGO_HOME=/me/test/.cargo-home`（/me/fakehome/.cargo 只读，已复制 995M）。
 - [ ] **WM client 只做放置**（configure+map），不做焦点/移动/最小化等完整 WM 功能（rootful Xwayland 自身管焦点）；需完整 WM 体验再扩展。
 - [ ] **xmessage 手动直跑字体问题**（Missing charsets 退出），经 automate smoke 正常（环境差异，不影响修复）。

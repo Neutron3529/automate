@@ -165,31 +165,44 @@ fn read_cookie(xauth_path: &str, display: u32) -> Option<Vec<u8>> {
 }
 
 /// 构造 relay -> KWin Xwayland 的 Xconnect 请求（little-endian，带 cookie）。
+///
+/// 根因链（2026-12-11 源码研究 os/connection.c + os/auth.c + 三轮实验）：
+/// 1. Xtrans/Xserver 解析 Xconnect 前缀用 xConnClientPrefix = byteOrder(1) +
+///    pad(1) + majorVersion(CARD16) + minorVersion(CARD16) + nbytesAuthProto(CARD16) +
+///    nbytesAuthString(CARD16) = **10 bytes**，不含 name-length/data-length 字段；
+/// 2. nbytesAuthProto / nbytesAuthString 单位是 **bytes**（不是 4-byte units）：
+///    os/auth.c protocols 表 name_length = 18（"MIT-MAGIC-COOKIE-1" 不含 \0）；
+///    auth-name 18 bytes 后 offset 10+18=28 恰 4-byte 对齐（验证 bytes 单位）；
+/// 3. auth-name **不含结尾 \0**（含 \0 则 19 bytes 破坏对齐 + name_length 19≠18）。
 fn build_xconnect(cookie: &[u8]) -> Vec<u8> {
+    // server 语义（实验推理）：读 auth-name = nbytesAuthProto*4 bytes、auth-data =
+    // nbytesAuthString*4 bytes；CheckAuthorization name_length = nbytesAuthProto 原值
+    // （os/auth.c protocols[0].name_length = 18）。故 units 设 18/16，字段填
+    // name+\0+pad 到 72 / cookie+pad 到 64。
     let auth_name = b"MIT-MAGIC-COOKIE-1\0";
-    let mut out = Vec::with_capacity(64);
+    let mut out = Vec::with_capacity(160);
     out.push(b'l'); // byte-order: little-endian
     out.push(0); // pad
-    out.push(11); // protocol-major-version
-    out.push(0); // protocol-minor-version
-    // name-length / data-length（单位 4 bytes）：空 host name / 空 data。
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    // authorization-protocol-name-length / data-length（单位 4 bytes，向上取整）。
-    out.extend_from_slice(&(((auth_name.len() + 3) / 4) as u16).to_le_bytes());
-    out.extend_from_slice(&(((cookie.len() + 3) / 4) as u16).to_le_bytes());
-    // 头 12 字节已 4-byte 对齐；name/data 空；auth-name 起于 offset 12。
+    out.extend_from_slice(&11u16.to_le_bytes()); // majorVersion CARD16
+    out.extend_from_slice(&0u16.to_le_bytes()); // minorVersion CARD16
+    out.extend_from_slice(&18u16.to_le_bytes()); // nbytesAuthProto = 18 (units)
+    out.extend_from_slice(&16u16.to_le_bytes()); // nbytesAuthString = 16 (units)
+    // auth-name 字段 = 18*4 = 72 bytes（name+\0 + pad）。
     out.extend_from_slice(auth_name);
-    while out.len() % 4 != 0 {
+    while out.len() < 10 + 72 {
         out.push(0);
     }
+    // auth-data 字段 = 16*4 = 64 bytes（cookie + pad）。
     out.extend_from_slice(cookie);
+    while out.len() < 10 + 72 + 64 {
+        out.push(0);
+    }
     out
 }
 
-/// 消费程序发来的 Xconnect 请求（按程序字节序解析长度，读掉丢弃不转发）。
+/// 消费程序发来的 Xconnect 请求（10 bytes 前缀 xConnClientPrefix，读掉丢弃不转发）。
 fn consume_xconnect(r: &mut impl Read) -> std::io::Result<()> {
-    let mut head = [0u8; 12];
+    let mut head = [0u8; 10];
     r.read_exact(&mut head)?;
     let little = head[0] == b'l';
     let rd16 = |a: usize, b: usize| -> u16 {
@@ -199,21 +212,17 @@ fn consume_xconnect(r: &mut impl Read) -> std::io::Result<()> {
             u16::from_be_bytes([head[a], head[b]])
         }
     };
-    // 调试：打印程序 Xconnect 头部字段（对比 Xlib 授权字段布局）。
+    // 调试：打印程序 Xconnect 前缀字段（10 bytes：major/minor CARD16 + auth 字段）。
     eprintln!(
-        "x11_relay: app Xconnect head: byte_order={} major={} minor={} name_len={} data_len={} auth_name_len={} auth_data_len={}",
-        head[0] as char, head[2], head[3],
-        rd16(4, 5), rd16(6, 7), rd16(8, 9), rd16(10, 11),
+        "x11_relay: app Xconnect prefix: byte_order={} major={} minor={} auth_proto_len={} auth_data_len={}",
+        head[0] as char, rd16(2, 3), rd16(4, 5), rd16(6, 7), rd16(8, 9),
     );
-    let align4 = |x: usize| (x + 3) / 4 * 4;
-    let rest = align4(rd16(4, 5) as usize * 4)
-        + align4(rd16(6, 7) as usize * 4)
-        + align4(rd16(8, 9) as usize * 4)
-        + align4(rd16(10, 11) as usize * 4);
+    // rest = auth-name（auth_proto_len units*4）+ auth-data（auth_data_len units*4）。
+    let rest = rd16(6, 7) as usize * 4 + rd16(8, 9) as usize * 4;
     let mut buf = vec![0u8; rest];
     r.read_exact(&mut buf)?;
     if !buf.is_empty() {
-        eprintln!("x11_relay: app Xconnect rest ({} bytes): {:02x?}", buf.len(), &buf[..buf.len().min(64)]);
+        eprintln!("x11_relay: app Xconnect auth rest ({} bytes): {:02x?}", buf.len(), &buf[..buf.len().min(48)]);
     }
     Ok(())
 }
@@ -222,6 +231,12 @@ fn consume_xconnect(r: &mut impl Read) -> std::io::Result<()> {
 fn relay_setup(r: &mut impl Read, w: &mut impl Write) -> std::io::Result<()> {
     let mut head = [0u8; 8];
     r.read_exact(&mut head)?;
+    // 调试：打印上游响应头 + length 解析。
+    let length = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize * 4;
+    eprintln!(
+        "x11_relay: upstream reply head: {:02x?} length_units={} total={} bytes",
+        &head[..], length / 4, length
+    );
     // X11 响应头：byte0 = type（0 = Reply，ConnectionSetup 是 Reply），byte1 = success。
     if head[0] != 0 {
         return Err(std::io::Error::new(
