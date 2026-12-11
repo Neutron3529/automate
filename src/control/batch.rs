@@ -382,7 +382,15 @@ fn worker_main(rx: Receiver<WorkerJob>, app: ControlledApp, play_stop: Arc<Atomi
         // 记录（focused_target），缺省 proxy 选最佳 surface（inject_focus
         // 的 None 语义）。检查幂等：ensure_* 已聚焦时跳过（重复注入无害）。
         if let Some(act) = &active {
-            if act.focus_locked && app.conn().focused_surface().is_none() {
+            let focused = app.conn().focused_surface();
+            if crate::proxy::proxy_debug_enabled() {
+                eprintln!(
+                    "automate control: [focus-keepalive] focus_locked={} \
+                     focused_surface={:?} target={:?}",
+                    act.focus_locked, focused, act.focused_target
+                );
+            }
+            if act.focus_locked && focused.is_none() {
                 if let Err(e) = app.conn().inject_focus(act.focused_target, true) {
                     warn!("play focus keep-alive failed: {e}");
                 }
