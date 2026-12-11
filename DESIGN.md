@@ -906,6 +906,24 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 
 ---
 
+### 8.14 关闭 x11 走纯 wayland 路 + PROTON_ENABLE_WAYLAND（主人裁定 2026-12-11）
+
+**背景**：主人反馈 automate 打开 es2gears 时会多一个全屏黑屏（之前没有）。排查定位：黑屏 = Xwayland bridge 的 root window surface（rootful + `-fullscreen` 模式，f330e3c 加回 -fullscreen 引入）；双路全开「启动即建」bridge 所以纯 wayland 应用也触发。同时发现**录制 tap 和注入只支持 wayland 路**——第二次启动 PvZ 跑在 Xwayland（transport=X11）时录制/注入全落空（type 命令游戏没反应、recording.json 空）。
+
+**主人裁定**：x11 是远期目标，先关掉走纯 wayland 路。
+
+**改动**（commit 7b4ba8f + 8167f3d）：
+1. **Cargo.toml**：`default = ["x11"]` → `default = []`（x11 默认关，需要时 `--features x11` 显式开启）。
+2. **PROTON_ENABLE_WAYLAND=1 注入**（env.rs GAMING_DEFAULTS）：让 proton/wine 走 wayland 路（不依赖 Xwayland bridge）。1667166（12-10）曾移除——当时是旧架构（wayland-backend）proton wayland 路对 PvZ 崩溃；自写重写后新架构重新启用。**需主人环境实测**确认新架构下 proton wayland 路稳定。
+3. **dead code 清理**：关 x11 后 detect.rs/seat.rs 的 import/常量加 `cfg(feature = "x11")` gate，bridge/recheck_delay 字段加 `allow(dead_code)`——0 warning。
+4. **observe_transport_threaded 的 not(x11) 分支修复**：原来立即返回 Unknown 不等待应用连接，导致 launch 的 after 快照为空、bind_app_conn 拿不到直连 → ConnectionClosed → launch 失败（es2gears wayland-only 起不来）。改为轮询等待 connected_apps 出现新连接（相对 baseline 快照）即 Wayland 命中，超时 10s 返回 Unknown。
+
+**沙箱验证**：wayland-only es2gears 正常启动到 control plane ready（observe 等待到新连接 → Wayland → app bound → ready）；不启动 Xwayland bridge（无黑屏）；cargo test --lib 21 全过；0 warning。
+
+**遗留**：proton wayland 路稳定性需主人环境实测（PvZ/wine 游戏）；录制 tap/注入的 X11 路支持是远期目标（跟 rootless 一起）。
+
+---
+
 ## 9. 待确认项（实施中落实）
 
 1. **X socket 发现机制选 A 还是 B**（8.8）：方案 A（/tmp/.X11-unix 约定路径，最简）vs 方案 B（fakehome + symlink，主人原意）。实测两者沙箱内都可达，待主人定。
