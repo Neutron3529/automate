@@ -476,7 +476,7 @@ pub(crate) fn run_forward_loop(
         // 空轮（200ms 超时无事件）不打日志，避免 debug 模式刷屏；有事件才打。
         if dbg && (pollfds[0].revents != 0 || pollfds[1].revents != 0 || pollfds[2].revents != 0) {
             eprintln!(
-                "automate proxy: poll ret={ret} app_revents={} up_revents={} notify_revents={}",
+                "automate proxy: poll app_fd={app_fd} ret={ret} app_revents={} up_revents={} notify_revents={}",
                 pollfds[0].revents, pollfds[1].revents, pollfds[2].revents
             );
         }
@@ -566,7 +566,7 @@ fn drain_app_to_upstream(conn: &mut Conn) -> Result<()> {
         }
         conn.app_read_buf.extend_from_slice(&buf[..n]);
         if super::proxy_debug_enabled() {
-            eprintln!("automate proxy: [drain-app] read {n} bytes");
+            eprintln!("automate proxy: [drain-app] app_fd={} read {n} bytes", conn.app_fd);
         }
         let mut fdq: VecDeque<OwnedFd> = fds.into();
         drain_app_messages(conn, &mut fdq)?;
@@ -621,7 +621,8 @@ fn drain_app_messages(conn: &mut Conn, fdq: &mut VecDeque<OwnedFd>) -> Result<()
 fn forward_app_request(conn: &mut Conn, role: Role, iface: &'static InterfaceDef, msg: Message) -> Result<()> {
     if super::proxy_debug_enabled() {
         eprintln!(
-            "automate proxy: [req] sender={} {} op={} args={:?}",
+            "automate proxy: [req] app_fd={} sender={} {} op={} args={:?}",
+            conn.app_fd,
             msg.sender_id,
             iface.name,
             msg.opcode,
@@ -1019,7 +1020,8 @@ fn forward_kwin_event(
 ) -> Result<()> {
     if super::proxy_debug_enabled() {
         eprintln!(
-            "automate proxy: [ev] sender={} {} op={} args={:?}",
+            "automate proxy: [ev] app_fd={} sender={} {} op={} args={:?}",
+            conn.app_fd,
             msg.sender_id,
             iface.name,
             msg.opcode,
@@ -1041,12 +1043,19 @@ fn forward_kwin_event(
     // wl_display.delete_id / error 的 object_id 是 KWin 侧 id（Uint 参数，
     // 通用 object 映射不覆盖 Uint）：显式映射成 server 侧 id 转发，否则
     // client 收到 KWin 侧 id 数值会误销毁自己同名 id 的对象（实测 es2gears
-    // 渲染卡死：delete_id 误杀 buffer/callback，动画停在第 3 帧）。映射为
-    // NULL（无孪生）时 client 收到 object_id=0，按 wayland 约定忽略，安全。
+    // 渲染卡死：delete_id 误杀 buffer/callback，动画停在第 3 帧）。
+    // delete_id 映射为 NULL（KWin 侧 id 无 server 孪生，如 proxy 自己应答
+    // get_registry 建的 KWin registry）时**跳过整条事件**：libwayland 没有
+    // 「全局 delete_id」语义，转发 delete_id(0) 会让 client 报
+    // "received delete_id for unknown id (0)"。error 的 object_id=0 是合法
+    // 全局错误（不指向特定对象），保留转发。
     let mut msg = msg;
     if iface.name == "wl_display" && matches!(msg.opcode, 0 | 1) {
         if let Some(Argument::Uint(oid)) = msg.args.first() {
             let mapped = conn.to_server(*oid);
+            if msg.opcode == 1 && mapped == NULL_ID {
+                return Ok(());
+            }
             msg.args[0] = Argument::Uint(mapped);
         }
     }

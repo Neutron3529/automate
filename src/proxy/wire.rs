@@ -369,9 +369,34 @@ unsafe fn send_with_fds(fd: RawFd, buf: &[u8], fds: &[OwnedFd]) -> io::Result<()
             msg.msg_control = cmsgbuf.as_mut_ptr().cast();
             msg.msg_controllen = cmsg_len as _;
         }
-        let n = libc::sendmsg(fd, &mut msg, libc::MSG_NOSIGNAL);
-        if n < 0 {
-            return Err(io::Error::last_os_error());
+        // 短写处理：sendmsg 可能只发送部分字节（对端接收缓冲紧张 / SCM_RIGHTS
+        // 边界 / 非阻塞 socket），循环重发剩余字节。fd 控制消息只在第一次
+        // 发送（SCM_RIGHTS 的 fd 不能重复送达），后续重发不带控制消息。
+        // 不处理短写会让消息体丢失、对端收到 length 不符的畸形消息
+        // （实测 es2gears 的 wl_callback.done 只剩 8 字节头、serial 丢失，
+        // libwayland 静默丢弃 → frame done 丢失 → 渲染卡死）。
+        let mut sent = 0usize;
+        let mut first = true;
+        while sent < buf.len() {
+            let n = libc::sendmsg(fd, &mut msg, libc::MSG_NOSIGNAL);
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "sendmsg wrote 0 bytes"));
+            }
+            sent += n as usize;
+            if first {
+                first = false;
+                msg.msg_control = std::ptr::null_mut();
+                msg.msg_controllen = 0;
+            }
+            iov.iov_base = ((iov.iov_base as usize) + n as usize) as *mut core::ffi::c_void;
+            iov.iov_len = buf.len() - sent;
         }
         Ok(())
     }

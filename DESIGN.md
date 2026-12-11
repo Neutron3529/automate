@@ -880,7 +880,7 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 
 **es2gears 验收通过（2026-12-11）**：经新 proxy 5 轮稳定（EGLUT 错误=0 / Broken pipe=0 / 转发消息数恒定 424 / 截图三齿轮 + libdecor 装饰正常）。sync 拦截实锤生效：`wl_callback.done` 带真实 serial（如 435821）而非旧实现的假 `done(0)`。验收环境：DSH 沙箱 /run/user/1000 只读 + 无 /dev/dri，用可写 XDG_RUNTIME_DIR（/me/test/.dri_round_*）+ symlink wayland-1 跑通（es2gears 软件渲染可行）；主人环境可直接 `bash /me/test/repro_wayland.sh` 复验。
 
-**验收期修复（es2gears 跑通过程中新发现并修复的 4 个坑，详见 PITFALLS.md「自写 wayland 重写」）**：
+**验收期修复（es2gears 跑通过程中新发现并修复的 9 个坑，详见 PITFALLS.md「自写 wayland 重写」）**：
 1. **Mutex 重入死锁**：run_forward_loop 的 pollfds 数组字面量里两次 `conn.lock().unwrap()`，MutexGuard 临时值生命周期延长到整个数组表达式结束 → 第二次 lock 同线程重入死锁（转发线程卡 futex，es2gears 收不到任何响应）。修复：一次 lock 取出双 fd 再构造数组。
 2. **display 对象未登记**：app/KWin 两侧 display 对象（wayland 约定 id=1）没登记进对象表 → app 第一条消息（get_registry，sender=display）被 drain 当「未知对象」整条跳过 → proxy 不广播 globals、es2gears 卡死。修复：setup 时两侧 `add_server/add_upstream(1, wl_display, 1)`。
 3. **client id 分配起点撞 display**：ObjectTable 的 next_server_id/next_upstream_id 从 1 起，proxy 给 KWin 分配 registry id=1 撞 display 约定 id → KWin 报 invalid arguments（error 消息被 handshake 解析当 registry 事件 → malformed）。修复：分配起点改 2。
@@ -888,8 +888,12 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 5. **wl_fixes.destroy_registry 拦截**：proxy 侧 registry 对象无 KWin 孪生（get_registry 由 proxy 自己应答），es2gears/mesa EGL 清理时发 destroy_registry(registry) → Object 映射为 NULL → 转发 destroy_registry(NULL) 让 KWin 断连（Broken pipe）。修复：proxy 侧消化（忽略不转发，清理语义无功能影响）。
 6. **wl_display.delete_id/error 的 object_id 显式映射**：这两个事件的 object_id 是 Uint 参数（KWin 侧 id），通用 object 映射只覆盖 Object/NewId 变体、不覆盖 Uint → 原样转发 KWin 侧 id → client 收到后误销毁自己同名 id 的对象（buffer/callback）→ **es2gears 渲染卡在第 3 帧（画面卡死，消息数恒定 424）**。修复：forward_kwin_event 对 wl_display op=0/1 显式把 args[0] 映射成 server 侧 id。
 7. **display id 双向映射（link(1,1)）**：KWin 的 wl_display 事件（delete_id/error）sender=1（display 约定 id），但 to_server(1) 无映射得 0 → client 收到 sender=0 被 libwayland 当 unknown 对象 discarded（delete_id 全丢 → client id 回收状态错乱）。修复：setup 时 `objects.link(1, 1)`（server display ↔ KWin display，两侧约定一致）。
+8. **delete_id(0) 跳过**：wl_fixes.destroy_registry 拦截后 KWin 仍会发 delete_id(kwin_cb)（KWin 自删 callback），但 proxy 在 done 后已 unlink_server 清了映射 → to_server=0 → 转发 delete_id(0) → libwayland 报 `received delete_id for unknown id (0)`（无「全局 delete_id」语义）。修复：delete_id 映射为 NULL 时跳过整条事件（error 的 object_id=0 是合法全局错误，保留）。
+9. **sendmsg 短写丢消息体**：`send_with_fds` 只检查 `n < 0` 没处理短写——proxy 的 app_fd 非阻塞、对端不读时 sendmsg 可能只发部分字节（strace 实锤：es2gears 收到 8 字节的 wl_callback.done 头、serial body 丢失 → libwayland 静默丢弃 → frame done 丢失）。修复：wire.rs 循环重发剩余字节（fd 控制消息 SCM_RIGHTS 只在第一次发送，不可重复）。
 
-**画面卡死排查（主人反馈第 3 轮截图画面卡死）**：es2gears 消息数恒定 424（直连 17878）= 渲染卡在第 3 帧。用 `WAYLAND_DEBUG=1` 跑 es2gears 经 proxy 看 client 自身视角：大量 `discarded [unknown]#0.[event 1]`（sender=0 消息被丢）→ 定位到 delete_id 的 sender/object_id 映射缺失。修复后消息数 2.1万~2.4万（渲染流畅）、discarded=0、5 轮截图三齿轮动画正常 + 桌面视频同步播放。**注：渲染期 wl_callback.done 的 serial 是 5 亿级大数，KWin 直连时同样如此（KWin 内部计数器），非污染**。
+**画面卡死排查（主人反馈第 3 轮截图画面卡死）**：es2gears 消息数恒定 424（直连 17878）= 渲染卡在第 3 帧。用 `WAYLAND_DEBUG=1` 跑 es2gears 经 proxy 看 client 自身视角：大量 `discarded [unknown]#0.[event 1]`（sender=0 消息被丢）→ 定位到 delete_id 的 sender/object_id 映射缺失（坑 6/7）。修复后 discarded=0，但**动画流畅仍不稳定**（见下方聚焦/节流卡点）。**注：渲染期 wl_callback.done 的 serial 是 5 亿级大数，KWin 直连时同样如此（KWin 内部计数器），非污染**。
+
+**聚焦/节流卡点（2026-12-11 主人裁定记 TODO，优先级 rec-gui 之后、x11 之前）**：delete_id/短写修复后 es2gears 动画流畅仍不稳定（消息数 424=卡住 / 2万+=流畅）。**根因链**：es2gears 动画依赖 frame callback → KWin 对未聚焦窗口节流 frame callback → **KWin 直连时稳定激活 es2gears 窗口（keyboard.enter 启动后 0.42 秒到达，5 次全中），经 proxy 时不稳定激活**（有时 0.21 秒到达、有时 5 秒都不到）→ 未聚焦 → 节流 → 动画卡住。主人实验：ctrl+enter（输入活动）动画恢复，停止输入又卡。**已排除**：xdg 流程完整（configure/ack_configure/set_window_geometry/commit 都正常转发）、input_gate 默认打开。**待解**：KWin 为什么经 proxy 不稳定激活窗口（focus stealing prevention / 窗口映射时序 / client pid 识别都解释不通）。**候选方案**：A. plasma 协议 `org_kde_plasma_window.set_state(active)` 主动激活（改透明语义，get_window deprecated）；B. 深挖 KWin 根源；C. 调整验收标准。详见 TODO.md 条目 2.5。
 
 **验证方法**：
 - `bash /me/test/repro_wayland.sh`（5 轮 es2gears 经 proxy_seat_smoke + 截图；成功=无 EGLUT 错误+截图三齿轮）。注意：DSH 沙箱 /run/user/1000 只读时脚本建不了 seat socket，需可写 XDG_RUNTIME_DIR + symlink wayland-1（本次验收即此法，5 轮全过）。
