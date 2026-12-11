@@ -924,6 +924,25 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 
 ---
 
+### 8.15 es2gears EGLUT 失败根因修复：server 事件 new_id 透传（2026-12-11，对比 wl-proxy）
+
+**现象**：es2gears_wayland 经 automate 的自写 proxy 报 `EGLUT: failed to create surface` 退出；直连 KWin / 经 wl-proxy 0.1.5 都正常渲染。
+
+**根因定位**（子代理对比 wl-proxy 0.1.5 + strace + WAYLAND_DEBUG 证据链）：automate 的 `forward_kwin_event` NewId 分支把 KWin 分配的 server 侧 new_id（高位 `0xff000000+`）用 `alloc_server_id` **替换**成自己分配的 id（`0x8000_0000` 起）。es2gears 的 libwayland 对替换后的「中间值」语义混乱（既非 client 分配的低位、也非 KWin 分配的高位），mesa 的 dmabuf buffer 状态机错乱 → `eglCreateWindowSurface` 收到 created 事件仍判 EGLUT 失败（strace 实锤：es2gears `recvmsg` 收到 12 字节 created 后仍写 "EGLUT: failed to create surface"）。
+
+**wl-proxy 的做法**（object.rs `set_server_id` / `set_client_id`）：server id >= `MIN_SERVER_ID=0xff000000`、client id < `0xff000000`，两个 id 空间天然分离；KWin 事件的 new_id **直接透传**给 client，不重新分配。
+
+**修复**：
+- `conn.rs` `forward_kwin_event` NewId 分支：KWin 的 server id（>= `MIN_SERVER_ID`）直接透传给 app（恒等映射 `link(id, id)`），不 `alloc_server_id` 替换。
+- `mod.rs` 新增 `MIN_SERVER_ID = 0xff000000` 常量（对齐 wl-proxy）。
+- `object.rs` `next_server_id` 起点对齐 `0xff000000`（`alloc_server_id` 仅作回退）。
+
+**验证**：es2gears 经 automate 渲染成功（spectacle 截图确认 KWin 桌面三齿轮窗口显示，1431 帧 / 286 FPS，EGLUT=0 连跑 3 次）；cargo test --lib 21 全过；0 warning。
+
+**中途误判记录**：曾怀疑 id 空间冲突（server id 从 2 起撞 client 的 sync callback#3）/ wl_display op 码错位 / dmabuf feedback op 码错位——均排除（wayland.xml 1.26 的 wl_display 无 destroy、feedback op 码与 stable xml 匹配）。真正根因是 new_id 替换破坏 id 语义。
+
+---
+
 ## 9. 待确认项（实施中落实）
 
 1. **X socket 发现机制选 A 还是 B**（8.8）：方案 A（/tmp/.X11-unix 约定路径，最简）vs 方案 B（fakehome + symlink，主人原意）。实测两者沙箱内都可达，待主人定。

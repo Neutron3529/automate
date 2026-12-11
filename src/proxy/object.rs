@@ -101,11 +101,18 @@ impl ObjectTable {
     pub fn new() -> Self {
         Self {
             server_objects: HashMap::new(),
-            // wayland 约定：新连接的 display 对象 id = 1（server 面 app 分配 /
-            // upstream 面 proxy 作为 KWin client 都用此约定）；后续 client 分配
-            // 的 new_id 从 2 起（避开 display，防 new_id 冲突——KWin 收到
-            // new_id=1 的 get_registry 会报 invalid arguments）。
-            next_server_id: 2,
+            // server 面（proxy 为 KWin 事件的 new_id 分配 app 侧 id）：
+            // P0 透传修复后（对比 wl-proxy 0.1.5），KWin 分配的 server 事件 new_id
+            // 全在 >= MIN_SERVER_ID=0xff000000 的高位段，conn.rs forward_kwin_event
+            // 直接透传给 app（不重新分配），不再走 alloc_server_id。
+            // alloc_server_id 仅作回退（KWin id < 0xff000000 时，理论不该进），
+            // 起点也对齐 0xff000000（wl-proxy 式 server id 高位段），避开 app 自己
+            // 从 1 递增分配的低位 client id 空间。
+            // 历史教训：之前用 alloc_server_id 从低位/0x8000_0000 起替换 KWin 的高位
+            // id，es2gears 的 libwayland 对替换后的「中间值」语义混乱 → mesa buffer
+            // 状态机错乱 → EGLUT 失败（strace 实锤：es2gears 收到 created 仍失败）。
+            // display 对象 id = 1 的约定不变（setup 时 add_server(1, wl_display)）。
+            next_server_id: 0xff00_0000,
             upstream_objects: HashMap::new(),
             // upstream 面同理：display id = 1（KWin 侧约定），proxy 作为 KWin
             // client 分配的 new_id 从 2 起。

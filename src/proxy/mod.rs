@@ -28,6 +28,14 @@ mod wire;
 #[cfg(feature = "x11")]
 pub mod x11_bridge;
 
+/// server 侧 id 的最小值（对齐 wl-proxy 0.1.5 object.rs 的 MIN_SERVER_ID）。
+/// KWin（compositor）分配的 server 事件 new_id 全在 >= 此值的高位段，与 client
+/// （app）自己分配的低位 id 空间天然分离（libwayland client id 从 1 递增分配低位）。
+/// proxy 转发 KWin 事件的 new_id 时直接透传（不重新分配），app 后续引用此对象
+/// 走恒等映射（link(id, id)）。之前用 alloc_server_id 替换 KWin 高位 id 会破坏
+/// es2gears 的 id 语义 → EGLUT 失败（P0 根因修复，见 conn.rs forward_kwin_event）。
+pub const MIN_SERVER_ID: u32 = 0xff00_0000;
+
 pub use conn::AppConn;
 pub use input::keycode_for_key;
 pub use interfaces::InterfacePolicy;

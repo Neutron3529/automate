@@ -1083,8 +1083,24 @@ fn forward_kwin_event(
                         .upstream_object(msg.sender_id)
                         .map(|o| o.version.min(child_iface.version))
                         .unwrap_or(child_iface.version);
-                    let app_id = conn.objects.alloc_server_id();
                     let child_role = object::role_for_interface(child_iface.name);
+                    // wl-proxy 式透传（P0 根因修复，对比 wl-proxy 0.1.5 object.rs
+                    // set_server_id：server id >= MIN_SERVER_ID=0xff000000）：KWin 分配
+                    // 的 server 侧 new_id 全在高位段（>= 0xff000000），与 app 自己分配
+                    // 的低位 client id 空间天然分离，**直接透传给 app，不重新分配**。
+                    // app 后续引用此对象时 to_upstream 走恒等映射（link(id, id)）。
+                    // 之前用 alloc_server_id（0x8000_0000 起）替换 KWin 的高位 id，
+                    // es2gears 的 libwayland 对 0x80000000 这个「中间值」语义混乱
+                    // （既非 client 分配的低位、也非 KWin 分配的高位），mesa 的 buffer
+                    // 状态机错乱 → eglCreateWindowSurface 收到 created 仍判 EGLUT 失败
+                    // （strace 实锤：es2gears recvmsg 收到 12 字节 created 后仍
+                    // "EGLUT: failed to create surface"）。
+                    let app_id = if *id >= crate::proxy::MIN_SERVER_ID {
+                        *id // 透传 KWin 的 server 侧 id（高位），恒等映射
+                    } else {
+                        // 回退：KWin server id 理论上都 >= 0xff000000，此分支不该进。
+                        conn.objects.alloc_server_id()
+                    };
                     conn.objects.add_server(app_id, child_iface, child_version);
                     conn.link(app_id, *id);
                     conn.track_created(child_role, app_id, &msg);
