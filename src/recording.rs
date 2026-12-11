@@ -26,10 +26,13 @@ use crate::proxy::{AppConn, KeyCombo, ModMask, TapSink, TappedEvent};
 // re-export：宿主引用路径 `crate::recording::*` / `automate::recording::*` 不变。
 pub use rec_core::{
     edit, keycode,
+    parse_batch_plan,
     parse_recording,
-    record::{RecCommand, Recorder, RecState},
-    replay::{replay, ReplayError, ReplayTarget},
+    record::{save_recording, RecCommand, Recorder, RecState},
+    replay::{expand, replay, PlannedEvent, ReplayError, ReplayTarget},
     types::{KeyCombo as RecKeyCombo, ModMask as RecModMask, RecordEvent, Recording, TappedEvent as RecTappedEvent, RECORDING_VERSION},
+    // 批量指令（rec 架构重构阶段 2：rec-gui -> automate 回放协议，见 rec_core::batch）。
+    batch::{BatchPlan, BatchPlanError, LoopCount},
     keycode_to_key,
     set_interp, set_loop_count, set_pacing, set_scale_gap, shift_ts, trim, validate,
     event_summary, delete_event, insert_event, move_event,

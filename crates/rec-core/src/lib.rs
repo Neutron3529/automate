@@ -5,8 +5,9 @@
 //!
 //! 内容（从 automate/src/recording.rs 抽出）：
 //! - [`types`]：Recording / RecordEvent / KeyCombo / ModMask / TappedEvent（serde JSON）
-//! - [`record`]：Recorder 状态机（Idle/Arming/Recording 起终点语义）
-//! - [`replay`]：parse_recording / replay（循环展开/ScaleGap/interp/pacing/输入闸门）
+//! - [`record`]：Recorder 状态机（Idle/Arming/Recording 起终点语义）+ save_recording
+//! - [`replay`]：parse_recording / replay / expand（循环展开/ScaleGap/interp/pacing/输入闸门）
+//! - [`batch`]：BatchPlan 批量指令（rec-gui -> automate 回放协议，loop/events/pacing）
 //! - [`edit`]：事件增删改 / 裁剪 / pacing / 校验（GUI 编辑逻辑）
 //! - [`keycode`]：evdev keycode <-> keysym 名映射
 //!
@@ -17,13 +18,15 @@ pub mod edit;
 pub mod keycode;
 pub mod record;
 pub mod replay;
+pub mod batch;
 pub mod types;
 
 pub use edit::{
     delete_event, event_summary, insert_event, move_event, set_interp, set_loop_count,
     set_pacing, set_scale_gap, shift_ts, trim, validate,
 };
+pub use batch::{parse_batch_plan, BatchPlan, BatchPlanError, LoopCount};
 pub use keycode::{keycode_to_key, modifier_bit, KEYCODE_TO_KEY};
-pub use record::{RecCommand, Recorder, RecState};
-pub use replay::{parse_recording, replay, ReplayError, ReplayTarget};
+pub use record::{save_recording, RecCommand, Recorder, RecState};
+pub use replay::{expand, parse_recording, replay, PlannedEvent, ReplayError, ReplayTarget};
 pub use types::{KeyCombo, ModMask, RecordEvent, Recording, TappedEvent, RECORDING_VERSION};

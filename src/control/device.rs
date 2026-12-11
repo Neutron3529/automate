@@ -93,7 +93,8 @@ impl InjectionQueue {
     }
 }
 
-/// clicker Device 的 automate 版：注入队列 + 位置跟踪 + CapsLock 紧急停止。
+/// clicker Device 的 automate 版：注入队列 + 位置跟踪 + CapsLock 紧急停止
+/// + 指令处理子线程句柄（rec 架构重构阶段 2：批量指令回放 / 录制保存）。
 pub struct AutoDevice {
     pub queue: Arc<InjectionQueue>,
     /// 当前指针位置（消费线程注入时更新；控制线程读它做 click 默认坐标）。
@@ -105,6 +106,12 @@ pub struct AutoDevice {
     /// 注入目标（Phase 5：ControlledApp 注入 API；rec arm/replay 直接操作它，
     /// clicker DSL 的 click/move/key 经 InjectionQueue 由消费线程 drain 后注入）。
     pub app: crate::seat::ControlledApp,
+    /// 指令处理子线程句柄（阶段 2：play 命令批量回放 / rec stop 录制保存，
+    /// 见 super::batch）。
+    pub worker: super::batch::BatchWorkerHandle,
+    /// 全局回放停止标志（stop 指令置位；worker 事件之间 + sleep 分片检查，
+    /// 无限循环保护）。
+    pub play_stop: Arc<AtomicBool>,
     pub interval: i32,
     pub half_interval: Duration,
     capslock: Option<File>,
@@ -118,6 +125,8 @@ impl AutoDevice {
         rec: Arc<Mutex<crate::recording::Recorder>>,
         stop: Arc<AtomicBool>,
         app: crate::seat::ControlledApp,
+        worker: super::batch::BatchWorkerHandle,
+        play_stop: Arc<AtomicBool>,
     ) -> Self {
         Self {
             queue,
@@ -125,6 +134,8 @@ impl AutoDevice {
             rec,
             stop,
             app,
+            worker,
+            play_stop,
             interval: 100,
             half_interval: Duration::from_millis(50),
             capslock: open_capslock(),

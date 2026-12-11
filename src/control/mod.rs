@@ -12,6 +12,9 @@
 //!   p|pop [n] / c|continue / C|CLICKER|clicker          指令表操作/执行
 //!   rec <arm|mark start|mark end|stop [path]|replay <path> [speed]|export>
 //!                                                       结构化录制（recording.rs）
+//!   play <json>                                         批量指令回放（阶段 2，
+//!                                                       子线程异步执行，见 batch.rs）
+//!   stop                                                停止 clicker 循环 + 批量回放
 //!
 //! 执行模型与 clicker 一致：clicker/continue 触发 execute 循环；CapsLock 变化
 //! 即停止（clicker_flag）；goto 跳指令表下标。
@@ -26,8 +29,17 @@
 //! - rec 指令接 recording::RecCommand（arm/mark/stop/replay/export），取代旧
 //!   M/B-K 录制（record.rs，main.rs 切 proxy 后不再使用）。
 //! - 坐标语义：surface-local（DESIGN.md 6），clicker DSL 的 (x, y) 直接注入。
+//!
+//! rec 架构重构阶段 2（指令处理子线程 + 批量指令 JSON，见 batch.rs）：
+//! - `play <json>`：批量指令（BatchPlan：version/loop/events/pacing）解析后交
+//!   指令处理子线程（automate-play）异步执行——循环展开/按时间序调度/模拟命令
+//!   注入都在子线程，TCP client 线程立即返回响应；
+//! - `stop`：除停 clicker 循环外，还置全局 play_stop 停批量回放（无限循环保护）；
+//! - `rec stop`：保存逻辑子线程化（events 快照 -> 子线程 json 序列化 + 落盘，
+//!   控制平面经 reply channel 等结果，响应语义不变）。
 
 pub mod device;
+pub mod batch;
 
 use std::{
     collections::HashMap,
@@ -41,6 +53,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use batch::BatchWorkerHandle;
 use device::{AutoDevice, Injection, InjectionQueue, parse_dur};
 use tracing::{info, warn};
 
@@ -58,11 +71,15 @@ pub const DEFAULT_REC_PATH: &str = "/me/fakehome/automate/recording.json";
 /// 起 TCP 控制平面；返回绑定端口。每连接一个线程、独立指令表会话。
 ///
 /// app：注入目标（ControlledApp；clicker DSL 注入 + rec arm/replay 直接操作）。
+/// worker/play_stop：指令处理子线程句柄 + 全局回放停止标志（阶段 2，见 batch.rs；
+/// 所有连接共享同一份——play/stop/rec stop 经它交子线程）。
 pub fn spawn_server(
     queue: Arc<InjectionQueue>,
     loc: Arc<Mutex<(f64, f64)>>,
     recorder: Arc<Mutex<Recorder>>,
     app: ControlledApp,
+    worker: BatchWorkerHandle,
+    play_stop: Arc<AtomicBool>,
 ) -> std::io::Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
@@ -73,8 +90,10 @@ pub fn spawn_server(
             let loc = loc.clone();
             let recorder = recorder.clone();
             let app = app.clone();
+            let worker = worker.clone();
+            let play_stop = play_stop.clone();
             std::thread::spawn(move || {
-                if let Err(e) = handle_client(stream, queue, loc, recorder, app) {
+                if let Err(e) = handle_client(stream, queue, loc, recorder, app, worker, play_stop) {
                     warn!("control client error: {e}");
                 }
             });
@@ -113,16 +132,18 @@ fn handle_client(
     loc: Arc<Mutex<(f64, f64)>>,
     recorder: Arc<Mutex<Recorder>>,
     app: ControlledApp,
+    worker: BatchWorkerHandle,
+    play_stop: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     let mut writer = stream.try_clone()?;
     let reader = BufReader::new(&stream);
     writeln!(writer, "automate control plane ready")?;
     writeln!(
         writer,
-        "commands: click [x y] | cr [x y] | m [x y] | k <name> | t <text> | s <dur> | i <dur> | l | label <n> <data> | g <n> <flag> | p [n] | c | C | rec arm|mark start|mark end|stop [path]|replay <path> [speed]|export | stop"
+        "commands: click [x y] | cr [x y] | m [x y] | k <name> | t <text> | s <dur> | i <dur> | l | label <n> <data> | g <n> <flag> | p [n] | c | C | rec arm|mark start|mark end|stop [path]|replay <path> [speed]|export | play <json> | stop"
     )?;
     let stop = Arc::new(AtomicBool::new(false));
-    let mut device = AutoDevice::new(queue, loc, recorder, stop, app);
+    let mut device = AutoDevice::new(queue, loc, recorder, stop, app, worker, play_stop);
     let mut session = Session::default();
     for line in reader.lines() {
         let line = match line {
@@ -334,8 +355,12 @@ impl Session {
             "C" | "CLICKER" | "clicker" => self.execute(device, true),
             // 结构化录制（recording.rs RecCommand；DESIGN.md 3.11 / 7.4 / 7.5）。
             "rec" => run_rec(device, &rest),
+            // 批量指令回放（rec 架构重构阶段 2：子线程异步执行，见 batch.rs）。
+            "play" => run_play(device, &rest),
             "stop" => {
                 device.stop.store(true, Ordering::SeqCst);
+                // 无限循环保护：同时停批量指令回放（子线程 50ms 内响应，见 batch.rs）。
+                device.worker.request_stop();
                 vec!["stop requested".to_string()]
             }
             other => vec![format!("err unknown command: {other}")],
@@ -400,6 +425,9 @@ fn run_rec(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
             _ => vec!["err rec mark needs start|end".to_string()],
         },
         // 结束录制 + 落盘 JSON（path 缺省：launch 的 record_path > DEFAULT_REC_PATH）。
+        // 保存子线程化（rec 架构重构阶段 2）：events 快照 -> 指令处理子线程做
+        // json 序列化 + 落盘（batch::BatchWorkerHandle::submit_save，reply channel
+        // 等结果）；控制平面 TCP 线程不做文件 IO，响应语义与旧同步保存一致。
         Some("stop") => {
             device.rec.lock().unwrap().apply(RecCommand::Stop);
             let path = rest
@@ -407,7 +435,8 @@ fn run_rec(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
                 .map(PathBuf::from)
                 .or_else(|| device.app.record_path())
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_REC_PATH));
-            match device.rec.lock().unwrap().save(&path) {
+            let events = device.rec.lock().unwrap().events().to_vec();
+            match device.worker.submit_save(events, path.clone()) {
                 Ok(()) => vec![format!("rec stopped, saved to {}", path.display())],
                 Err(e) => vec![format!("err rec save: {e}")],
             }
@@ -449,6 +478,42 @@ fn run_rec(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
             "err rec needs <arm|mark start|mark end|stop [path]|replay <path> [speed]|export>"
                 .to_string(),
         ],
+    }
+}
+
+/// play 指令：批量指令 JSON（BatchPlan）-> 指令处理子线程异步回放（阶段 2）。
+///
+/// 语法：`play <json>`，json 为单行紧凑 BatchPlan：
+/// `{"version":1,"loop":N,"events":[...],"pacing":1.0}`
+/// （loop：循环次数，0 = 无限循环，缺省 1 次；events：rec-gui 展开 sleep/goto 后
+/// 的事件流；pacing：间隔倍率，缺省 1.0。格式定义见 rec_core::batch）。
+///
+/// 控制平面只做**解析 + 提交**（非阻塞，立即返回响应）；循环展开 / 按时间序
+/// 调度 / 模拟命令注入全在子线程（automate-play）做——子线程 CPU 吃满或 sleep
+/// 都不阻塞 TCP client 线程与转发线程。`stop` 命令停回放（无限循环保护）。
+fn run_play(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
+    // JSON 单行协议：rest.join(" ") 还原被 split_whitespace 分词的原文
+    // （JSON 内部空格恢复；换行不支持——TCP 行协议限制，rec-gui 发紧凑单行）。
+    let json = rest.join(" ");
+    if json.trim().is_empty() {
+        return vec!["err play needs <json>".to_string()];
+    }
+    match crate::recording::parse_batch_plan(&json) {
+        Err(e) => vec![format!("err play: {e}")],
+        Ok(plan) => {
+            let n = plan.events.len();
+            let pacing = plan.pacing;
+            let loop_desc = match plan.r#loop.get() {
+                Some(k) => format!("{k}x"),
+                None => "infinite".to_string(),
+            };
+            match device.worker.submit_play(plan) {
+                Ok(()) => vec![format!(
+                    "play submitted: {n} events, loop={loop_desc}, pacing={pacing} (async; stop to cancel)"
+                )],
+                Err(e) => vec![format!("err play submit: {e}")],
+            }
+        }
     }
 }
 

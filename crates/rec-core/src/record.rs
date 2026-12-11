@@ -153,9 +153,7 @@ impl Recorder {
 
     /// 落盘 JSON（serde 序列化 Recording；文件写失败透传 io::Error）。
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let json = serde_json::to_string_pretty(&self.recording_view())
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(path, json)
+        save_recording(path, &self.events)
     }
 
     /// 结构化导出（留接口供图形界面）。
@@ -269,4 +267,20 @@ impl Default for Recorder {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// 事件流落盘 Recording JSON（version 当前 / pacing 1.0，与 [`Recorder::save`] 同格式）。
+///
+/// rec 架构重构阶段 2「rec 录制子线程化」：控制平面 rec stop 对事件流做快照后，
+/// 交给指令处理子线程（automate src/control/batch.rs 的 worker）调本函数序列化 +
+/// 落盘——json 序列化/文件 IO 不阻塞控制平面 TCP 线程。
+pub fn save_recording(path: &std::path::Path, events: &[RecordEvent]) -> std::io::Result<()> {
+    let rec = Recording {
+        version: RECORDING_VERSION,
+        events: events.to_vec(),
+        pacing: 1.0,
+    };
+    let json = serde_json::to_string_pretty(&rec)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(path, json)
 }

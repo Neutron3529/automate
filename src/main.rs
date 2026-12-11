@@ -19,7 +19,10 @@
 use std::{
     ffi::OsString,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::AtomicBool,
+        Arc, Mutex,
+    },
 };
 
 use calloop::EventLoop;
@@ -118,10 +121,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .recorder()
         .unwrap_or_else(|| Arc::new(Mutex::new(Recorder::new())));
 
+    // 指令处理子线程（rec 架构重构阶段 2：批量指令回放 + 录制保存，异步不阻塞
+    // 转发线程；play_stop 为全局回放停止标志，stop 命令置位 = 无限循环保护）。
+    let play_stop = Arc::new(AtomicBool::new(false));
+    let worker = control::batch::spawn_batch_worker(app.clone(), play_stop.clone());
+
     // 控制平面 ready（TCP listen + 端口落盘）+ 注入消费线程（DESIGN.md 7.1 / 7.3）。
     let queue = Arc::new(InjectionQueue::new());
     let loc = Arc::new(Mutex::new((0.0, 0.0)));
-    let port = control::spawn_server(queue.clone(), loc.clone(), recorder, app.clone())?;
+    let port = control::spawn_server(queue.clone(), loc.clone(), recorder, app.clone(), worker, play_stop)?;
     control::write_port_files(port)?;
     info!("control plane listening on 127.0.0.1:{port}");
     control::spawn_injection_consumer(app.clone(), queue, loc);

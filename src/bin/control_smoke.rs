@@ -12,7 +12,9 @@
 //! 4. clicker DSL parse 期指令验证（click/move/key/type/sleep/interval/location/label/
 //!    goto/pop 的响应格式；坐标语义 surface-local，DESIGN.md 6）；
 //! 5. rec 指令验证（recording::RecCommand）：arm（Arming 态）/ mark（指令接通）/
-//!    stop（save JSON）/ export（紧凑 JSON）/ replay（构造 Recording 注入 test-client）。
+//!    stop（save JSON，阶段 2 起保存子线程化）/ export（紧凑 JSON）/ replay（构造 Recording 注入 test-client）。
+//! 6. play 指令验证（rec 架构重构阶段 2）：批量指令 JSON 提交（子线程异步回放）
+//!    + stop 停回放（无限循环保护路径）。
 //!
 //! 注：clicker 的 clicker/continue 是无限循环执行（CapsLock 紧急停止，DESIGN.md
 //! 移植语义），自动化无 CapsLock，故本 bin 不触发 execute 循环；DSL 注入链路经
@@ -100,7 +102,10 @@ fn main() {
     let queue = std::sync::Arc::new(InjectionQueue::new());
     let loc = std::sync::Arc::new(std::sync::Mutex::new((0.0f64, 0.0f64)));
     let recorder = std::sync::Arc::new(std::sync::Mutex::new(Recorder::new()));
-    let port = control::spawn_server(queue.clone(), loc.clone(), recorder.clone(), app.clone())
+    // 指令处理子线程（阶段 2：批量指令回放 + 录制保存）+ 全局回放停止标志。
+    let play_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker = control::batch::spawn_batch_worker(app.clone(), play_stop.clone());
+    let port = control::spawn_server(queue.clone(), loc.clone(), recorder.clone(), app.clone(), worker, play_stop)
         .expect("spawn_server");
     control::write_port_files(port).expect("write_port_files");
     println!("[control] TCP listening on 127.0.0.1:{port}, port files -> {port_dir}");
@@ -221,6 +226,27 @@ fn main() {
     std::thread::sleep(Duration::from_millis(300));
     println!("[ok] rec replay（parse_recording -> replay -> ReplayTarget 注入；done 响应 = 注入链路通）");
 
+    // ---- 6. play 指令验证（阶段 2：批量指令 JSON -> 子线程异步回放）----
+    println!("\n== play 指令（批量指令 JSON，子线程异步回放）==");
+    // 有限循环（loop=1）：Motion + Button 点击（与 rec replay 同款事件）。
+    let play_json = r#"{"version":1,"loop":1,"events":[{"Motion":{"x":240.0,"y":160.0,"ts_ms":0,"interp":false}},{"Button":{"btn":272,"pressed":true,"ts_ms":100}},{"Button":{"btn":272,"pressed":false,"ts_ms":200}}],"pacing":1.0}"#;
+    let resp = client.send(&format!("play {play_json}"));
+    println!("[play] submit -> {resp}");
+    assert!(resp.contains("play submitted"), "play 提交失败: {resp}");
+    println!("[ok] play 提交（BatchPlan 解析 + 子线程异步回放；响应非阻塞）");
+    std::thread::sleep(Duration::from_millis(400));
+    // 无限循环保护路径：stop 停回放（play_stop 标志，子线程 50ms 内响应）。
+    let resp = client.send("stop");
+    println!("[play] stop -> {resp}");
+    assert!(resp.contains("stop requested"), "stop 失败: {resp}");
+    println!("[ok] stop（clicker 循环 + 批量回放停止，无限循环保护）");
+    // 非法 JSON / 缺参响应。
+    let resp = client.send("play");
+    assert!(resp.contains("err play needs"), "play 缺参响应错误: {resp}");
+    let resp = client.send("play {bad json}");
+    assert!(resp.contains("err play"), "play 非法 JSON 响应错误: {resp}");
+    println!("[ok] play 错误响应（缺参 / 非法 JSON）");
+
     // ---- 清理 ----
     println!("\n[clean] 控制平面 + seat 清理");
     client.close();
@@ -291,4 +317,3 @@ fn wait_for_frame(app: &automate::seat::ControlledApp) -> CapturedFrame {
         }
     }
 }
-

@@ -77,15 +77,21 @@ pub fn replay(rec: &Recording, target: &impl ReplayTarget) -> Result<(), ReplayE
 }
 
 /// 回放计划事件（原始事件 + 调整后时间，单位 ms，相对第一个事件）。
-struct PlannedEvent {
-    event: RecordEvent,
-    t_ms: f64,
+///
+/// pub 化（rec 架构重构阶段 2）：批量指令（batch::BatchPlan）的子线程回放复用
+/// 本展开结果做按时间序调度（automate src/control/batch.rs 的 PlayScheduler）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedEvent {
+    pub event: RecordEvent,
+    pub t_ms: f64,
 }
 
 /// 回放展开：循环展开 → ScaleGap 间隔调整（时间递推）→ Motion interp 插值。
 ///
 /// pacing 不在此处缩放（在注入时按事件间隔乘，见 inject_plan）。
-fn expand(events: &[RecordEvent]) -> Vec<PlannedEvent> {
+///
+/// pub 化（rec 架构重构阶段 2）：批量指令回放复用（一轮事件的展开计划）。
+pub fn expand(events: &[RecordEvent]) -> Vec<PlannedEvent> {
     let flat = loop_expand(events);
     // ScaleGap 间隔调整 + 时间递推：第一个事件 t=0；后续事件
     // t = 上一事件 t + 原始间隔 × gap_scale（ScaleGap 更新 gap_scale，替换语义）。

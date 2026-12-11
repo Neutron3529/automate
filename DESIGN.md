@@ -564,13 +564,15 @@ pub fn spawn_target(
 | 每条 AppConn 转发 | 独立转发线程 | 双 backend 消息派发 + Role 记账 + inject 队列 drain + tap 调用 |
 | 注入调用方 | 任意线程 | inject_* 入队（Mutex/channel），转发线程 drain |
 | detect 观测 | 独立线程 | observe_transport 阻塞轮询 + 延迟再确认，不卡主线程 |
-| 控制平面 | 现有 TCP 线程 | 收指令 → push Injection / 调 rec 指令 |
+| 控制平面 | 现有 TCP 线程 | 收指令 → push Injection / 调 rec 指令 / play 批量指令提交（解析即交子线程，非阻塞） |
+| 指令处理子线程 | 独立线程（automate-play） | 批量指令循环展开 / sleep / 按时间序调度 / 模拟命令注入（conn.inject_*）+ rec 录制保存（rec 架构重构阶段 2，见 src/control/batch.rs）；子线程 CPU 吃满 / sleep 不影响转发线程 |
 | 主线程 | calloop / 编排 | launch 编排、事件循环、退出回收 |
 
 **铁律**：
 - `AppConn` / `ProxySeat` 句柄线程安全（内部 Arc + Mutex/channel），可跨线程调用。
 - tap sink 在转发线程内同步调用，sink 实现应轻量（record::Recorder 内部加锁，避免阻塞转发）。
 - 注入与真实输入转发在同一转发线程内串行，避免事件交错。
+- 指令处理子线程（阶段 2）独立于转发线程：批量指令（play）的循环展开/sleep/调度都在子线程做，每个事件经 conn.inject_* 入队 Action 由转发线程 drain（模拟命令链路同 clicker DSL 注入）；无限循环（loop=0）靠全局 play_stop 标志退出（stop 命令，50ms 内响应）。
 
 ---
 
