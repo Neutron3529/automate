@@ -646,6 +646,8 @@ TCP 收 "click x y"
   → app 收到
 ```
 
+**命令执行语义（2026-12-11 修复）**：clicker DSL 原设计是「命令入队 `Session.main` + `c`/`C` 触发 execute 循环执行」（clicker 循环脚本语义）。但 rec-gui 是短连接模式（每条命令独立 TCP 连接）、Session 每连接新建，命令只入队不执行的话连接一关 Session 就 drop、命令入队即丢。**修复**：`Session::push_and_run`（push + 立即执行单条），click/cr/m/k/t/s 六个动作命令改用——GUI 单条交互语义下命令立即生效；`c`/`C` 保留 clicker 循环语义（执行整个队列）。**已知问题**：`C` 执行非空队列时 execute 无限循环 + `click_key` 内 sleep → handle_client 卡死读不了 stop（见 TODO.md 2.1）。
+
 ### 7.4 录制
 
 ```

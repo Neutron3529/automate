@@ -219,6 +219,20 @@ struct Session {
 }
 
 impl Session {
+    /// push 命令到队列 + **立即执行该命令**（GUI 单条交互语义）。
+    ///
+    /// rec-gui 短连接模式每条命令独立 TCP 连接、Session 每连接新建，命令只
+    /// push 入队不执行的话连接一关 Session 就 drop、命令入队即丢（实测 type
+    /// 命令游戏没反应）。动作命令（click/key/type/sleep 等）push 后立即执行
+    /// 单条；c/C 仍执行整个队列（clicker 循环语义保留）。
+    fn push_and_run(&mut self, device: &mut AutoDevice, cmd: Command, ok: String) -> Vec<String> {
+        self.main.push(cmd);
+        let idx = self.main.len() - 1;
+        let mut out = vec![ok];
+        out.append(&mut self.main[idx].execute(device, &mut self.states));
+        out
+    }
+
     /// 解析一行并执行；返回响应行。clicker/continue/pop/interval/location
     /// 的副作用与 clicker 一样发生在 parse 期。
     fn run_line(&mut self, device: &mut AutoDevice, line: &str) -> Vec<String> {
@@ -239,31 +253,21 @@ impl Session {
         };
         match head {
             "" | "click" => match xy() {
-                Ok((x, y)) => {
-                    self.main.push(Command::Click(x, y));
-                    vec![format!("ok click {x},{y}")]
-                }
+                Ok((x, y)) => self.push_and_run(device, Command::Click(x, y), format!("ok click {x},{y}")),
                 Err(e) => vec![format!("err {e}")],
             },
             "cr" | "clickright" => match xy() {
-                Ok((x, y)) => {
-                    self.main.push(Command::ClickRight(x, y));
-                    vec![format!("ok clickright {x},{y}")]
-                }
+                Ok((x, y)) => self.push_and_run(device, Command::ClickRight(x, y), format!("ok clickright {x},{y}")),
                 Err(e) => vec![format!("err {e}")],
             },
             "m" | "move" => match xy() {
-                Ok((x, y)) => {
-                    self.main.push(Command::Move(x, y));
-                    vec![format!("ok move {x},{y}")]
-                }
+                Ok((x, y)) => self.push_and_run(device, Command::Move(x, y), format!("ok move {x},{y}")),
                 Err(e) => vec![format!("err {e}")],
             },
             "k" | "key" => match rest.first() {
                 Some(name) => match parse_key(name) {
                     Some(code) => {
-                        self.main.push(Command::Key(code));
-                        vec![format!("ok key {name} ({code})")]
+                        self.push_and_run(device, Command::Key(code), format!("ok key {name} ({code})"))
                     }
                     None => vec![format!("err unknown key name: {name}")],
                 },
@@ -273,13 +277,11 @@ impl Session {
                 let text = rest.join(" ");
                 let codes: Vec<u32> = text.chars().filter_map(|c| parse_key(&c.to_string())).collect();
                 let n = codes.len();
-                self.main.push(Command::Type(codes));
-                vec![format!("ok type {n} chars")]
+                self.push_and_run(device, Command::Type(codes), format!("ok type {n} chars"))
             }
             "s" | "sleep" => {
                 let dur = parse_dur(rest.first().copied().unwrap_or(""), Duration::from_millis(device.interval as u64));
-                self.main.push(Command::Sleep(dur));
-                vec![format!("ok sleep {dur:?}")]
+                self.push_and_run(device, Command::Sleep(dur), format!("ok sleep {dur:?}"))
             }
             "i" | "interval" => {
                 let dur = parse_dur(rest.first().copied().unwrap_or(""), Duration::from_millis(device.interval as u64));

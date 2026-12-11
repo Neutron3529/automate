@@ -11,6 +11,10 @@
   - **es2gears 验收（2026-12-11）**：窗口显示 + 无 EGLUT/协议错误通过；sync 拦截实锤生效（`wl_callback.done` 带真实 serial 而非 0）。**但「动画流畅」受 KWin 聚焦/节流问题影响**（消息数 424=卡住 / 2万+=流畅，不稳定），记入下方新条目。验收中还修复了 7 个新发现的坑（见 DESIGN.md 8.13「验收期修复」与 PITFALLS.md）。
   - **环境备注**：DSH 会话沙箱 /run/user/1000 只读 + 无 /dev/dri，es2gears 验收用可写 XDG_RUNTIME_DIR（/me/test/.dri_round_*）+ symlink wayland-1 跑通（es2gears 软件渲染可行）；主人环境（/run/user/1000 可写 + /dev/dri）可直接 `bash /me/test/repro_wayland.sh` 复验。
 - [ ] **2. 完善录制回放 gui**：rec-gui crate（iced 0.14）已有连接控制平面/rec 命令/编辑录制/重放全功能 + 截图验证；扩展编辑录制内容 UI（时间线/轨道编辑、mark/片段调整、导出）。wayland 支持修好 + PROTON_ENABLE_WAYLAND 加回后测试回放系统和 gui。
+- [ ] **2.1 rec-gui 命令/录制问题（主人 2026-12-11 反馈，打磨中）**：
+  - **已修：type/click/key 命令游戏没反应**——根因：clicker DSL 命令只 push 入队 self.main 不执行（c/C 才 execute），而 rec-gui 短连接模式每条命令独立 TCP 连接、Session 每连接新建 → 命令入队后连接一关 Session 就 drop、命令入队即丢。**修复**：control/mod.rs 加 `push_and_run`（push + 立即执行单条），click/cr/m/k/t/s 六个动作命令改用；c/C 保留 clicker 循环语义。
+  - **待解：录制完全失败**——rec arm 后 `recorder attached to app tap` 日志正常、set_tap 注册与 emit_taps 用同一个 Conn（AppConn.inner）、opcode 正确（motion=2/button=3/key=3），但 recording.json 的 events 是空数组。疑点：**KWin 没发输入事件给 proxy**（游戏窗口未聚焦时 KWin 不路由输入；可能与条目 2.5 的 es2gears 聚焦问题同根因——KWin 经 proxy 时窗口激活/输入路由异常）。需主人开 `AUTOMATE_PROXY_DEBUG=1` 复现，看 `[ev]` 日志有没有 wl_pointer/wl_keyboard 事件到达 proxy。
+  - **待解：C 命令卡死 handle_client**——clicker execute 循环语义（表跑完从头再来，直到 CapsLock 变化/stop）+ click_key 内 sleep(half_interval) → 无限执行队列命令时 handle_client 卡在 execute（线程 S + CPU 0.0%），for line 循环读不了 stop 命令 → 死循环停不下来（除非 CapsLock）。rec-gui 用户发 C 会卡住连接。需改 execute 加最大次数/超时，或 handle_client 并发读 stop。
 - [ ] **2.5 es2gears 经 proxy 动画卡住（KWin 窗口聚焦 / frame callback 节流）**（主人裁定 2026-12-11 优先级：rec-gui 打磨之后、x11 之前）：
   - **现象**：es2gears 经 proxy 窗口能显示（三齿轮 + libdecor 装饰），但动画经常卡住（消息数 424=卡住 / 2万+=流畅，不稳定）；直连 KWin 5 轮全流畅。主人实验：按 ctrl+enter（输入活动）动画恢复正常，停止输入又卡。
   - **根因链**：es2gears 动画依赖 frame callback（frame done）→ KWin 对未聚焦窗口节流 frame callback（省电/焦点策略）→ **KWin 直连时稳定激活 es2gears 窗口（keyboard.enter 启动后 0.42 秒到达，5 次全中），经 proxy 时不稳定激活**（有时 0.21 秒到达、有时 5 秒都不到）→ 未聚焦 → 节流 → 动画卡住。
