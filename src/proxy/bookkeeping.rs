@@ -195,4 +195,10 @@ pub enum Action {
     Key { combo: KeyCombo, pressed: bool },
     Text(String),
     Scroll { dx: i32, dy: i32 },
+    /// 聚焦控制（rec 架构重构阶段 3：合成 enter/leave 修改窗口聚焦状态）。
+    ///
+    /// `surface` = app 面 surface id（None = 由 proxy 选当前最佳 surface，
+    /// 即 input.rs 的 target_surface 语义）；`focused` = true 聚焦（合成
+    /// pointer+keyboard enter）/ false 失活（合成 pointer+keyboard leave）。
+    Focus { surface: Option<u32>, focused: bool },
 }

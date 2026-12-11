@@ -126,6 +126,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let play_stop = Arc::new(AtomicBool::new(false));
     let worker = control::batch::spawn_batch_worker(app.clone(), play_stop.clone());
 
+    // 聚焦 rec 命令接线（rec 架构重构阶段 3）：转发线程识别 focus/unfocus 聚焦
+    // 事件 -> WorkerFocusRecorder -> batch worker（回放期间保持窗口聚焦，不放入
+    // 录制 json；见 src/proxy/focus.rs / src/control/batch.rs）。
+    app.conn().set_focus_recorder(worker.focus_recorder());
+
     // 控制平面 ready（TCP listen + 端口落盘）+ 注入消费线程（DESIGN.md 7.1 / 7.3）。
     let queue = Arc::new(InjectionQueue::new());
     let loc = Arc::new(Mutex::new((0.0, 0.0)));

@@ -1,4 +1,4 @@
-//! focus.rs —— 聚焦事件识别 + 状态跟踪（rec 架构重构阶段 1）。
+//! focus.rs —— 聚焦事件识别 + 状态跟踪 + 过滤/rec 命令钩子（rec 架构重构阶段 1/3）。
 //!
 //! 主人指令 2026-12-11（rec 架构重构）：automate 开指令处理子线程（兼管端口），
 //! 主线程（每条 AppConn 的转发线程）负责转发 + 过滤。其中聚焦相关需求：
@@ -7,6 +7,17 @@
 //! - **focus/unfocus 生成 rec 命令**：rec 子线程响应，但不放入录制 json
 //!   （阶段 3 实现）；
 //! - **focus 默认不过滤、unfocus 默认过滤**，可配置（阶段 3 实现）。
+//!
+//! # 阶段 3 扩展（本模块新增，主人指令 2026-12-11）
+//!
+//! - [`FocusFilterPolicy`]：过滤策略枚举（default/none/all/focus/unfocus 五种
+//!   预设 + 命令解析）；
+//! - [`PolicyFocusFilter`]：[`FocusFilter`] trait 的默认实现（原子读写策略，
+//!   跨线程安全：转发线程读判断、控制平面命令线程写修改）；
+//! - [`FocusCommand`]：聚焦 rec 命令（focus/unfocus 识别后生成，交 rec 子线程
+//!   响应；**不放入录制 json**）；
+//! - 默认策略语义：`unfocus`（pointer.leave/keyboard.leave）**默认过滤**、
+//!   `focus`（pointer.enter/keyboard.enter）**默认不过滤**（主人需求）。
 //!
 //! # 阶段 1 边界（本模块）
 //!
@@ -31,6 +42,8 @@
 //!
 //! 本模块只依赖 wire.rs 的 Argument 类型（同 crate proxy 模块内），不引用
 //! automate 集成层类型（proxy 模块可整体提取为独立 crate）。
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::object::NULL_ID;
 use super::wire::Argument;
@@ -61,7 +74,6 @@ impl FocusEventKind {
     ///
     /// 阶段 3 过滤逻辑使用（FocusFilter 默认语义：unfocus 默认过滤、focus
     /// 默认不过滤）；阶段 1 只定义接口，接线前允许 dead_code。
-    #[allow(dead_code)]
     pub fn is_focus(self) -> bool {
         matches!(self, Self::PointerEnter | Self::KeyboardEnter)
     }
@@ -70,7 +82,6 @@ impl FocusEventKind {
     ///
     /// 阶段 3 过滤默认语义：unfocus 默认过滤、focus 默认不过滤。
     /// 接线前允许 dead_code（同 is_focus）。
-    #[allow(dead_code)]
     pub fn is_unfocus(self) -> bool {
         !self.is_focus()
     }
@@ -235,7 +246,7 @@ impl FocusState {
 }
 
 // ------------------------------------------------------------------
-// 阶段 3 接线钩子接口（阶段 1 只定义，不实现逻辑）
+// 阶段 3 接线钩子接口（阶段 1 定义 trait；阶段 3 实现默认实现 + 接线）
 // ------------------------------------------------------------------
 
 /// 聚焦过滤钩子（阶段 3 接线：unfocus 默认过滤、focus 默认不过滤、可配置）。
@@ -244,11 +255,9 @@ impl FocusState {
 /// 识别处调用：Filter 拒绝的事件不转发给 app（阶段 1 已识别 + 跟踪，转发
 /// 逻辑不变，只是多一道放行判断）。
 ///
-/// 默认语义（阶段 3 参考实现）：`kind.is_unfocus()` → false（过滤）；
-/// `kind.is_focus()` → true（不过滤）。可配置覆盖（主人要求提供一条命令
-/// 修改 focus/unfocus 的过滤行为）。
-// 阶段 1 无实现（接口设计），接线前允许 dead_code。
-#[allow(dead_code)]
+/// 默认语义（阶段 3 参考实现 [`PolicyFocusFilter`]）：`kind.is_unfocus()` →
+/// false（过滤）；`kind.is_focus()` → true（不过滤）。可配置覆盖（主人要求
+/// 提供一条命令修改 focus/unfocus 的过滤行为）。
 pub trait FocusFilter: Send + Sync {
     /// 是否放行该聚焦事件给 app（true = 转发；false = 过滤）。
     fn allow(&self, ev: &FocusEvent) -> bool;
@@ -256,15 +265,185 @@ pub trait FocusFilter: Send + Sync {
 
 /// 聚焦 rec 命令钩子（阶段 3 接线：focus/unfocus 生成 rec 命令，不放入录制 json）。
 ///
-/// 阶段 1 只定义接口（不实现逻辑）。阶段 3：聚焦识别后回调（生成 rec 命令
-/// 交给 rec 子线程响应），与 TapSink（录制 tap，record.rs 捕获输入事件）
-/// 分离——rec 命令**不进** Recorder 的 events（录制 json 不记录），仅用于
-/// 回放时重现窗口聚焦状态（主人需求：回放时保持游戏聚焦）。
-// 阶段 1 无实现（接口设计），接线前允许 dead_code。
-#[allow(dead_code)]
+/// 阶段 3：聚焦识别后回调（生成 rec 命令交给 rec 子线程响应），与 TapSink
+/// （录制 tap，record.rs 捕获输入事件）分离——rec 命令**不进** Recorder 的
+/// events（录制 json 不记录），仅用于回放时重现窗口聚焦状态（主人需求：
+/// 回放时保持游戏聚焦）。实现见 control/batch.rs 的 WorkerFocusRecorder
+/// （聚焦事件 → [`FocusCommand`] → batch worker channel）。
 pub trait FocusRecorder: Send + Sync {
-    /// 聚焦事件回调（生成 rec 命令：如 SetWindowFocus { focused: bool, surface }）。
+    /// 聚焦事件回调（生成 rec 命令：[`FocusCommand`]::Focus / Unfocus）。
     fn on_focus(&self, ev: &FocusEvent);
+}
+
+// ------------------------------------------------------------------
+// 阶段 3：过滤策略 + FocusFilter 默认实现
+// ------------------------------------------------------------------
+
+/// 聚焦过滤策略（可配置；控制平面 `focus filter <policy>` 命令修改）。
+///
+/// 主人需求：默认 `unfocus` 过滤、`focus` 不过滤，并提供一条命令修改
+/// focus/unfocus 的过滤行为。策略枚举覆盖常见组合（全部预设 + 两个单边
+/// 预设），命令解析用 [`FocusFilterPolicy::parse`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusFilterPolicy {
+    /// 默认：focus（enter）不过滤、unfocus（leave）过滤。
+    #[default]
+    Default,
+    /// 全不过滤（透传所有 enter/leave）。
+    Pass,
+    /// 全过滤（enter/leave 都过滤）。
+    Block,
+    /// 只过滤 focus（enter 过滤、leave 不过滤）。
+    FocusOnly,
+    /// 只过滤 unfocus（同 Default，显式别名）。
+    UnfocusOnly,
+}
+
+impl FocusFilterPolicy {
+    /// 策略名解析（控制平面 focus filter 命令；None = 未知策略名）。
+    ///
+    /// 支持的别名（大小写不敏感）：
+    /// - `default` -> Default（默认：unfocus 过滤、focus 不过滤）；
+    /// - `none` / `pass` -> Pass（全不过滤）；
+    /// - `all` / `block` -> Block（全过滤）；
+    /// - `focus` -> FocusOnly（只过滤 focus）；
+    /// - `unfocus` -> UnfocusOnly（只过滤 unfocus，同 Default）。
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "default" => Some(Self::Default),
+            "none" | "pass" => Some(Self::Pass),
+            "all" | "block" => Some(Self::Block),
+            "focus" => Some(Self::FocusOnly),
+            "unfocus" => Some(Self::UnfocusOnly),
+            _ => None,
+        }
+    }
+
+    /// 策略名（debug 日志 / focus show 状态查询用）。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Pass => "none",
+            Self::Block => "all",
+            Self::FocusOnly => "focus",
+            Self::UnfocusOnly => "unfocus",
+        }
+    }
+
+    /// 是否过滤 focus 类事件（enter：PointerEnter / KeyboardEnter）。
+    pub fn filters_focus(self) -> bool {
+        matches!(self, Self::Block | Self::FocusOnly)
+    }
+
+    /// 是否过滤 unfocus 类事件（leave：PointerLeave / KeyboardLeave）。
+    pub fn filters_unfocus(self) -> bool {
+        matches!(self, Self::Default | Self::Block | Self::UnfocusOnly)
+    }
+}
+
+/// [`FocusFilter`] trait 的默认实现：按 [`FocusFilterPolicy`] 决定放行。
+///
+/// 原子读写（AtomicBool）：转发线程热路径读判断（allow），控制平面命令线程
+/// 写修改（set/policy），无锁跨线程安全。策略更新后 allow 立即生效（下一个
+/// 聚焦事件按新策略判断）。
+pub struct PolicyFocusFilter {
+    /// 是否过滤 focus 类事件（AtomicBool：false = 放行）。
+    filter_focus: AtomicBool,
+    /// 是否过滤 unfocus 类事件（AtomicBool：false = 放行）。
+    filter_unfocus: AtomicBool,
+}
+
+impl PolicyFocusFilter {
+    /// 按策略构造（策略预设见 [`FocusFilterPolicy`]）。
+    pub fn new(policy: FocusFilterPolicy) -> Self {
+        Self {
+            filter_focus: AtomicBool::new(policy.filters_focus()),
+            filter_unfocus: AtomicBool::new(policy.filters_unfocus()),
+        }
+    }
+
+    /// 更新策略（原子写；控制平面 focus filter 命令调用）。
+    pub fn set(&self, policy: FocusFilterPolicy) {
+        self.filter_focus.store(policy.filters_focus(), Ordering::Relaxed);
+        self.filter_unfocus.store(policy.filters_unfocus(), Ordering::Relaxed);
+    }
+
+    /// 当前策略（原子读；状态查询/日志用。两次 load 之间若有并发 set 可能
+    /// 读到混合值——策略修改是低频命令操作，可接受）。
+    pub fn policy(&self) -> FocusFilterPolicy {
+        let f = self.filter_focus.load(Ordering::Relaxed);
+        let u = self.filter_unfocus.load(Ordering::Relaxed);
+        match (f, u) {
+            (false, false) => FocusFilterPolicy::Pass,
+            (true, true) => FocusFilterPolicy::Block,
+            (true, false) => FocusFilterPolicy::FocusOnly,
+            (false, true) => FocusFilterPolicy::Default, // 同 UnfocusOnly
+        }
+    }
+}
+
+impl Default for PolicyFocusFilter {
+    /// 默认策略：unfocus 过滤、focus 不过滤（主人需求）。
+    fn default() -> Self {
+        Self::new(FocusFilterPolicy::Default)
+    }
+}
+
+impl FocusFilter for PolicyFocusFilter {
+    fn allow(&self, ev: &FocusEvent) -> bool {
+        if ev.kind.is_unfocus() {
+            // unfocus（leave）：策略决定过滤与否。
+            !self.filter_unfocus.load(Ordering::Relaxed)
+        } else {
+            // focus（enter）：策略决定过滤与否。
+            !self.filter_focus.load(Ordering::Relaxed)
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// 阶段 3：聚焦 rec 命令（focus/unfocus 识别后生成，交 rec 子线程响应）
+// ------------------------------------------------------------------
+
+/// 聚焦 rec 命令（阶段 3：focus/unfocus 识别生成；rec 子线程响应，
+/// **不放入录制 json**——录制 json 只记录输入事件，聚焦命令仅用于回放时
+/// 重现/保持窗口聚焦状态，见 control/batch.rs 的 worker 响应逻辑）。
+///
+/// `surface` = app 面（server）surface id（track_focus_event 的 to_server
+/// 映射结果；rec 子线程响应用它合成 enter/leave 注入，或记录目标聚焦
+/// surface 供回放期间恢复聚焦）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusCommand {
+    /// 聚焦/激活窗口（enter：窗口获得键盘/指针聚焦）。
+    Focus { surface: u32 },
+    /// 失活/取消聚焦（leave：窗口失去聚焦）。
+    Unfocus { surface: u32 },
+}
+
+impl FocusCommand {
+    /// 从聚焦事件生成 rec 命令（FocusRecorder 回调路径）。
+    ///
+    /// focus（enter）→ [`FocusCommand::Focus`]；unfocus（leave）→
+    /// [`FocusCommand::Unfocus`]。
+    pub fn from_focus_event(ev: &FocusEvent) -> Self {
+        if ev.kind.is_focus() {
+            Self::Focus { surface: ev.surface }
+        } else {
+            Self::Unfocus { surface: ev.surface }
+        }
+    }
+
+    /// 是否聚焦类命令（Focus）。
+    pub fn is_focus(self) -> bool {
+        matches!(self, Self::Focus { .. })
+    }
+
+    /// 目标 surface（Focus / Unfocus 都携带）。
+    pub fn surface(self) -> u32 {
+        match self {
+            Self::Focus { surface } | Self::Unfocus { surface } => surface,
+        }
+    }
 }
 
 // ------------------------------------------------------------------
@@ -456,5 +635,105 @@ mod tests {
         st.clear_surface(20);
         assert_eq!(st.pointer_focus, Some(10));
         assert_eq!(st.focused_surface, Some(10));
+    }
+
+    // ------------------------------------------------------------------
+    // 阶段 3：FocusFilterPolicy / PolicyFocusFilter / FocusCommand
+    // ------------------------------------------------------------------
+
+    /// 策略名解析：default/none/pass/all/block/focus/unfocus + 大小写不敏感。
+    #[test]
+    fn filter_policy_parse() {
+        assert_eq!(FocusFilterPolicy::parse("default"), Some(FocusFilterPolicy::Default));
+        assert_eq!(FocusFilterPolicy::parse("none"), Some(FocusFilterPolicy::Pass));
+        assert_eq!(FocusFilterPolicy::parse("pass"), Some(FocusFilterPolicy::Pass));
+        assert_eq!(FocusFilterPolicy::parse("all"), Some(FocusFilterPolicy::Block));
+        assert_eq!(FocusFilterPolicy::parse("block"), Some(FocusFilterPolicy::Block));
+        assert_eq!(FocusFilterPolicy::parse("focus"), Some(FocusFilterPolicy::FocusOnly));
+        assert_eq!(FocusFilterPolicy::parse("unfocus"), Some(FocusFilterPolicy::UnfocusOnly));
+        // 大小写不敏感。
+        assert_eq!(FocusFilterPolicy::parse("ALL"), Some(FocusFilterPolicy::Block));
+        assert_eq!(FocusFilterPolicy::parse("Default"), Some(FocusFilterPolicy::Default));
+        // 未知策略名 -> None。
+        assert_eq!(FocusFilterPolicy::parse("whatever"), None);
+        assert_eq!(FocusFilterPolicy::parse(""), None);
+    }
+
+    /// 策略名回写（name() 与 parse() 一致）。
+    #[test]
+    fn filter_policy_name_roundtrip() {
+        for policy in [
+            FocusFilterPolicy::Default,
+            FocusFilterPolicy::Pass,
+            FocusFilterPolicy::Block,
+            FocusFilterPolicy::FocusOnly,
+            FocusFilterPolicy::UnfocusOnly,
+        ] {
+            assert_eq!(FocusFilterPolicy::parse(policy.name()), Some(policy));
+        }
+    }
+
+    /// 默认策略语义（主人需求）：unfocus 过滤、focus 不过滤。
+    #[test]
+    fn default_policy_semantics() {
+        let policy = FocusFilterPolicy::default();
+        assert_eq!(policy, FocusFilterPolicy::Default);
+        assert!(!policy.filters_focus()); // focus 不过滤
+        assert!(policy.filters_unfocus()); // unfocus 过滤
+        // 各策略的过滤位。
+        assert!(FocusFilterPolicy::Pass.filters_focus() == false);
+        assert!(FocusFilterPolicy::Pass.filters_unfocus() == false);
+        assert!(FocusFilterPolicy::Block.filters_focus());
+        assert!(FocusFilterPolicy::Block.filters_unfocus());
+        assert!(FocusFilterPolicy::FocusOnly.filters_focus());
+        assert!(!FocusFilterPolicy::FocusOnly.filters_unfocus());
+        assert!(!FocusFilterPolicy::UnfocusOnly.filters_focus());
+        assert!(FocusFilterPolicy::UnfocusOnly.filters_unfocus());
+    }
+
+    /// PolicyFocusFilter 默认实现：allow 判断（默认策略 + 配置后策略）。
+    #[test]
+    fn policy_focus_filter_allow() {
+        let filter = PolicyFocusFilter::default();
+        let enter = FocusEvent::new(FocusEventKind::PointerEnter, 10);
+        let leave = FocusEvent::new(FocusEventKind::KeyboardLeave, 10);
+        // 默认：focus 放行、unfocus 过滤。
+        assert!(filter.allow(&enter));
+        assert!(!filter.allow(&leave));
+        // 配置为全不过滤（Pass）。
+        filter.set(FocusFilterPolicy::Pass);
+        assert!(filter.allow(&enter));
+        assert!(filter.allow(&leave));
+        assert_eq!(filter.policy(), FocusFilterPolicy::Pass);
+        // 配置为全过滤（Block）。
+        filter.set(FocusFilterPolicy::Block);
+        assert!(!filter.allow(&enter));
+        assert!(!filter.allow(&leave));
+        assert_eq!(filter.policy(), FocusFilterPolicy::Block);
+        // 只过滤 focus（FocusOnly）。
+        filter.set(FocusFilterPolicy::FocusOnly);
+        assert!(!filter.allow(&enter));
+        assert!(filter.allow(&leave));
+        // 只过滤 unfocus（UnfocusOnly = Default 语义）。
+        filter.set(FocusFilterPolicy::UnfocusOnly);
+        assert!(filter.allow(&enter));
+        assert!(!filter.allow(&leave));
+        assert_eq!(filter.policy(), FocusFilterPolicy::Default);
+    }
+
+    /// FocusCommand 生成：focus 事件 -> Focus 命令，unfocus 事件 -> Unfocus 命令。
+    #[test]
+    fn focus_command_from_event() {
+        let enter = FocusEvent::new(FocusEventKind::PointerEnter, 10);
+        let cmd = FocusCommand::from_focus_event(&enter);
+        assert_eq!(cmd, FocusCommand::Focus { surface: 10 });
+        assert!(cmd.is_focus());
+        assert_eq!(cmd.surface(), 10);
+
+        let leave = FocusEvent::new(FocusEventKind::KeyboardLeave, 20);
+        let cmd = FocusCommand::from_focus_event(&leave);
+        assert_eq!(cmd, FocusCommand::Unfocus { surface: 20 });
+        assert!(!cmd.is_focus());
+        assert_eq!(cmd.surface(), 20);
     }
 }

@@ -1,4 +1,5 @@
-//! batch.rs —— 指令处理子线程（rec 架构重构阶段 2：批量指令回放 + 录制保存）。
+//! batch.rs —— 指令处理子线程（rec 架构重构阶段 2：批量指令回放 + 录制保存；
+//! 阶段 3 扩展：聚焦命令响应）。
 //!
 //! 背景（rec 架构重构，见 DESIGN.md 4 线程模型）：
 //! - 主线程（每条 AppConn 的转发线程）管 wayland 消息转发；批量指令的处理
@@ -13,6 +14,20 @@
 //! - rec 录制保存（rec stop）也由本子线程做（events 快照 -> json 序列化 +
 //!   落盘，rec_core::save_recording），控制平面经 reply channel 等结果
 //!   （响应语义与旧同步保存一致）。
+//!
+//! 阶段 3 扩展（聚焦命令响应，主人指令 2026-12-11）：
+//! - [`WorkerFocusRecorder`]（[`crate::proxy::focus::FocusRecorder`] trait 实现）：
+//!   转发线程识别到 focus/unfocus 聚焦事件 -> [`FocusCommand`] -> 本子线程
+//!   channel（非阻塞，worker 死了 send 失败忽略）；
+//! - worker 响应聚焦命令（[`focus_decision`] 纯逻辑 + [`handle_focus_job`]）：
+//!   **回放期间保持窗口聚焦**——unfocus 事件被过滤（app 不知道失焦），但
+//!   KWin 侧窗口实际失活会导致游戏节流/暂停（主人背景：某些游戏后台不运行），
+//!   worker 收到 Unfocus 命令立即合成 enter 恢复聚焦（游戏不暂停）；
+//! - 回放调度间隙（50ms sleep 分片 + 每轮循环）检查聚焦丢失（focused_surface
+//!   为空）-> 恢复聚焦（目标 surface = 最近 Focus 命令记录，缺省 proxy 选
+//!   最佳 surface）；
+//! - 聚焦命令**不放入录制 json**（Recorder events 只记录输入事件，聚焦命令
+//!   仅用于回放时保持窗口聚焦状态）。
 //!
 //! 线程模型（参考 spawn_injection_consumer：独立线程 + channel 通信）：
 //! - 控制平面持 [`BatchWorkerHandle`]（mpsc Sender + 全局 play_stop 标志）；
@@ -43,6 +58,7 @@ use std::{
 use tracing::{info, warn};
 
 use crate::{
+    proxy::focus::{FocusCommand, FocusEvent, FocusRecorder},
     recording::{expand, rec_to_proxy_combo, save_recording, BatchPlan, PlannedEvent, RecordEvent},
     seat::ControlledApp,
 };
@@ -50,6 +66,7 @@ use crate::{
 // ---------------------------------------------------------------- job 类型与句柄
 
 /// 指令处理子线程 job（控制平面 -> worker）。
+#[derive(Debug)]
 pub enum WorkerJob {
     /// 批量指令回放（play 命令）：循环展开 + 按时间序调度 + conn.inject_* 注入。
     Play(BatchPlan),
@@ -60,6 +77,10 @@ pub enum WorkerJob {
         path: PathBuf,
         reply: Sender<std::io::Result<()>>,
     },
+    /// 聚焦 rec 命令（阶段 3）：focus/unfocus 聚焦事件生成，worker 响应
+    /// （回放期间保持窗口聚焦，见 [`focus_decision`] / [`handle_focus_job`]）。
+    /// 不放入录制 json（Recorder events 只记录输入事件）。
+    Focus(FocusCommand),
 }
 
 /// 子线程发送端句柄（控制平面持有；Clone 跨 TCP 连接共享）。
@@ -103,6 +124,49 @@ impl BatchWorkerHandle {
     /// 请求停止回放（无限循环保护：stop 命令调；worker 50ms 内响应）。
     pub fn request_stop(&self) {
         self.play_stop.store(true, Ordering::SeqCst);
+    }
+
+    /// 提交聚焦 rec 命令（阶段 3：非阻塞；worker 响应见 [`handle_focus_job`]）。
+    ///
+    /// 聚焦命令不放入录制 json——仅用于回放时保持窗口聚焦（主人需求：
+    /// 回放期间保持游戏聚焦，避免后台暂停）。
+    pub fn submit_focus(&self, cmd: FocusCommand) -> std::io::Result<()> {
+        self.tx.send(WorkerJob::Focus(cmd)).map_err(|_| channel_closed_err())
+    }
+
+    /// 聚焦 rec 命令钩子（阶段 3：main.rs 接线 app.conn().set_focus_recorder）。
+    ///
+    /// 返回 [`WorkerFocusRecorder`]（[`FocusRecorder`] trait 实现：转发线程
+    /// 识别聚焦事件 -> [`FocusCommand`] -> 本 channel，非阻塞）。每次调用
+    /// 返回新实例（持有 tx clone，无共享状态）。
+    pub fn focus_recorder(&self) -> Arc<WorkerFocusRecorder> {
+        Arc::new(WorkerFocusRecorder::new(self.tx.clone()))
+    }
+}
+
+/// 聚焦 rec 命令钩子（阶段 3：[`FocusRecorder`] trait 实现）。
+///
+/// 转发线程（track_focus_event 之后）识别到 focus/unfocus 聚焦事件时回调
+/// [`FocusRecorder::on_focus`]：生成 [`FocusCommand`]（focus -> Focus /
+/// unfocus -> Unfocus）非阻塞提交给 batch worker channel。channel 满/关闭
+/// （worker 已死）时 send 失败忽略——rec 命令丢失只影响回放聚焦保持，
+/// 转发线程不因 rec 子线程故障卡住（主人需求：rec 命令仅用于回放，不记录）。
+pub struct WorkerFocusRecorder {
+    tx: Sender<WorkerJob>,
+}
+
+impl WorkerFocusRecorder {
+    /// 用 batch worker 的发送端构造（[`BatchWorkerHandle::focus_recorder`] 路径）。
+    pub fn new(tx: Sender<WorkerJob>) -> Self {
+        Self { tx }
+    }
+}
+
+impl FocusRecorder for WorkerFocusRecorder {
+    fn on_focus(&self, ev: &FocusEvent) {
+        let cmd = FocusCommand::from_focus_event(ev);
+        // 非阻塞提交：channel 满/关闭（worker 已死）忽略。
+        let _ = self.tx.send(WorkerJob::Focus(cmd));
     }
 }
 
@@ -208,6 +272,12 @@ struct ActivePlay {
     pacing: f32,
     /// 回放光标（Button 无坐标字段，用最近 Motion 坐标，同 rec_core 回放语义）。
     cursor: (f64, f64),
+    /// 回放期间锁定窗口聚焦（阶段 3：job 运行中 = true，保持窗口聚焦避免
+    /// 游戏后台暂停；job 结束恢复，聚焦状态交还真实 KWin 事件驱动）。
+    focus_locked: bool,
+    /// 目标聚焦 surface（最近 Focus 命令记录；恢复聚焦优先用它，缺省 proxy
+    /// 选最佳 surface，见 [`handle_focus_job`] / 回放调度间隙检查）。
+    focused_target: Option<u32>,
 }
 
 /// spawn 指令处理子线程（automate-play）：批量指令回放 + 录制保存。
@@ -254,6 +324,11 @@ fn worker_main(rx: Receiver<WorkerJob>, app: ControlledApp, play_stop: Arc<Atomi
                     }
                     active = Some(start_play(&app, plan));
                 }
+                WorkerJob::Focus(cmd) => {
+                    // 聚焦命令不打断回放（阶段 3）：响应聚焦（回放期间保持
+                    // 窗口聚焦），当前 Play job 保留，继续调度。
+                    handle_focus_job(&app, cmd, active.as_mut());
+                }
             }
             continue;
         }
@@ -267,6 +342,13 @@ fn worker_main(rx: Receiver<WorkerJob>, app: ControlledApp, play_stop: Arc<Atomi
                 }
                 Ok(WorkerJob::Play(plan)) => {
                     active = Some(start_play(&app, plan));
+                    continue;
+                }
+                Ok(WorkerJob::Focus(cmd)) => {
+                    // 空闲态聚焦命令：无回放锁定（非回放期间不干预 app——
+                    // KWin 的 focus 事件默认不过滤正常转发给 app；focused_target
+                    // 只在回放 job 内有效，回放开始时 start_play 重置）。
+                    handle_focus_job(&app, cmd, None);
                     continue;
                 }
                 // channel 关闭（进程退出阶段：所有句柄 drop）：worker 退出。
@@ -292,6 +374,19 @@ fn worker_main(rx: Receiver<WorkerJob>, app: ControlledApp, play_stop: Arc<Atomi
             app.set_input_gate(true);
             active = None;
             continue;
+        }
+
+        // ④.5 回放期间聚焦保持（阶段 3）：窗口失活（focused_surface 为空，
+        // KWin 真实 unfocus 事件到达但被过滤/gate 拦截，app 不知道失焦）->
+        // 合成 enter 恢复聚焦（游戏不暂停）。目标 surface = 最近 Focus 命令
+        // 记录（focused_target），缺省 proxy 选最佳 surface（inject_focus
+        // 的 None 语义）。检查幂等：ensure_* 已聚焦时跳过（重复注入无害）。
+        if let Some(act) = &active {
+            if act.focus_locked && app.conn().focused_surface().is_none() {
+                if let Err(e) = app.conn().inject_focus(act.focused_target, true) {
+                    warn!("play focus keep-alive failed: {e}");
+                }
+            }
         }
 
         // ⑤ 当前回放 job：算目标时刻 -> sleep（分片可中断）-> 注入 -> 推进。
@@ -355,6 +450,94 @@ fn start_play(app: &ControlledApp, plan: BatchPlan) -> ActivePlay {
         start: Instant::now(),
         pacing,
         cursor: (0.0, 0.0),
+        // 阶段 3：回放期间锁定窗口聚焦（保持游戏不暂停；job 结束恢复，
+        // 聚焦状态交还真实 KWin 事件驱动）。
+        focus_locked: true,
+        focused_target: None,
+    }
+}
+
+// ---------------------------------------------------------------- 聚焦命令响应（阶段 3）
+
+/// 聚焦响应动作（[`focus_decision`] 决策输出）：注入聚焦控制事件。
+///
+/// `surface` = app 面 surface id；`focused` = true 聚焦（合成 enter）/
+/// false 失活（合成 leave，当前决策只用 true——unfocus 恢复聚焦场景）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusAction {
+    /// 注入聚焦控制（AppConn::inject_focus 入队 Action::Focus）。
+    SetFocus { surface: u32, focused: bool },
+}
+
+/// 聚焦命令响应决策（纯逻辑，供单元测试；无注入/IO，worker 调
+/// [`handle_focus_job`] 执行决策输出）。
+///
+/// 输入 = 命令 + 当前目标聚焦 surface（active job 的 focused_target）+
+/// 回放是否活跃（play_active = active job 存在）；输出 = (更新后的目标聚焦
+/// surface, 可选注入动作)。
+///
+/// 语义（主人需求：回放期间保持窗口聚焦，避免游戏后台暂停；非回放期间
+/// 不干预——聚焦状态由真实 KWin 事件 + 过滤策略驱动）：
+/// - [`FocusCommand::Focus`]（窗口被激活，KWin keyboard/pointer.enter）：
+///   记录目标聚焦 surface（回放期间恢复聚焦用）；回放期间 KWin 的 focus
+///   事件被 input gate 拦截（不转发给 app），合成 enter 保持窗口聚焦；
+///   非回放期间不干预（focus 默认不过滤，KWin 事件正常转发给 app）。
+/// - [`FocusCommand::Unfocus`]（窗口失活，KWin keyboard/pointer.leave）：
+///   回放期间锁定窗口聚焦——失活信号到达（unfocus 被过滤，app 不知道
+///   失焦，但 KWin 侧窗口实际失活会导致节流/暂停）-> 立即合成 enter
+///   恢复聚焦（游戏不暂停）；恢复目标优先 focused_target（回放目标窗口），
+///   缺省用命令携带的失活 surface（通常是当前聚焦窗口）。非回放期间不
+///   干预（失活状态由主人 focus off 命令主动控制）。
+pub fn focus_decision(
+    cmd: &FocusCommand,
+    focused_target: Option<u32>,
+    play_active: bool,
+) -> (Option<u32>, Option<FocusAction>) {
+    match cmd {
+        FocusCommand::Focus { surface } => {
+            let action = if play_active {
+                Some(FocusAction::SetFocus { surface: *surface, focused: true })
+            } else {
+                None
+            };
+            (Some(*surface), action)
+        }
+        FocusCommand::Unfocus { surface } => {
+            let action = if play_active {
+                // 恢复聚焦到回放目标窗口（focused_target），缺省命令 surface。
+                let target = focused_target.unwrap_or(*surface);
+                Some(FocusAction::SetFocus { surface: target, focused: true })
+            } else {
+                None
+            };
+            // 目标聚焦 surface 不变（目标窗口没变，只是暂时失活，回放要恢复它）。
+            (focused_target, action)
+        }
+    }
+}
+
+/// 处理聚焦 job（worker 内，阶段 3）：决策 + 注入聚焦控制（不打断回放）。
+///
+/// `active` = 当前回放 job（None = 空闲态，非回放期间决策不干预 app，只
+/// 记录目标——但空闲态没有 job 可记录，直接丢弃；回放期间更新 job 的
+/// focused_target + 按决策注入）。
+fn handle_focus_job(app: &ControlledApp, cmd: FocusCommand, active: Option<&mut ActivePlay>) {
+    let play_active = active.is_some();
+    let focused_target = active.as_ref().and_then(|a| a.focused_target);
+    let (new_target, action) = focus_decision(&cmd, focused_target, play_active);
+    if let Some(act) = active {
+        act.focused_target = new_target;
+    }
+    if let Some(FocusAction::SetFocus { surface, focused }) = action {
+        if let Err(e) = app.conn().inject_focus(Some(surface), focused) {
+            warn!("focus job inject failed: {e}");
+        }
+    }
+    if crate::proxy::proxy_debug_enabled() {
+        eprintln!(
+            "automate control: [focus] cmd={cmd:?} play_active={play_active} \
+             focused_target={new_target:?} action={action:?}"
+        );
     }
 }
 
@@ -556,5 +739,102 @@ mod tests {
         assert!(stop.load(Ordering::SeqCst));
         handle.submit_play(plan(vec![motion(0)], 1)).unwrap();
         assert!(!stop.load(Ordering::SeqCst));
+    }
+
+    // ------------------------------------------------------------------
+    // 阶段 3：聚焦命令响应（focus_decision 纯逻辑 + WorkerFocusRecorder）
+    // ------------------------------------------------------------------
+
+    /// focus_decision：回放期间 Focus 记录目标 + 注入 enter；Unfocus 恢复
+    /// 聚焦到目标（focused_target 优先，缺省命令 surface）。
+    #[test]
+    fn focus_decision_play_active() {
+        // Focus 命令：记录目标聚焦 surface + 回放期间注入 enter。
+        let cmd = FocusCommand::Focus { surface: 100 };
+        let (target, action) = focus_decision(&cmd, None, true);
+        assert_eq!(target, Some(100));
+        assert_eq!(action, Some(FocusAction::SetFocus { surface: 100, focused: true }));
+        // 已有目标时 Focus 更新为新 surface。
+        let (target, action) = focus_decision(&cmd, Some(200), true);
+        assert_eq!(target, Some(100));
+        assert_eq!(action, Some(FocusAction::SetFocus { surface: 100, focused: true }));
+
+        // Unfocus 命令：恢复聚焦到目标（focused_target = 100）。
+        let cmd = FocusCommand::Unfocus { surface: 100 };
+        let (target, action) = focus_decision(&cmd, Some(100), true);
+        assert_eq!(target, Some(100)); // 目标不变（窗口没变，只是暂时失活）。
+        assert_eq!(action, Some(FocusAction::SetFocus { surface: 100, focused: true }));
+        // 无目标记录：恢复聚焦到命令携带的 surface（失活窗口）。
+        let (target, action) = focus_decision(&cmd, None, true);
+        assert_eq!(target, None); // 目标不更新。
+        assert_eq!(action, Some(FocusAction::SetFocus { surface: 100, focused: true }));
+        // 目标记录与命令 surface 不同：恢复聚焦到目标（回放目标窗口）。
+        let (target, action) = focus_decision(&cmd, Some(200), true);
+        assert_eq!(target, Some(200));
+        assert_eq!(action, Some(FocusAction::SetFocus { surface: 200, focused: true }));
+    }
+
+    /// focus_decision：非回放期间不干预 app（Focus 只记录目标；Unfocus 无动作）。
+    #[test]
+    fn focus_decision_idle_no_action() {
+        // Focus 命令：记录目标，但非回放期间不注入。
+        let cmd = FocusCommand::Focus { surface: 100 };
+        let (target, action) = focus_decision(&cmd, None, false);
+        assert_eq!(target, Some(100));
+        assert_eq!(action, None);
+
+        // Unfocus 命令：非回放期间无动作（失活状态由主人 focus off 命令控制）。
+        let cmd = FocusCommand::Unfocus { surface: 100 };
+        let (target, action) = focus_decision(&cmd, Some(200), false);
+        assert_eq!(target, Some(200)); // 目标不变。
+        assert_eq!(action, None);
+    }
+
+    /// WorkerFocusRecorder：聚焦事件 -> FocusCommand 提交 channel（非阻塞；
+    /// channel 关闭时 send 失败忽略，不 panic）。
+    #[test]
+    fn worker_focus_recorder_submits_commands() {
+        let (tx, rx) = mpsc::channel();
+        let recorder = WorkerFocusRecorder::new(tx);
+        // focus 事件（keyboard.enter）-> Focus 命令。
+        recorder.on_focus(&FocusEvent::new(
+            crate::proxy::focus::FocusEventKind::KeyboardEnter,
+            100,
+        ));
+        // unfocus 事件（pointer.leave）-> Unfocus 命令。
+        recorder.on_focus(&FocusEvent::new(
+            crate::proxy::focus::FocusEventKind::PointerLeave,
+            200,
+        ));
+        let job1 = rx.try_recv().unwrap();
+        let job2 = rx.try_recv().unwrap();
+        match job1 {
+            WorkerJob::Focus(FocusCommand::Focus { surface }) => assert_eq!(surface, 100),
+            other => panic!("expected Focus job, got {other:?}"),
+        }
+        match job2 {
+            WorkerJob::Focus(FocusCommand::Unfocus { surface }) => assert_eq!(surface, 200),
+            other => panic!("expected Unfocus job, got {other:?}"),
+        }
+        // channel 关闭（worker 已死）：on_focus 不 panic（send 失败忽略）。
+        drop(rx);
+        recorder.on_focus(&FocusEvent::new(
+            crate::proxy::focus::FocusEventKind::KeyboardLeave,
+            300,
+        ));
+    }
+
+    /// submit_focus：channel 关闭时报错（worker 已死）；正常时收到 Focus job。
+    #[test]
+    fn submit_focus_channel() {
+        let (tx, rx) = mpsc::channel();
+        let handle = BatchWorkerHandle { tx, play_stop: Arc::new(AtomicBool::new(false)) };
+        handle.submit_focus(FocusCommand::Focus { surface: 42 }).unwrap();
+        match rx.try_recv().unwrap() {
+            WorkerJob::Focus(FocusCommand::Focus { surface }) => assert_eq!(surface, 42),
+            other => panic!("expected Focus job, got {other:?}"),
+        }
+        drop(rx);
+        assert!(handle.submit_focus(FocusCommand::Unfocus { surface: 1 }).is_err());
     }
 }

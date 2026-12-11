@@ -160,6 +160,52 @@ fn ensure_keyboard_focus(conn: &mut Conn, surface: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// 合成失活（leave）：从聚焦 surface 发 pointer.leave + keyboard.leave + frame，
+/// 清 focus 跟踪（rec 架构重构阶段 3 聚焦控制：主动失活窗口）。
+///
+/// 只发「当前实际聚焦」的 leave（pointer_focus/keyboard_focus == surface 才发）：
+/// 失活一个未聚焦的 surface 没有 leave 可发（app 视角本来就没聚焦），直接清
+/// 综合聚焦状态即可（无事件、无副作用）。
+fn ensure_unfocus(conn: &mut Conn, surface: u32) -> Result<(), String> {
+    let pointer = conn
+        .pointer_obj
+        .ok_or_else(|| "the app has not created a wl_pointer yet".to_string())?;
+    let keyboard = conn
+        .keyboard_obj
+        .ok_or_else(|| "the app has not created a wl_keyboard yet".to_string())?;
+    if conn.focus.pointer_focus == Some(surface) {
+        let mut leave = Vec::new();
+        leave.push(Argument::Uint(next_serial(conn)));
+        leave.push(Argument::Object(surface));
+        send(conn, pointer, PTR_LEAVE, leave)?;
+    }
+    if conn.focus.keyboard_focus == Some(surface) {
+        let mut leave = Vec::new();
+        leave.push(Argument::Uint(next_serial(conn)));
+        leave.push(Argument::Object(surface));
+        send(conn, keyboard, KBD_LEAVE, leave)?;
+    }
+    send(conn, pointer, PTR_FRAME, Vec::new())?;
+    conn.focus.clear_surface(surface);
+    Ok(())
+}
+
+/// 聚焦动作目标解析（纯逻辑，供单元测试）：显式 surface 优先；缺省时
+/// focused=true 用当前最佳 surface（target_surface 语义），focused=false 用
+/// 当前聚焦 surface（focused_surface，无聚焦回退最佳 surface）。
+fn focus_action_target(conn: &Conn, surface: Option<u32>, focused: bool) -> Option<u32> {
+    match surface {
+        Some(s) => Some(s),
+        None => {
+            if focused {
+                target_surface(conn)
+            } else {
+                conn.focus.focused_surface.or_else(|| target_surface(conn))
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------
 // 键码映射（内置 evdev 最小表；不依赖 xkbcommon）
 // ------------------------------------------------------------------
@@ -529,6 +575,35 @@ pub(crate) fn execute_action(conn: &mut Conn, action: Action) {
             push_step(conn, now, InjectStep::Scroll { dx, dy });
             Ok(())
         }
+        // 聚焦控制（rec 架构重构阶段 3）：合成 enter/leave 修改窗口聚焦状态。
+        // 直接执行（无 hold 时序步骤）：聚焦控制要即时生效（回放恢复聚焦等
+        // 场景对延迟敏感），enqueue 唤醒后同轮 drain 即执行。
+        // 注意：execute_action 返回 ()（错误只打印警告），分支内不能用 `?`
+        // ——错误经 match 臂值返回，由外层统一打印。
+        Action::Focus { surface, focused } => match focus_action_target(conn, surface, focused) {
+            None => Err("the app has no surface to focus".to_string()),
+            Some(target) => {
+                let result = if focused {
+                    // 聚焦：合成 pointer+keyboard enter（指针坐标 0,0，聚焦
+                    // 命令不关心指针位置）。
+                    ensure_pointer_focus(conn, target, 0.0, 0.0)
+                        .and_then(|_| ensure_keyboard_focus(conn, target))
+                } else {
+                    // 失活：合成 pointer+keyboard leave（仅当前实际聚焦的）。
+                    ensure_unfocus(conn, target)
+                };
+                match result {
+                    Ok(()) => {
+                        if focused {
+                            // 综合聚焦状态更新（同 InjectStep::PointerFocus 语义）。
+                            conn.focus.focused_surface = Some(target);
+                        }
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        },
     };
     if let Err(e) = result {
         eprintln!("automate proxy: inject action failed: {e}");
@@ -750,5 +825,54 @@ mod tests {
         assert_eq!(CLICK_GAP_MS, 30);
         assert_eq!(TEXT_KEY_GAP_MS, 20);
         assert_eq!(TEXT_CHAR_GAP_MS, 25);
+    }
+
+    // ------------------------------------------------------------------
+    // 聚焦控制（rec 架构重构阶段 3）
+    // ------------------------------------------------------------------
+
+    /// 聚焦动作目标解析（focus_action_target 纯逻辑）：显式 surface 优先；
+    /// 缺省聚焦用 target_surface（commit_count 最多），失活用当前聚焦 surface
+    /// （回退 target_surface）。
+    #[test]
+    fn focus_action_target_resolution() {
+        use super::super::conn::test_conn;
+        let mut conn = test_conn();
+        // 聚焦状态：100 提交多（最佳 surface），当前聚焦 100。
+        conn.surfaces.entry(100).or_default().commit_count = 5;
+        conn.surfaces.entry(200).or_default().commit_count = 1;
+        conn.focus.focused_surface = Some(100);
+        conn.focus.pointer_focus = Some(100);
+
+        // 显式 surface 优先（聚焦/失活都用它）。
+        assert_eq!(focus_action_target(&conn, Some(200), true), Some(200));
+        assert_eq!(focus_action_target(&conn, Some(200), false), Some(200));
+        // 缺省 + focused=true：target_surface（commit_count 最多 = 100）。
+        assert_eq!(focus_action_target(&conn, None, true), Some(100));
+        // 缺省 + focused=false：当前聚焦 surface（100）。
+        assert_eq!(focus_action_target(&conn, None, false), Some(100));
+        // 无聚焦 + focused=false：回退 target_surface（100）。
+        conn.focus.focused_surface = None;
+        conn.focus.pointer_focus = None;
+        assert_eq!(focus_action_target(&conn, None, false), Some(100));
+        // 无任何 surface：None。
+        let empty = test_conn();
+        assert_eq!(focus_action_target(&empty, None, true), None);
+        assert_eq!(focus_action_target(&empty, None, false), None);
+    }
+
+    /// 聚焦动作防御路径：app 未 bind 输入对象时 execute_action 报错不 panic
+    /// （假 fd 场景 send 失败，只打印警告；focus 状态不受影响）。
+    #[test]
+    fn focus_action_without_objects_errors_not_panic() {
+        use super::super::conn::test_conn;
+        let mut conn = test_conn();
+        // 无 pointer/keyboard 对象 + 无 surface：报错路径。
+        super::execute_action(&mut conn, Action::Focus { surface: None, focused: true });
+        assert_eq!(conn.focus.focused_surface, None);
+        // 有 surface 但无对象：target 解析成功但 ensure_* 报「未创建 wl_pointer」。
+        conn.surfaces.entry(100).or_default().commit_count = 1;
+        super::execute_action(&mut conn, Action::Focus { surface: None, focused: true });
+        assert_eq!(conn.focus.focused_surface, None);
     }
 }

@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::bookkeeping::{self, Action, BufferKind, DmaBufParams, ShmPool, SurfaceState};
-use super::focus::{FocusEvent, FocusState, classify_event, surface_from_args};
+use super::focus::{FocusEvent, FocusFilter, FocusState, classify_event, surface_from_args};
 use super::interface::{self, ArgType, InterfaceDef};
 use super::object::{self, ObjectTable, Role, NULL_ID};
 use super::types::{AppId, KeyCombo, ProxyError, Result, SurfaceId, TapSink, Transport};
@@ -105,6 +105,14 @@ pub struct Conn {
     pub(crate) pending_steps: VecDeque<(Instant, super::input::InjectStep)>,
     taps: Vec<Arc<dyn TapSink + Send>>,
     input_gate_open: bool,
+
+    // ---- 聚焦过滤 + rec 命令钩子（rec 架构重构阶段 3）----
+    /// 聚焦过滤策略（默认 unfocus 过滤、focus 不过滤；Arc 共享，控制平面
+    /// 命令线程 set、转发线程 allow 读判断，见 focus.rs 的 PolicyFocusFilter）。
+    pub(crate) focus_filter: Arc<super::focus::PolicyFocusFilter>,
+    /// 聚焦 rec 命令钩子（阶段 3：识别 focus/unfocus 生成 rec 命令交 rec 子线程，
+    /// 不放入录制 json；main.rs 接线 WorkerFocusRecorder，见 focus.rs）。
+    pub(crate) focus_recorder: Option<Arc<dyn super::focus::FocusRecorder>>,
 
     // ---- 元信息 ----
     policy: super::interfaces::InterfacePolicy,
@@ -260,6 +268,8 @@ pub(crate) fn setup(
         pending_steps: VecDeque::new(),
         taps: Vec::new(),
         input_gate_open: true,
+        focus_filter: Arc::new(super::focus::PolicyFocusFilter::default()),
+        focus_recorder: None,
         policy,
         dead: false,
     }));
@@ -1037,21 +1047,48 @@ fn forward_kwin_event(
         );
     }
 
-    // ---- 聚焦事件识别 + 状态跟踪（rec 架构重构阶段 1）----
+    // ---- 聚焦事件识别 + 状态跟踪（rec 架构重构阶段 1）+ 过滤/rec 命令钩子（阶段 3）----
     // 真实输入的 wl_pointer/wl_keyboard enter/leave 更新 focus 跟踪
     // （pointer_focus/keyboard_focus/focused_surface，见 focus.rs）。
     // 放在 input gate 检查**之前**：gate 只影响「转发给 app」，不影响 proxy
     // 内部状态跟踪——gate 关闭（回放过滤人工操作）时 KWin 的焦点事件照常
     // 更新跟踪，保证注入 target_surface 选 surface 时聚焦状态是最新的。
-    // 阶段 3 的过滤（unfocus 默认过滤）+ rec 命令钩子（FocusFilter /
-    // FocusRecorder trait）在此处接线，识别/跟踪逻辑不变。
-    if matches!(role, Role::Pointer | Role::Keyboard) {
-        track_focus_event(conn, iface.name, &msg);
+    // 阶段 3：识别到聚焦事件即回调 FocusRecorder（生成 rec 命令，不受 gate/
+    // 过滤影响），并按 FocusFilterPolicy 决定是否放行转发给 app（unfocus
+    // 默认过滤、focus 默认不过滤，见 focus.rs / control 的 focus filter 命令）。
+    let focus_ev = if matches!(role, Role::Pointer | Role::Keyboard) {
+        track_focus_event(conn, iface.name, &msg)
+    } else {
+        None
+    };
+    // FocusRecorder 回调：识别到聚焦事件即生成 rec 命令（focus/unfocus 都要，
+    // 无论后续过滤/gate 是否拦截——过滤只影响「转发给 app」，rec 命令照生成，
+    // 交 rec 子线程响应：回放期间保持窗口聚焦，见 control/batch.rs）。
+    if let Some(ev) = &focus_ev {
+        if let Some(recorder) = &conn.focus_recorder {
+            recorder.on_focus(ev);
+        }
     }
 
     // 输入闸门：closed 时停转发真实输入（Pointer/Keyboard）。
     if !conn.input_gate_open && matches!(role, Role::Pointer | Role::Keyboard) {
         return Ok(());
+    }
+    // 聚焦过滤（阶段 3）：gate 拦截的事件不到这里（gate 已过滤全部
+    // Pointer/Keyboard 事件）；gate 开时按策略判断放行（unfocus 默认过滤、
+    // focus 默认不过滤）。被过滤的聚焦事件不转发给 app（游戏不知道失焦，
+    // 避免后台暂停），rec 命令已在上面生成。
+    if let Some(ev) = &focus_ev {
+        if !conn.focus_filter.allow(ev) {
+            if super::proxy_debug_enabled() {
+                eprintln!(
+                    "automate proxy: [focus-filter] filtered {} surface={}",
+                    ev.kind_label(),
+                    ev.surface
+                );
+            }
+            return Ok(());
+        }
     }
     // tap 钩子（录制）。
     if matches!(role, Role::Pointer | Role::Keyboard) {
@@ -1164,18 +1201,22 @@ fn forward_kwin_event(
 /// AppConn::focused_surface() 返回值都以 app 面 id 为 key/值），故 KWin 面
 /// surface id 必须 to_server 映射后再跟踪（NULL_ID/未映射 = 无有效 surface，
 /// 跳过跟踪）。
-fn track_focus_event(conn: &mut Conn, iface_name: &str, msg: &Message) {
+///
+/// 返回 Some(FocusEvent) = 识别到聚焦事件（阶段 3 接线用：FocusRecorder 回调
+/// + FocusFilter 放行判断都在 forward_kwin_event 基于本返回值做）；None =
+/// 非聚焦事件 / 无有效 surface（照常转发，不影响 focus 状态）。
+fn track_focus_event(conn: &mut Conn, iface_name: &str, msg: &Message) -> Option<FocusEvent> {
     let Some(kind) = classify_event(iface_name, msg.opcode) else {
-        return;
+        return None;
     };
     let Some(kwin_surface) = surface_from_args(&msg.args) else {
-        return;
+        return None;
     };
     let server_surface = conn.to_server(kwin_surface);
     if server_surface == NULL_ID {
         // KWin 面 surface 无 app 孪生（理论不该发生：surface 都在 ObjectTable
         // 有映射；防御性跳过）。
-        return;
+        return None;
     }
     let ev = FocusEvent::new(kind, server_surface);
     if super::proxy_debug_enabled() {
@@ -1189,6 +1230,7 @@ fn track_focus_event(conn: &mut Conn, iface_name: &str, msg: &Message) {
         );
     }
     conn.focus.apply(ev.kind, ev.surface);
+    Some(ev)
 }
 
 // ------------------------------------------------------------------
@@ -1606,6 +1648,40 @@ impl AppConn {
         let conn = self.inner.lock().unwrap();
         conn.focus.focused_surface.and_then(|s| conn.surface_ids.get(&s).copied())
     }
+    /// 当前聚焦 surface 的 app 面 id（rec 架构重构阶段 3：rec 子线程判断
+    /// 「窗口是否聚焦 / 聚焦到哪个 surface」用——与 [`AppConn::focused_surface`]
+    /// 的稳定 id 语义不同，这里直接给 app 面 surface id（合成 enter/leave 的
+    /// 目标 id 空间，与 FocusCommand.surface 一致）。
+    pub fn focused_app_surface(&self) -> Option<u32> {
+        self.inner.lock().unwrap().focus.focused_surface
+    }
+
+    // ---- 聚焦过滤 + rec 命令钩子（rec 架构重构阶段 3）----
+
+    /// 修改聚焦过滤策略（控制平面 `focus filter <policy>` 命令；原子写，
+    /// 下一个聚焦事件立即按新策略判断，见 focus.rs 的 PolicyFocusFilter）。
+    pub fn set_focus_filter_policy(&self, policy: super::focus::FocusFilterPolicy) {
+        self.inner.lock().unwrap().focus_filter.set(policy);
+    }
+    /// 当前聚焦过滤策略（查询；`focus show` 命令 / debug 用）。
+    pub fn focus_filter_policy(&self) -> super::focus::FocusFilterPolicy {
+        self.inner.lock().unwrap().focus_filter.policy()
+    }
+    /// 设聚焦 rec 命令钩子（main.rs 接线：WorkerFocusRecorder，识别 focus/
+    /// unfocus 生成 rec 命令交 rec 子线程，不放入录制 json）。
+    pub fn set_focus_recorder(&self, recorder: Arc<dyn super::focus::FocusRecorder>) {
+        self.inner.lock().unwrap().focus_recorder = Some(recorder);
+    }
+    /// 聚焦控制（rec 架构重构阶段 3）：合成 enter/leave 修改窗口聚焦状态。
+    ///
+    /// `surface` = app 面 surface id（None = 由 proxy 选当前最佳 surface：
+    /// focused=true 选 target_surface（commit_count 最多），focused=false 选
+    /// 当前聚焦 surface 回退最佳）；`focused` = true 聚焦（合成 pointer+
+    /// keyboard enter）/ false 失活（合成 pointer+keyboard leave）。入队
+    /// Action，转发线程 drain 后即时执行（focus_action 语义，见 input.rs）。
+    pub fn inject_focus(&self, surface: Option<u32>, focused: bool) -> Result<()> {
+        self.enqueue(super::bookkeeping::Action::Focus { surface, focused })
+    }
 
     /// 关闭连接（标记 dead + 唤醒转发线程）。
     pub(crate) fn close(&self) {
@@ -1622,59 +1698,62 @@ impl AppConn {
 }
 
 // ------------------------------------------------------------------
-// 单元测试（聚焦事件识别 + 跟踪，rec 架构重构阶段 1）
+// 单元测试（聚焦事件识别 + 跟踪，rec 架构重构阶段 1/3）
 // ------------------------------------------------------------------
+
+/// 构造最小 Conn（单元测试用；假 fd = -1，不碰 socket；track_focus_event
+/// 只读对象表 + 更新 focus 跟踪，不读写 fd）。pub(crate)：input.rs 的聚焦
+/// 动作测试共享（conn 结构字段多，避免重复构造）。
+#[cfg(test)]
+pub(crate) fn test_conn() -> Conn {
+    Conn {
+        app_fd: -1,
+        upstream_fd: -1,
+        objects: ObjectTable::new(),
+        server_registry: 0,
+        upstream_display: 0,
+        upstream_registry: 0,
+        globals: HashMap::new(),
+        next_app_global_name: 1,
+        app_got_registry: false,
+        app_read_buf: Vec::new(),
+        upstream_read_buf: Vec::new(),
+        pending_syncs: HashMap::new(),
+        shm_pools: HashMap::new(),
+        buffers: HashMap::new(),
+        surfaces: HashMap::new(),
+        dmabuf_params: HashMap::new(),
+        surface_ids: HashMap::new(),
+        next_surface_id: 0,
+        pointer_obj: None,
+        keyboard_obj: None,
+        text_input_obj: None,
+        focus: FocusState::default(),
+        next_serial: 1,
+        mods_depressed: 0,
+        text_input_pending_enabled: false,
+        text_input_enabled: false,
+        text_input_commit_serial: 0,
+        actions: Vec::new(),
+        pending_steps: VecDeque::new(),
+        taps: Vec::new(),
+        input_gate_open: true,
+        focus_filter: Arc::new(super::focus::PolicyFocusFilter::default()),
+        focus_recorder: None,
+        policy: super::interfaces::InterfacePolicy::default_policy(),
+        dead: false,
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::focus::FocusState;
-    use super::super::interfaces::InterfacePolicy;
-    use std::collections::{HashMap, VecDeque};
-
-    /// 构造最小 Conn（假 fd = -1，不碰 socket；track_focus_event 只读对象表
-    /// + 更新 focus 跟踪，不读写 fd）。
-    fn test_conn() -> Conn {
-        Conn {
-            app_fd: -1,
-            upstream_fd: -1,
-            objects: ObjectTable::new(),
-            server_registry: 0,
-            upstream_display: 0,
-            upstream_registry: 0,
-            globals: HashMap::new(),
-            next_app_global_name: 1,
-            app_got_registry: false,
-            app_read_buf: Vec::new(),
-            upstream_read_buf: Vec::new(),
-            pending_syncs: HashMap::new(),
-            shm_pools: HashMap::new(),
-            buffers: HashMap::new(),
-            surfaces: HashMap::new(),
-            dmabuf_params: HashMap::new(),
-            surface_ids: HashMap::new(),
-            next_surface_id: 0,
-            pointer_obj: None,
-            keyboard_obj: None,
-            text_input_obj: None,
-            focus: FocusState::default(),
-            next_serial: 1,
-            mods_depressed: 0,
-            text_input_pending_enabled: false,
-            text_input_enabled: false,
-            text_input_commit_serial: 0,
-            actions: Vec::new(),
-            pending_steps: VecDeque::new(),
-            taps: Vec::new(),
-            input_gate_open: true,
-            policy: InterfacePolicy::default_policy(),
-            dead: false,
-        }
-    }
+    use super::test_conn;
 
     /// 真实输入 enter/leave 更新 focus 跟踪（阶段 1 验收）：
     /// wl_pointer.enter/leave + wl_keyboard.enter/leave → 映射到 app 面
     /// surface id（to_server）后更新 pointer_focus/keyboard_focus/focused_surface。
+    /// 阶段 3 扩展：track_focus_event 返回识别到的 FocusEvent（过滤/recorder 接线用）。
     #[test]
     fn track_focus_event_updates_tracking() {
         let mut conn = test_conn();
@@ -1695,13 +1774,15 @@ mod tests {
                 Argument::Fixed(0),
             ],
         );
-        track_focus_event(&mut conn, "wl_pointer", &enter);
+        let ev = track_focus_event(&mut conn, "wl_pointer", &enter);
+        assert_eq!(ev.map(|e| (e.kind, e.surface)), Some((super::super::focus::FocusEventKind::PointerEnter, 100)));
         assert_eq!(conn.focus.pointer_focus, Some(100));
         assert_eq!(conn.focus.focused_surface, Some(100));
 
         // wl_pointer.leave（opcode 1）：serial, surface。
         let leave = Message::new(1, 1, vec![Argument::Uint(2), Argument::Object(50)]);
-        track_focus_event(&mut conn, "wl_pointer", &leave);
+        let ev = track_focus_event(&mut conn, "wl_pointer", &leave);
+        assert_eq!(ev.map(|e| (e.kind, e.surface)), Some((super::super::focus::FocusEventKind::PointerLeave, 100)));
         assert_eq!(conn.focus.pointer_focus, None);
         assert_eq!(conn.focus.focused_surface, None);
 
@@ -1715,29 +1796,31 @@ mod tests {
                 Argument::Array(std::rc::Rc::from(Vec::<u8>::new())),
             ],
         );
-        track_focus_event(&mut conn, "wl_keyboard", &kenter);
+        let ev = track_focus_event(&mut conn, "wl_keyboard", &kenter);
+        assert_eq!(ev.map(|e| (e.kind, e.surface)), Some((super::super::focus::FocusEventKind::KeyboardEnter, 100)));
         assert_eq!(conn.focus.keyboard_focus, Some(100));
         assert_eq!(conn.focus.focused_surface, Some(100));
 
         // wl_keyboard.leave（opcode 2）：serial, surface。
         let kleave = Message::new(1, 2, vec![Argument::Uint(4), Argument::Object(50)]);
-        track_focus_event(&mut conn, "wl_keyboard", &kleave);
+        let ev = track_focus_event(&mut conn, "wl_keyboard", &kleave);
+        assert_eq!(ev.map(|e| (e.kind, e.surface)), Some((super::super::focus::FocusEventKind::KeyboardLeave, 100)));
         assert_eq!(conn.focus.keyboard_focus, None);
         assert_eq!(conn.focus.focused_surface, None);
     }
 
-    /// 未映射 surface（KWin 面无 app 孪生）跳过跟踪（防御性）。
+    /// 未映射 surface（KWin 面无 app 孪生）跳过跟踪（防御性）；返回 None。
     #[test]
     fn track_focus_event_skips_unmapped_surface() {
         let mut conn = test_conn();
         // 无 link：KWin 面 surface 50 无 app 孪生。
         let msg = Message::new(1, 0, vec![Argument::Uint(1), Argument::Object(50)]);
-        track_focus_event(&mut conn, "wl_pointer", &msg);
+        assert!(track_focus_event(&mut conn, "wl_pointer", &msg).is_none());
         assert_eq!(conn.focus.pointer_focus, None);
         assert_eq!(conn.focus.focused_surface, None);
     }
 
-    /// 非聚焦事件不跟踪（motion/key 等照常转发，不影响 focus 状态）。
+    /// 非聚焦事件不跟踪（motion/key 等照常转发，不影响 focus 状态）；返回 None。
     #[test]
     fn track_focus_event_ignores_non_focus_events() {
         let mut conn = test_conn();
@@ -1751,7 +1834,7 @@ mod tests {
             2,
             vec![Argument::Uint(1), Argument::Fixed(0), Argument::Fixed(0)],
         );
-        track_focus_event(&mut conn, "wl_pointer", &motion);
+        assert!(track_focus_event(&mut conn, "wl_pointer", &motion).is_none());
         assert_eq!(conn.focus.pointer_focus, None);
         // wl_keyboard.key（opcode 3）：不跟踪。
         let key = Message::new(
@@ -1759,7 +1842,128 @@ mod tests {
             3,
             vec![Argument::Uint(1), Argument::Uint(0), Argument::Uint(30), Argument::Uint(1)],
         );
-        track_focus_event(&mut conn, "wl_keyboard", &key);
+        assert!(track_focus_event(&mut conn, "wl_keyboard", &key).is_none());
         assert_eq!(conn.focus.keyboard_focus, None);
+    }
+
+    // ------------------------------------------------------------------
+    // 阶段 3：聚焦过滤判断 + FocusRecorder 回调接线
+    // ------------------------------------------------------------------
+
+    /// 聚焦过滤判断（阶段 3 接线语义）：track_focus_event 返回的事件经
+    /// FocusFilter 判断——默认 unfocus 过滤 / focus 放行；配置后按新策略。
+    #[test]
+    fn focus_filter_decision_on_tracked_events() {
+        let mut conn = test_conn();
+        let surf_iface = interface::by_name("wl_surface").unwrap();
+        conn.objects.add_server(100, surf_iface, 1);
+        conn.objects.add_upstream(50, surf_iface, 1);
+        conn.objects.link(100, 50);
+
+        // enter（focus）：默认放行。
+        let enter = Message::new(1, 0, vec![Argument::Uint(1), Argument::Object(50), Argument::Fixed(0), Argument::Fixed(0)]);
+        let ev = track_focus_event(&mut conn, "wl_pointer", &enter).unwrap();
+        assert!(conn.focus_filter.allow(&ev), "默认策略 focus 应放行");
+        // leave（unfocus）：默认过滤。
+        let leave = Message::new(1, 1, vec![Argument::Uint(2), Argument::Object(50)]);
+        let ev = track_focus_event(&mut conn, "wl_pointer", &leave).unwrap();
+        assert!(!conn.focus_filter.allow(&ev), "默认策略 unfocus 应过滤");
+        // keyboard enter/leave 同理。
+        let kenter = Message::new(1, 1, vec![Argument::Uint(3), Argument::Object(50), Argument::Array(std::rc::Rc::from(Vec::<u8>::new()))]);
+        let ev = track_focus_event(&mut conn, "wl_keyboard", &kenter).unwrap();
+        assert!(conn.focus_filter.allow(&ev));
+        let kleave = Message::new(1, 2, vec![Argument::Uint(4), Argument::Object(50)]);
+        let ev = track_focus_event(&mut conn, "wl_keyboard", &kleave).unwrap();
+        assert!(!conn.focus_filter.allow(&ev));
+        // 配置为全不过滤（Pass）：unfocus 也放行。
+        conn.focus_filter.set(super::super::focus::FocusFilterPolicy::Pass);
+        assert!(conn.focus_filter.allow(&ev));
+    }
+
+    /// 聚焦 rec 命令钩子接线（阶段 3）：识别到聚焦事件回调 FocusRecorder，
+    /// 生成 FocusCommand 交 rec 子线程（不放入录制 json）。
+    ///
+    /// 接线段模拟 forward_kwin_event 的聚焦处理（track_focus_event 返回值 +
+    /// recorder 回调），验证回调收到正确事件 + 命令生成语义。
+    #[test]
+    fn focus_recorder_receives_events() {
+        use super::super::focus::{FocusCommand, FocusRecorder};
+
+        /// mock FocusRecorder：收集回调的聚焦事件。
+        struct MockFocusRecorder {
+            events: std::sync::Mutex<Vec<FocusEvent>>,
+        }
+        impl FocusRecorder for MockFocusRecorder {
+            fn on_focus(&self, ev: &FocusEvent) {
+                self.events.lock().unwrap().push(*ev);
+            }
+        }
+
+        let mut conn = test_conn();
+        let surf_iface = interface::by_name("wl_surface").unwrap();
+        conn.objects.add_server(100, surf_iface, 1);
+        conn.objects.add_upstream(50, surf_iface, 1);
+        conn.objects.link(100, 50);
+        let recorder = Arc::new(MockFocusRecorder {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        conn.focus_recorder = Some(recorder.clone());
+
+        // 模拟 forward_kwin_event 的聚焦接线段（track + recorder 回调）。
+        let enter = Message::new(1, 0, vec![Argument::Uint(1), Argument::Object(50), Argument::Fixed(0), Argument::Fixed(0)]);
+        let focus_ev = track_focus_event(&mut conn, "wl_pointer", &enter);
+        if let Some(ev) = &focus_ev {
+            if let Some(recorder) = &conn.focus_recorder {
+                recorder.on_focus(ev);
+            }
+        }
+        let leave = Message::new(1, 1, vec![Argument::Uint(2), Argument::Object(50)]);
+        let focus_ev = track_focus_event(&mut conn, "wl_pointer", &leave);
+        if let Some(ev) = &focus_ev {
+            if let Some(recorder) = &conn.focus_recorder {
+                recorder.on_focus(ev);
+            }
+        }
+
+        let recorded = recorder.events.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        // enter → FocusCommand::Focus；leave → FocusCommand::Unfocus。
+        assert_eq!(FocusCommand::from_focus_event(&recorded[0]), FocusCommand::Focus { surface: 100 });
+        assert_eq!(FocusCommand::from_focus_event(&recorded[1]), FocusCommand::Unfocus { surface: 100 });
+    }
+
+    /// 非聚焦事件不回调 FocusRecorder（motion/key 等不生成 rec 命令）。
+    #[test]
+    fn focus_recorder_ignores_non_focus_events() {
+        use super::super::focus::FocusRecorder;
+
+        struct MockFocusRecorder {
+            events: std::sync::Mutex<Vec<FocusEvent>>,
+        }
+        impl FocusRecorder for MockFocusRecorder {
+            fn on_focus(&self, ev: &FocusEvent) {
+                self.events.lock().unwrap().push(*ev);
+            }
+        }
+
+        let mut conn = test_conn();
+        let surf_iface = interface::by_name("wl_surface").unwrap();
+        conn.objects.add_server(100, surf_iface, 1);
+        conn.objects.add_upstream(50, surf_iface, 1);
+        conn.objects.link(100, 50);
+        let recorder = Arc::new(MockFocusRecorder {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        conn.focus_recorder = Some(recorder.clone());
+
+        // wl_pointer.motion（opcode 2）：非聚焦事件，不跟踪也不回调。
+        let motion = Message::new(1, 2, vec![Argument::Uint(1), Argument::Fixed(0), Argument::Fixed(0)]);
+        let focus_ev = track_focus_event(&mut conn, "wl_pointer", &motion);
+        if let Some(ev) = &focus_ev {
+            if let Some(recorder) = &conn.focus_recorder {
+                recorder.on_focus(ev);
+            }
+        }
+        assert!(recorder.events.lock().unwrap().is_empty());
     }
 }

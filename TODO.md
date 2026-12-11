@@ -21,6 +21,7 @@
   - **已排除**：xdg 流程完整（xdg_surface.configure/ack_configure/set_window_geometry/xdg_toplevel.configure/首次 commit 都正常转发）；delete_id/error 映射已修；sendmsg 短写已修（畸形 done 消息）；input_gate 默认打开。
   - **待解**：KWin 为什么经 proxy 时不稳定激活窗口——focus stealing prevention / 窗口映射时序 / client pid 识别 / app_id 都解释不通（xdg_toplevel app_id 一致、xdg 流程一致）。
   - **候选方案**：A. proxy 用 KWin 特有 `org_kde_plasma_window.set_state(active=0x1)` 主动激活窗口（能修复但改变 proxy 透明语义，且 get_window 已 deprecated 需 window 事件拿 internal_window_id）；B. 深挖 KWin 激活差异根源（开 KWin debug 日志/查窗口规则，难但治本）；C. 调整验收标准（动画依赖聚焦是 KWin/es2gears 行为特性，proxy 转发本身正常）。详见 DESIGN.md 8.13「聚焦/节流卡点」。
+   - **rec 架构重构阶段 3 进展（2026-12-11，部分缓解）**：已实现 unfocus 过滤（wl_pointer.leave / wl_keyboard.leave 默认不转发给 app，`focus filter` 命令可配置）+ 聚焦 rec 命令（FocusRecorder -> batch worker，回放期间保持窗口聚焦：unfocus 恢复聚焦，游戏后台不暂停）+ `focus on/off [surface]` 主动激活/失活命令（合成 enter/leave）。**注意**：过滤/合成聚焦只解决「app 侧不知道失焦」+「回放期间窗口保持聚焦」，KWin 侧对未聚焦窗口的节流（frame callback）是 compositor 行为，proxy 无法直接干预——真正「保持窗口激活」需候选方案 A（KWin 私有协议，阶段 1 评估列远期，见 /me/test/phase1-kwin-unfocus-eval.md）。
 - [ ] **3. 增加 x11 支持**：feature gate 化已完成（2026-12-11：Cargo.toml `x11` feature + proxy/x11_bridge.rs mod gate + seat/detect 行为 gate + bin required-features + x11_proto.rs 移出 src/bin/）；**主人裁定 2026-12-11：x11 是远期目标，先关掉走纯 wayland 路**——Cargo.toml `default = []`（x11 默认关，需要时 `--features x11` 显式开启），配套 PROTON_ENABLE_WAYLAND=1 注入（8167f3d）让 proton/wine 走 wayland 路；**标注未完成**，开发目标跟 rootless 放在一起做（见远期目标）。**关 x11 的动机**：避免 Xwayland bridge 全屏黑屏（rootful + -fullscreen 的 root window surface）+ X11 路录制 tap/注入缺失（录制 tap 和注入只支持 wayland 路）。
 
 ## FPS / 性能

@@ -38,6 +38,16 @@
 //! - `rec stop`：保存逻辑子线程化（events 快照 -> 子线程 json 序列化 + 落盘，
 //!   控制平面经 reply channel 等结果，响应语义不变）。
 
+//! rec 架构重构阶段 3（主线程过滤 + 聚焦命令，见 batch.rs / proxy/focus.rs）：
+//! - `focus on [surface]` / `focus off [surface]`：主动激活/失活窗口（合成
+//!   pointer+keyboard enter/leave，经 conn.inject_focus 入队转发线程执行）；
+//! - `focus filter <default|none|all|focus|unfocus>`：修改 focus/unfocus 过滤
+//!   策略（默认 unfocus 过滤、focus 不过滤）；
+//! - `focus show`：查询当前过滤策略 + 聚焦状态；
+//! - 转发线程（proxy）接线 FocusFilter（聚焦过滤）+ FocusRecorder（聚焦
+//!   rec 命令 -> batch worker，不放入录制 json）；回放期间 worker 保持
+//!   窗口聚焦（unfocus 恢复聚焦，游戏后台不暂停）。
+
 pub mod device;
 pub mod batch;
 
@@ -59,7 +69,7 @@ use tracing::{info, warn};
 
 use crate::{
     debug,
-    proxy::{KeyCombo, ModMask},
+    proxy::{KeyCombo, ModMask, focus::FocusFilterPolicy},
     recording::{self, Recorder, RecCommand},
     seat::ControlledApp,
 };
@@ -140,7 +150,7 @@ fn handle_client(
     writeln!(writer, "automate control plane ready")?;
     writeln!(
         writer,
-        "commands: click [x y] | cr [x y] | m [x y] | k <name> | t <text> | s <dur> | i <dur> | l | label <n> <data> | g <n> <flag> | p [n] | c | C | rec arm|mark start|mark end|stop [path]|replay <path> [speed]|export | play <json> | stop"
+        "commands: click [x y] | cr [x y] | m [x y] | k <name> | t <text> | s <dur> | i <dur> | l | label <n> <data> | g <n> <flag> | p [n] | c | C | rec arm|mark start|mark end|stop [path]|replay <path> [speed]|export | play <json> | focus on|off [surface]|filter <default|none|all|focus|unfocus>|show | stop"
     )?;
     let stop = Arc::new(AtomicBool::new(false));
     let mut device = AutoDevice::new(queue, loc, recorder, stop, app, worker, play_stop);
@@ -357,6 +367,8 @@ impl Session {
             "rec" => run_rec(device, &rest),
             // 批量指令回放（rec 架构重构阶段 2：子线程异步执行，见 batch.rs）。
             "play" => run_play(device, &rest),
+            // 聚焦控制 + 过滤策略（rec 架构重构阶段 3，见 proxy/focus.rs）。
+            "focus" => run_focus(device, &rest),
             "stop" => {
                 device.stop.store(true, Ordering::SeqCst);
                 // 无限循环保护：同时停批量指令回放（子线程 50ms 内响应，见 batch.rs）。
@@ -514,6 +526,106 @@ fn run_play(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
                 Err(e) => vec![format!("err play submit: {e}")],
             }
         }
+    }
+}
+
+/// focus 命令动作（[`parse_focus_command`] 输出；run_focus 执行）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusSpec {
+    /// 激活窗口（surface 缺省 = proxy 选最佳）。
+    On(Option<u32>),
+    /// 失活窗口（surface 缺省 = 当前聚焦）。
+    Off(Option<u32>),
+    /// 修改过滤策略。
+    Filter(FocusFilterPolicy),
+    /// 查询状态。
+    Show,
+}
+
+/// focus 命令解析（纯逻辑，供单元测试；错误消息 = 用户可见响应行）。
+///
+/// 子命令语法：`on [surface]` / `off [surface]` / `filter <policy>` /
+/// `show`（surface = app 面 surface id，缺省由 proxy 选）。
+fn parse_focus_command(rest: &[&str]) -> Result<FocusSpec, String> {
+    match rest.first().copied() {
+        Some("on") => Ok(FocusSpec::On(parse_focus_surface(rest.get(1))?)),
+        Some("off") => Ok(FocusSpec::Off(parse_focus_surface(rest.get(1))?)),
+        Some("filter") => match rest.get(1).copied() {
+            Some(name) => FocusFilterPolicy::parse(name)
+                .map(FocusSpec::Filter)
+                .ok_or_else(|| {
+                    format!("err unknown focus filter policy: {name} (default|none|all|focus|unfocus)")
+                }),
+            None => Err("err focus filter needs <default|none|all|focus|unfocus>".into()),
+        },
+        Some("show") => Ok(FocusSpec::Show),
+        Some(other) => Err(format!("err unknown focus subcommand: {other}")),
+        None => Err(
+            "err focus needs <on [surface]|off [surface]|filter <default|none|all|focus|unfocus>|show>"
+                .into(),
+        ),
+    }
+}
+
+/// focus 指令（rec 架构重构阶段 3：聚焦控制 + 过滤策略）。
+///
+/// 子指令：
+/// - `on [surface]`：激活窗口（合成 pointer+keyboard enter；surface 缺省 =
+///   proxy 选当前最佳 surface，commit_count 最多的）。主动激活窗口用
+///   （主人需求：允许修改 focus/unfocus 状态，避免某些游戏在后台不运行）。
+/// - `off [surface]`：失活窗口（合成 pointer+keyboard leave；surface 缺省 =
+///   当前聚焦 surface，无聚焦回退最佳）。
+/// - `filter <policy>`：修改 focus/unfocus 过滤策略（default|none|all|focus|
+///   unfocus，见 [`FocusFilterPolicy::parse`]；默认 default = unfocus 过滤、
+///   focus 不过滤）。
+/// - `show`：查询当前过滤策略 + 聚焦状态。
+///
+/// on/off 经 conn.inject_focus 入队 Action::Focus（非阻塞），转发线程 drain
+/// 后即时合成 enter/leave（input.rs 的 execute_action Focus 分支）。
+fn run_focus(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
+    match parse_focus_command(rest) {
+        Err(e) => vec![e],
+        Ok(FocusSpec::On(surface)) => match device.app.conn().inject_focus(surface, true) {
+            Ok(()) => vec![format!("ok focus on{}", format_focus_surface(surface, "best"))],
+            Err(e) => vec![format!("err focus on: {e}")],
+        },
+        Ok(FocusSpec::Off(surface)) => match device.app.conn().inject_focus(surface, false) {
+            Ok(()) => vec![format!("ok focus off{}", format_focus_surface(surface, "current"))],
+            Err(e) => vec![format!("err focus off: {e}")],
+        },
+        Ok(FocusSpec::Filter(policy)) => {
+            device.app.conn().set_focus_filter_policy(policy);
+            vec![format!("ok focus filter {}", policy.name())]
+        }
+        Ok(FocusSpec::Show) => {
+            let conn = device.app.conn();
+            vec![format!(
+                "focus filter={} focused_surface={:?} app_surface={:?}",
+                conn.focus_filter_policy().name(),
+                conn.focused_surface(),
+                conn.focused_app_surface()
+            )]
+        }
+    }
+}
+
+/// 解析 focus on/off 的 surface 参数：缺省 None（proxy 选最佳/当前聚焦）；
+/// 非数字报错（TCP 行协议，surface 是 app 面 surface id）。
+fn parse_focus_surface(arg: Option<&&str>) -> Result<Option<u32>, String> {
+    match arg {
+        None => Ok(None),
+        Some(s) => s
+            .parse::<u32>()
+            .map(Some)
+            .map_err(|e| format!("bad surface {s}: {e}")),
+    }
+}
+
+/// 聚焦目标描述（响应行用）：显式 surface 或「proxy 选」的缺省说明。
+fn format_focus_surface(surface: Option<u32>, fallback: &str) -> String {
+    match surface {
+        Some(s) => format!(" surface={s}"),
+        None => format!(" (proxy picks {fallback} surface)"),
     }
 }
 
@@ -708,5 +820,73 @@ fn apply_injection(app: &ControlledApp, item: Injection, loc: &Arc<Mutex<(f64, f
                 warn!("inject_key failed: {e}");
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------- 单元测试（focus 命令解析，阶段 3）
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// parse_focus_surface：缺省 None；合法数字 Some；非数字/负数报错。
+    #[test]
+    fn parse_focus_surface_arg() {
+        assert_eq!(parse_focus_surface(None), Ok(None));
+        assert_eq!(parse_focus_surface(Some(&"100")), Ok(Some(100)));
+        assert!(parse_focus_surface(Some(&"abc")).is_err());
+        assert!(parse_focus_surface(Some(&"-1")).is_err()); // 负数拒绝
+        assert!(parse_focus_surface(Some(&"")).is_err()); // 空串拒绝
+    }
+
+    /// parse_focus_command：子命令分发 + 参数解析（on/off surface、filter
+    /// 策略、show、错误路径）。
+    #[test]
+    fn parse_focus_command_dispatch() {
+        // on/off：缺省 surface = None；带 surface = Some。
+        assert_eq!(parse_focus_command(&["on"]), Ok(FocusSpec::On(None)));
+        assert_eq!(parse_focus_command(&["on", "100"]), Ok(FocusSpec::On(Some(100))));
+        assert_eq!(parse_focus_command(&["off"]), Ok(FocusSpec::Off(None)));
+        assert_eq!(parse_focus_command(&["off", "5"]), Ok(FocusSpec::Off(Some(5))));
+        // filter：五种策略名。
+        assert_eq!(
+            parse_focus_command(&["filter", "default"]),
+            Ok(FocusSpec::Filter(FocusFilterPolicy::Default))
+        );
+        assert_eq!(
+            parse_focus_command(&["filter", "none"]),
+            Ok(FocusSpec::Filter(FocusFilterPolicy::Pass))
+        );
+        assert_eq!(
+            parse_focus_command(&["filter", "all"]),
+            Ok(FocusSpec::Filter(FocusFilterPolicy::Block))
+        );
+        assert_eq!(
+            parse_focus_command(&["filter", "focus"]),
+            Ok(FocusSpec::Filter(FocusFilterPolicy::FocusOnly))
+        );
+        assert_eq!(
+            parse_focus_command(&["filter", "unfocus"]),
+            Ok(FocusSpec::Filter(FocusFilterPolicy::UnfocusOnly))
+        );
+        // show。
+        assert_eq!(parse_focus_command(&["show"]), Ok(FocusSpec::Show));
+        // 错误路径：缺策略 / 未知策略 / 缺子命令 / 未知子命令 / 非法 surface。
+        assert!(parse_focus_command(&["filter"]).is_err());
+        assert!(parse_focus_command(&["filter", "xx"]).is_err());
+        assert!(parse_focus_command(&[]).is_err());
+        assert!(parse_focus_command(&["xx"]).is_err());
+        assert!(parse_focus_command(&["on", "abc"]).is_err());
+    }
+
+    /// 错误消息可读性：未知策略/子命令的 err 消息含提示。
+    #[test]
+    fn parse_focus_command_error_messages() {
+        let err = parse_focus_command(&["filter", "xx"]).unwrap_err();
+        assert!(err.contains("unknown focus filter policy"));
+        let err = parse_focus_command(&["xx"]).unwrap_err();
+        assert!(err.contains("unknown focus subcommand"));
+        let err = parse_focus_command(&[]).unwrap_err();
+        assert!(err.contains("focus needs"));
     }
 }
