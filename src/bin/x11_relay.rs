@@ -28,7 +28,20 @@
 use std::io::{Read, Write};
 use std::os::unix::io::FromRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::{Arc, Mutex};
 use std::thread;
+
+mod x11_proto;
+use x11_proto::{event_len, get_image_reply_payload, parse_reply, parse_request, GET_IMAGE_REQUEST};
+
+/// capture 状态（GetImage 请求记录 + 像素收集）。
+struct CaptureState {
+    width: u16,
+    height: u16,
+    depth: u8,
+    pixels: Vec<u8>,
+    done: bool,
+}
 
 /// bind abstract socket（@/tmp/.X11-unix/X<display>），libc 直接 bind + listen。
 fn bind_abstract(display: &str) -> std::io::Result<UnixListener> {
@@ -186,6 +199,12 @@ fn consume_xconnect(r: &mut impl Read) -> std::io::Result<()> {
             u16::from_be_bytes([head[a], head[b]])
         }
     };
+    // 调试：打印程序 Xconnect 头部字段（对比 Xlib 授权字段布局）。
+    eprintln!(
+        "x11_relay: app Xconnect head: byte_order={} major={} minor={} name_len={} data_len={} auth_name_len={} auth_data_len={}",
+        head[0] as char, head[2], head[3],
+        rd16(4, 5), rd16(6, 7), rd16(8, 9), rd16(10, 11),
+    );
     let align4 = |x: usize| (x + 3) / 4 * 4;
     let rest = align4(rd16(4, 5) as usize * 4)
         + align4(rd16(6, 7) as usize * 4)
@@ -193,6 +212,9 @@ fn consume_xconnect(r: &mut impl Read) -> std::io::Result<()> {
         + align4(rd16(10, 11) as usize * 4);
     let mut buf = vec![0u8; rest];
     r.read_exact(&mut buf)?;
+    if !buf.is_empty() {
+        eprintln!("x11_relay: app Xconnect rest ({} bytes): {:02x?}", buf.len(), &buf[..buf.len().min(64)]);
+    }
     Ok(())
 }
 
@@ -285,7 +307,7 @@ fn relay_one(app_stream: UnixStream, upstream: &str, cookie: &[u8]) -> std::io::
     consume_xconnect(&mut app_read)?;
 
     // 2. 连上游 Xwayland，发 relay 自己的 Xconnect（带 cookie）。
-    let mut up_stream = connect_abstract(upstream)?;
+    let up_stream = connect_abstract(upstream)?;
     let mut up_read = up_stream.try_clone().expect("try_clone upstream");
     let mut up_write = up_stream;
     up_write.write_all(&build_xconnect(cookie))?;
@@ -296,38 +318,125 @@ fn relay_one(app_stream: UnixStream, upstream: &str, cookie: &[u8]) -> std::io::
     relay_setup(&mut up_read, &mut app_write)?;
     eprintln!("x11_relay: handshake done, relaying bytes");
 
-    // 4. 双向字节透明代理。
+    // 4. 双向代理（X 协议感知：按协议头长度计算转发整块；识别 GetImage capture）。
     let mut up_w2 = up_write.try_clone().expect("try_clone up write");
     let mut app_r2 = app_write.try_clone().expect("try_clone app read");
+    let capture: Arc<Mutex<Option<CaptureState>>> = Arc::new(Mutex::new(None));
+    let cap_up = capture.clone();
+    let cap_app = capture.clone();
+
+    // 程序 -> 上游：解析请求头算长度转发整块；识别 GetImage（opcode 73）记录 capture。
     thread::spawn(move || {
-        let mut buf = [0u8; 65536];
+        let mut head = [0u8; 4];
         loop {
-            match app_r2.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if up_w2.write_all(&buf[..n]).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
+            if app_r2.read_exact(&mut head).is_err() {
+                break;
+            }
+            let h = parse_request(&head);
+            let total = h.length_units as usize * 4;
+            if total < 4 {
+                break;
+            }
+            let mut body = vec![0u8; total - 4];
+            if app_r2.read_exact(&mut body).is_err() {
+                break;
+            }
+            if up_w2.write_all(&head).is_err() || up_w2.write_all(&body).is_err() {
+                break;
+            }
+            if h.opcode == GET_IMAGE_REQUEST && body.len() >= 40 {
+                // GetImage 请求布局：head(4)+drawable(32)+x(2)+y(2)+w(2)+h(2)+pad(16)
+                let w = u16::from_le_bytes([body[36], body[37]]);
+                let ht = u16::from_le_bytes([body[38], body[39]]);
+                *cap_up.lock().unwrap() = Some(CaptureState {
+                    width: w,
+                    height: ht,
+                    depth: 0,
+                    pixels: Vec::new(),
+                    done: false,
+                });
+                eprintln!("x11_relay: GetImage request {w}x{ht}, capture armed");
             }
         }
         eprintln!("x11_relay: app->upstream closed");
     });
+    // 上游 -> 程序：解析 type 算长度转发整块；capture armed 时解析 GetImage 响应像素。
     thread::spawn(move || {
-        let mut buf = [0u8; 65536];
+        let mut type_byte = [0u8; 1];
         loop {
-            match up_read.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if app_write.write_all(&buf[..n]).is_err() {
+            if up_read.read_exact(&mut type_byte).is_err() {
+                break;
+            }
+            let t = type_byte[0];
+            let body_len = match t {
+                0 => {
+                    // Reply：头 8 bytes（type+setup+sequence+length），length*4 = 总长。
+                    let mut rest = [0u8; 7];
+                    if up_read.read_exact(&mut rest).is_err() {
                         break;
                     }
+                    let head = [t, rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6]];
+                    let rh = parse_reply(&head);
+                    let total = rh.length_units as usize * 4;
+                    total.saturating_sub(8)
                 }
-                Err(_) => break,
+                1 => event_len(t).saturating_sub(1), // Event：总长 32
+                2 => x11_proto::ERROR_REPLY_LEN - 1, // Error：总长 32
+                _ => break,                          // 未知 type：保守断开
+            };
+            let mut body = vec![0u8; body_len];
+            if body_len > 0 && up_read.read_exact(&mut body).is_err() {
+                break;
+            }
+            if app_write.write_all(&type_byte).is_err() || app_write.write_all(&body).is_err() {
+                break;
+            }
+            // capture：armed 且未 done 时，把 Reply 的像素段收集（depth 32 假设）。
+            if t == 0 {
+                let mut cap = cap_app.lock().unwrap();
+                if let Some(c) = cap.as_mut() {
+                    if !c.done {
+                        // GetImage 响应 = 头 8 + depth(1)+pad(3)+visual(4) + 像素。
+                        let full = [&type_byte[..], &body[..]].concat();
+                        if let Some(payload) = get_image_reply_payload(&full) {
+                            c.depth = full[8]; // depth 字段在头 8 之后第 1 字节
+                            c.pixels.extend_from_slice(payload);
+                            if c.pixels.len() as u64 >= c.width as u64 * c.height as u64 * 4 {
+                                c.done = true;
+                                save_capture_ppm(c);
+                            }
+                        }
+                    }
+                }
             }
         }
         eprintln!("x11_relay: upstream->app closed");
     });
     Ok(())
+}
+
+/// capture 像素存 PPM（depth 32 RGBA -> RGB；非 32 存 raw + 警告）。
+fn save_capture_ppm(cap: &CaptureState) {
+    let path = format!("/me/test/x11_relay_capture_{}x{}.ppm", cap.width, cap.height);
+    if cap.depth != 32 {
+        eprintln!(
+            "x11_relay: capture depth={} (expect 32), raw pixels {} bytes -> {} (no ppm)",
+            cap.depth,
+            cap.pixels.len(),
+            path.replace(".ppm", ".raw")
+        );
+        let raw_path = path.replace(".ppm", ".raw");
+        let _ = std::fs::write(&raw_path, &cap.pixels);
+        return;
+    }
+    // depth 32 RGBA -> PPM RGB（每 4 字节取 R,G,B）。
+    let ppm = format!("P6\n{} {}\n255\n", cap.width, cap.height);
+    let mut out = ppm.into_bytes();
+    for px in cap.pixels.chunks_exact(4) {
+        out.extend_from_slice(&px[0..3]);
+    }
+    match std::fs::write(&path, &out) {
+        Ok(()) => eprintln!("x11_relay: capture saved -> {path} ({}x{})", cap.width, cap.height),
+        Err(e) => eprintln!("x11_relay: capture save failed: {e}"),
+    }
 }

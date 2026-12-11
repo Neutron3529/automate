@@ -15,7 +15,7 @@
   - 现状：rootful glxgears ~282 vs KWin 对照 ~299（均 vsync 限制）；真实帧率待主人环境实测（若关 vsync 可行再做开/不开 automate 对比）。
 
 ## 远期目标（主人裁定暂不做，中期优先）
-- [ ] **X11 relay 方案落地**（主人想法，2026-12-11 原型验证，见 DESIGN.md 8.11）：automate 不启动 Xwayland、只转发 X11 协议到外部 Xwayland。原型 `src/bin/x11_relay.rs` 转发机制验证工作（abstract socket 监听 + 握手 MITM + 字节透明代理），但 KWin Xwayland 认证拒绝 relay 授权字段（reason "Authorization required..."），窗口显示验证被阻塞。落地前需：① 解决认证（无认证 Xwayland 外部提供 / 调试授权字段格式 + 正确读 cookie）② X11 路 MITM 能力（注入/录制/capture）另设计。Wayland 路现状已天然延迟转发（程序连入才连 upstream），无需改。
+- [ ] **X11 relay 方案落地**（主人想法，2026-12-11 原型验证，见 DESIGN.md 8.11）：automate 不启动 Xwayland、只转发 X11 协议到外部 Xwayland。原型 `src/bin/x11_relay.rs` 转发机制验证工作（abstract socket 监听 + 握手 MITM + 字节透明代理），但 KWin Xwayland 认证拒绝 relay 授权字段（reason "Authorization required..."），窗口显示验证被阻塞。X 协议解析器 `src/bin/x11_proto.rs` 已写（请求/响应/事件/错误头 + GetImage opcode 73 + capture 像素，6 单测过），relay 集成 capture 截图（PPM/raw），认证解决后可验证。落地前需：① 解决认证（XAUTHORITY 格式破解 / 主人提供 cookie / 无认证 Xwayland 外部提供）② capture 端到端验证。Wayland 路现状已天然延迟转发（程序连入才连 upstream），无需改。
 - [ ] **rootless -wm client 方案**：bridge Xwayland rootless 模式 WM 深挖。2026-12-11 源码级调研（Xwayland 24.1.15）：WM 识别 = root 上 SubstructureRedirect mask 的 client（`wm_client_id`，xwl_change_window_attributes）；`wm_client_id` 无清除逻辑（WM 断开残留）；坑未 100% 定位（strace 被 Yama 挡）。修复方向：WM client 保持连接 + 完整 WM 事件循环（处理 MapRequest）/ 上游报 issue / 试新版本。详见 DESIGN.md 8.10 调研补充。
   - 现状替代：rootful（-geometry 物理 + -dpi + -fullscreen + 放置 WM client），工作正常。
 

@@ -793,6 +793,16 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
   3. 「automate 不启动 xwayland」要求 Xwayland **外部提供**：无认证 Xwayland 需主人/系统启动；KWin Xwayland 有认证（拒绝 relay 授权字段）。
 - 建议：X11 路 relay 方案若要落地，先解决认证（无认证 Xwayland 外部提供 / 或调试授权字段格式 + 正确读 cookie）；否则保留现有 bridge Xwayland rootful 方案（已验证可用，见 8.10）作为 X11 路。Wayland 路现状已满足延迟转发，无需改。
 
+**认证调试发现（2026-12-11 续）**：
+- 程序（Xlib）无 cookie 连 relay 时 Xconnect 授权字段全 0（name_len/data_len/auth_name_len/auth_data_len = 0，relay 调试打印确认）；
+- KWin Xwayland 拒绝 relay 带 cookie 的 Xconnect，reason = "Authorization required, but no authorization protocol specified"（上游响应可解析）——relay 授权字段格式未被上游识别，待调试；
+- XAUTHORITY（/run/user/1000/xauth_*）格式**非标准**：常规 Xauthority 解析（family/addr-len/address/display/name-len/name/data-len/data 大端）对不上字段边界（display 字段值异常、条目长度不规则），cookie 值肉眼可从 hex 读出（MIT-MAGIC-COOKIE-1 后 16 字节，重复 4 次）但用它连上游仍被拒；「直接读取 XAUTHORITY 利用相同 Xwayland」路线待格式破解或主人提供 cookie。
+
+**X 协议解析（主人指令 2026-12-11：解析系统到程序方向为主，程序到系统方向只需要截图）**：
+- `src/bin/x11_proto.rs`：X core 协议头解析器——请求头（opcode+data+length units）/ 响应头（type=0+sequence+length units）/ 事件（总长 32）/ 错误（总长 32）/ GetImage 请求 opcode 73（x11rb-protocol xproto::GET_IMAGE_REQUEST）/ GetImage 响应像素段（头 16 bytes 后）；6 个单元测试全过。
+- relay 代理循环集成（`src/bin/x11_relay.rs`）：程序→上游方向按请求头 length 算整块转发 + 识别 GetImage（opcode 73）记录 capture（width/height 从请求解析）；上游→程序方向按 type（0=Reply/1=Event/2=Error）算整块转发 + capture armed 时收集 GetImage 响应像素存 PPM（depth 32 RGBA→RGB；非 32 存 raw + 警告）。
+- 验证限制：认证阻塞（上游拒绝 relay 授权字段）导致 capture 端到端验证未做成；解析器单元测试全过，集成代码编译过。认证解决后可直接验证截图。
+
 ---
 
 ## 9. 待确认项（实施中落实）
