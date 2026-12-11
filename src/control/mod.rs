@@ -214,7 +214,7 @@ fn handle_client(
     writeln!(writer, "automate control plane ready")?;
     writeln!(
         writer,
-        "commands: click [x y] | cr [x y] | m [x y] | k <name> | t <text> | s <dur> | i <dur> | l | label <n> <data> | g <n> <flag> | p [n] | c | C | rec arm|mark start|mark end|stop [path]|replay <path> [speed]|export | play <json> | focus on|off [surface]|filter <default|none|all|focus|unfocus>|show | stop"
+        "commands: click [x y] | cr [x y] | m [x y] | k <name> | t <text> | s <dur> | i <dur> | l | label <n> <data> | g <n> <flag> | p [n] | c | C | rec arm|mark start|mark end|stop [path]|replay <path> [speed]|export | play <json> | focus on|off [surface]|filter <default|none|all|focus|unfocus>|show | capture [path] | stop"
     )?;
     let stop = Arc::new(AtomicBool::new(false));
     let mut device = AutoDevice::new(queue, loc, recorder, stop, app, worker, play_stop);
@@ -433,6 +433,10 @@ impl Session {
             "play" => run_play(device, &rest),
             // 聚焦控制 + 过滤策略（rec 架构重构阶段 3，见 proxy/focus.rs）。
             "focus" => run_focus(device, &rest),
+            // 截图（capture 功能：ControlledApp::capture → conn.capture_frame，
+            // 读回 wl_shm/dmabuf 帧解码为 RGB，保存 PPM；主人「直接使用 capture
+            // 功能截图」——不经外部工具，走 automate 自身的帧捕获）。
+            "capture" => run_capture(device, &rest),
             "stop" => {
                 device.stop.store(true, Ordering::SeqCst);
                 // 无限循环保护：同时停批量指令回放（子线程 50ms 内响应，见 batch.rs）。
@@ -727,6 +731,46 @@ fn run_focus(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
             )]
         }
     }
+}
+
+/// capture 命令：截图（ControlledApp::capture → conn.capture_frame，读回
+/// wl_shm/dmabuf 帧解码为 RGB，保存 PPM）。主人「直接使用 capture 功能截图」
+/// ——不经外部工具（spectacle 等），走 automate 自身的帧捕获。
+/// path 缺省 /me/fakehome/automate/capture.ppm；需要 PNG 可用 ImageMagick
+/// convert 转（PPM 无需编码库，capture 模块不依赖 image crate）。
+fn run_capture(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
+    let path = rest
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/me/fakehome/automate/capture.ppm"));
+    match device.app.capture() {
+        Ok(frame) => match save_ppm(&path, &frame) {
+            Ok(()) => vec![format!(
+                "capture saved: {} ({}x{}, rgb={})",
+                path.display(),
+                frame.width,
+                frame.height,
+                frame.rgb.len()
+            )],
+            Err(e) => vec![format!("err capture save: {e}")],
+        },
+        Err(e) => vec![format!("err capture: {e}")],
+    }
+}
+
+/// CapturedFrame 保存为 PPM（P6 二进制格式，rgb 直接写；PPM 无需编码库，
+/// 需要 PNG 可用 ImageMagick convert 转）。
+fn save_ppm(
+    path: &std::path::Path,
+    frame: &crate::proxy::types::CapturedFrame,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut f = std::fs::File::create(path)?;
+    write!(f, "P6\n{} {}\n255\n", frame.width, frame.height)?;
+    f.write_all(&frame.rgb)?;
+    Ok(())
 }
 
 /// 解析 focus on/off 的 surface 参数：缺省 None（proxy 选最佳/当前聚焦）；
