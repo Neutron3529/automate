@@ -835,6 +835,8 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 
 **根因假设链补充（2026-12-11 续 2）**：conn.rs:902 proxy advertise global 版本 = `min(KWin_adv, iface_ver)`，bind 协商版本 = advertised。Wayland 版本裁剪语义下被跳过的事件（since > 协商版本）字节流里**不出现**（不占位），proxy 按 0.32 全序解析 KWin 字节流时把后续事件字节错位解析成前序事件 → opcode/args 错 → 转发给 es2gears 错 → 重试失败。验证方向：打印 proxy advertise/bind 协商版本 vs KWin advertise 版本；修复方向：版本协商对齐（advertise 版本 = bind 协商版本）或者 feedback 等复杂事件字节透明转发。
 
+**验证非确定性观察（2026-12-11 续 3）**：es2gears_wayland 连 proxy seat 行为**非确定性**——一次跑（proxy_seat_fix.log）es2gears 走到 bind wl_shm 阶段（proxy 转发 wl_shm format/wp_presentation 事件后 forward loop dead round 47）；多次跑（dbg2/3/4）es2gears 在 bind global **之前**就 EGLUT 失败（proxy 0 条转发消息）。EGLUT: failed to initialize EGL display 发生在 EGL wayland 平台初始化（eglGetPlatformDisplay/eglInitialize 阶段，bind global 前），与 proxy 转发语义无关的可能性存在；但 fix.log 那次 es2gears 走得更远说明 proxy 转发对部分路径工作。深度定位需要稳定验证环境（es2gears 非确定性 + test-client 编译依赖失败）或者主人环境复现 + `AUTOMATE_PROXY_DEBUG=1` 日志对照。
+
 ---
 
 ## 9. 待确认项（实施中落实）
