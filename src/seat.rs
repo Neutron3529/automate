@@ -44,11 +44,12 @@ use crate::{
     proxy::{
         AppConn, AppId, CapturedFrame, KeyCombo, ModMask, ProxyError, ProxySeat, Result,
         SeatConfig as ProxySeatConfig, TapSink, TappedEvent, Transport, focus::FocusRecorder,
+        probe_upstream_output,
     },
     recording::{Recorder, RecCommand},
 };
 #[cfg(feature = "x11")]
-use crate::proxy::{probe_upstream_output, X11Bridge};
+use crate::proxy::X11Bridge;
 
 /// 指针按钮码（Linux input 事件码，如 BTN_LEFT = 0x110）。
 /// DESIGN.md 3.6 的 `PointerButton` 用 u32 input 码实现（proxy 注入 API 同款）。
@@ -92,7 +93,15 @@ pub struct LaunchOpts {
 /// ControlledApp 的共享内部状态（Arc 共享：seat.apps 与 launch 返回值同一份）。
 struct AppInner {
     /// proxy 连接句柄（注入/capture/tap/闸门；ProxySeat 持有所有权，这里持共享句柄）。
-    conn: Arc<AppConn>,
+    /// Mutex：分辨率自动连接规则（on_new_connection 延迟 5 秒比较）与
+    /// capture_select 手工选定都要替换绑定（更新到分辨率最大的连接）。
+    conn: Mutex<Arc<AppConn>>,
+    /// proxy seat 句柄（Clone 浅拷贝，Inner 全 Arc 共享）：capture_10/
+    /// capture_all 遍历连接 + 分辨率自动规则读连接用。
+    proxy: ProxySeat,
+    /// 分辨率自动连接规则失效标志（主人裁定 2026-12-12）：capture_select
+    /// 手工选定 / 注入成功（连接活着 = 绑定有效）后置 true，自动规则跳过。
+    auto_rule_disabled: AtomicBool,
     /// bwrap 主进程 pid（detect 进程树穿透根 + stop 时 kill(-pid) 进程组）。
     bwrap_pid: u32,
     /// 观测后的实际 transport（launch 第⑤步观测确定）。
@@ -103,6 +112,18 @@ struct AppInner {
     record_path: Mutex<Option<PathBuf>>,
     /// tap 是否已 attach（防 rec arm 重复 attach 导致 tap 回调重复记录）。
     tap_attached: AtomicBool,
+}
+
+impl AppInner {
+    /// 当前绑定的连接句柄（锁内 clone；注入/ capture / 分辨率比较用）。
+    fn conn(&self) -> Arc<AppConn> {
+        self.conn.lock().unwrap().clone()
+    }
+
+    /// 替换绑定连接（分辨率自动规则 / capture_select 手工选定用）。
+    fn set_conn(&self, conn: Arc<AppConn>) {
+        *self.conn.lock().unwrap() = conn;
+    }
 }
 
 /// 已启动应用的受控句柄（seat.launch 返回；DESIGN.md 3.6 接口签名）。
@@ -116,8 +137,16 @@ pub struct ControlledApp {
 
 impl ControlledApp {
     /// 注入一次点击（surface-local 坐标，DESIGN.md 6；button 为 input 码）。
+    ///
+    /// 注入成功（连接活着 = 绑定有效）后置 auto_rule_disabled（分辨率自动
+    /// 连接规则失效，主人裁定 2026-12-12）。
     pub fn click(&self, x: f64, y: f64, button: PointerButton, count: u32) -> Result<()> {
-        self.inner.conn.inject_click(x, y, button, count)
+        let conn = self.inner.conn();
+        let r = conn.inject_click(x, y, button, count);
+        if r.is_ok() {
+            self.mark_binding_confirmed();
+        }
+        r
     }
 
     /// 按下组合键（press + release 完整动作）。
@@ -126,25 +155,44 @@ impl ControlledApp {
     /// keycode -> KeyCombo 的映射由 proxy 内部负责（keysym 名 -> evdev 权威表）。
     pub fn press_key(&self, combo: &str) -> Result<()> {
         let kc = parse_key_combo(combo);
-        self.inner.conn.inject_key(&kc, true)?;
+        let conn = self.inner.conn();
+        conn.inject_key(&kc, true)?;
         // press/release 之间留一点间隔，避免 app 把两次事件当同一次抖动合并。
         std::thread::sleep(Duration::from_millis(10));
-        self.inner.conn.inject_key(&kc, false)
+        let r = conn.inject_key(&kc, false);
+        if r.is_ok() {
+            self.mark_binding_confirmed();
+        }
+        r
     }
 
-    /// 注入文本（逐字符合成按键）。
+    /// 注入文本（逐字符合成按键）。注入成功后置 auto_rule_disabled。
     pub fn type_text(&self, text: &str) -> Result<()> {
-        self.inner.conn.inject_text(text)
+        let r = self.inner.conn().inject_text(text);
+        if r.is_ok() {
+            self.mark_binding_confirmed();
+        }
+        r
     }
 
-    /// 注入滚动（离散格数，正 = 右/下）。
+    /// 注入滚动（离散格数，正 = 右/下）。注入成功后置 auto_rule_disabled。
     pub fn scroll(&self, dx: i32, dy: i32) -> Result<()> {
-        self.inner.conn.inject_scroll(dx, dy)
+        let r = self.inner.conn().inject_scroll(dx, dy);
+        if r.is_ok() {
+            self.mark_binding_confirmed();
+        }
+        r
     }
 
     /// 抓当前帧（RGB，surface-local 尺寸；GPU/dmabuf 应用返回 Err(NoShmFrame)）。
+    ///
+    /// capture 成功（连接活着 = 绑定有效）后置 auto_rule_disabled。
     pub fn capture(&self) -> Result<CapturedFrame> {
-        self.inner.conn.capture_frame()
+        let r = self.inner.conn().capture_frame();
+        if r.is_ok() {
+            self.mark_binding_confirmed();
+        }
+        r
     }
 
     /// 录制：把 record::Recorder 接到 conn 的 tap（app 收到真实输入前回调）。
@@ -158,16 +206,17 @@ impl ControlledApp {
             warn!("attach_recorder: tap already attached, ignore duplicate");
             return;
         }
-        self.inner
-            .conn
-            .set_tap(Box::new(SharedRecorderTap { rec }));
-        info!("recorder attached to app tap (app_id={})", self.inner.conn.app_id());
+        self.inner.conn().set_tap(Box::new(SharedRecorderTap { rec }));
+        info!(
+            "recorder attached to app tap (app_id={})",
+            self.inner.conn().app_id()
+        );
     }
 
     /// 输入闸门（回放过滤人工操作）：转发 conn.set_input_gate。
     /// open=true（默认）正常转发真实输入；false 只放行 inject_* 注入事件。
     pub fn set_input_gate(&self, open: bool) {
-        self.inner.conn.set_input_gate(open);
+        self.inner.conn().set_input_gate(open);
     }
 
     /// 观测后的实际 transport。
@@ -177,7 +226,7 @@ impl ControlledApp {
 
     /// 应用真身 pid（SO_PEERCRED，非 bwrap pid）。
     pub fn pid(&self) -> u32 {
-        self.inner.conn.pid()
+        self.inner.conn().pid()
     }
 
     /// bwrap 主进程 pid（detect 进程树穿透根）。
@@ -187,12 +236,43 @@ impl ControlledApp {
 
     /// proxy 连接 id。
     pub fn app_id(&self) -> AppId {
-        self.inner.conn.app_id()
+        self.inner.conn().app_id()
     }
 
     /// 连接句柄（control 注入后端用：Injection 映射到 conn.inject_*）。
-    pub fn conn(&self) -> &Arc<AppConn> {
-        &self.inner.conn
+    /// 返回 clone 的 Arc<AppConn>（绑定可被自动规则/ capture_select 替换，
+    /// 这里取的是**调用时刻**的绑定）。
+    pub fn conn(&self) -> Arc<AppConn> {
+        self.inner.conn()
+    }
+
+    /// proxy seat 句柄（capture_10/capture_all 遍历连接 + screen_size 用）。
+    pub fn proxy(&self) -> &ProxySeat {
+        &self.inner.proxy
+    }
+
+    /// 手工选定绑定连接（capture_select 命令）：替换当前绑定。
+    ///
+    /// 注意：tap/recorder 保持在旧连接上（自动规则/手工选定只替换 conn；
+    /// 录制 tap 迁移属于边缘场景，见报告遗留问题）。
+    pub fn set_conn(&self, conn: Arc<AppConn>) {
+        *self.inner.conn.lock().unwrap() = conn;
+    }
+
+    /// 分辨率自动连接规则失效（capture_select 手工选定 / 注入成功）。
+    pub fn disable_auto_rule(&self) {
+        self.inner.auto_rule_disabled.store(true, Ordering::SeqCst);
+    }
+
+    /// 分辨率自动连接规则是否已失效（查询；debug/测试用）。
+    pub fn auto_rule_disabled(&self) -> bool {
+        self.inner.auto_rule_disabled.load(Ordering::SeqCst)
+    }
+
+    /// 注入/capture 成功后置失效标志（绑定已确认，自动规则不再跑）。
+    /// pub：control 层 apply_injection（注入消费线程）成功后也要置位。
+    pub fn mark_binding_confirmed(&self) {
+        self.inner.auto_rule_disabled.store(true, Ordering::SeqCst);
     }
 
     /// 录制器（launch 时 record_path 存在则已建好；控制平面 rec 指令操作它）。
@@ -256,63 +336,6 @@ fn parse_key_combo(s: &str) -> KeyCombo {
 }
 
 // ------------------------------------------------------------------
-// 阶段 A：bind_app_conn 按 app_id 识别主游戏连接（辅助工具黑名单）
-// ------------------------------------------------------------------
-
-/// 辅助工具 app_id 黑名单（阶段 A：bind_app_conn 按 app_id 识别主游戏连接）。
-///
-/// wine/Proton 启动目标游戏会建立多条 wayland 连接（实测 PvZ：ProtonFixes 修复
-/// 工具先建立、短生命周期初始化后关闭；wine server；游戏主连接后建立、长生命
-/// 周期）。bind_app_conn 若绑到短生命周期的辅助连接，capture/inject 会因
-/// conn.dead=true 报 connection closed。这里匹配 xdg_toplevel.set_app_id 旁路
-/// 记录的 app_id 字符串（见 proxy/conn.rs 的 record_xdg_app_id），命中即视为
-/// 辅助工具（bind_app_conn 的 select_primary_app 跳过它）。
-///
-/// 匹配策略：**精确小写匹配**（保守，防误伤主游戏连接——主 app_id 含辅助词
-/// 如 "SteamPunk" 不等于 "steam"；新增辅助工具时追加条目即可）。
-const AUXILIARY_APP_IDS: &[&str] = &[
-    "protonfixes",
-    "proton",
-    "wine",
-    "steam",
-    "steamwebhelper",
-    "gameoverlayrenderer",
-    "gamescope",
-    "pressure-vessel",
-    "xwayland",
-    "xvfb",
-];
-
-/// app_id 是否辅助工具（黑名单命中；大小写不敏感精确匹配）。
-fn is_auxiliary_app_id(app_id: &str) -> bool {
-    let lower = app_id.to_lowercase();
-    AUXILIARY_APP_IDS.contains(&lower.as_str())
-}
-
-/// 从新增连接（after）里选出主游戏连接（阶段 A：bind_app_conn 决策①）。
-///
-/// 选择逻辑：
-/// 1. 优先选 app_id **非空且不在辅助工具黑名单**的连接（主游戏连接）；
-/// 2. 全是辅助连接（主游戏连接还没建立）或 app_id 全空/未记录：返回 None，
-///    由调用方降级（保持现有 after.first() 行为 + warn 日志，见 bind_app_conn）。
-///
-/// `app_id_of`：AppId → xdg_toplevel app_id 字符串（None = 未记录）。抽成纯函数
-/// 便于单元测试（bind_app_conn 经 self.proxy.app 闭包接入真实连接）。
-fn select_primary_app(
-    after: &[AppId],
-    app_id_of: impl Fn(AppId) -> Option<String>,
-) -> Option<AppId> {
-    for &id in after {
-        if let Some(aid) = app_id_of(id) {
-            if !aid.is_empty() && !is_auxiliary_app_id(&aid) {
-                return Some(id);
-            }
-        }
-    }
-    None
-}
-
-// ------------------------------------------------------------------
 // AutomateSeat：proxy seat + bridge + apps 编排（DESIGN.md 3.6）
 // ------------------------------------------------------------------
 
@@ -331,6 +354,10 @@ pub struct AutomateSeat {
     bridge: Mutex<Option<()>>,
     /// 已启动应用（app_id -> ControlledApp；shutdown 时逐个 stop 清理）。
     apps: Mutex<HashMap<AppId, ControlledApp>>,
+    /// 分辨率自动连接规则的绑定目标（launch 时更新为最新 AppInner；
+    /// on_new_connection 延迟线程经它比较/替换绑定，见 auto_rule_compare）。
+    /// Arc 共享：new 里注册回调时 clone 给延迟线程，launch 时更新。
+    bound: Arc<Mutex<Option<Arc<AppInner>>>>,
     /// 主循环信号（透传给 launcher::spawn_target）。
     loop_signal: LoopSignal,
     /// transport 观测延迟再确认间隔（x11 feature 关时不读，保留字段保持布局）。
@@ -347,6 +374,22 @@ impl AutomateSeat {
         let proxy = ProxySeat::start(cfg.proxy)?;
         info!("proxy seat started: {} -> {}", proxy.socket_name(), proxy.socket_path().display());
 
+        // 屏幕分辨率探测（pooling 压缩判断基准，capture_10/capture_all 用；
+        // 主人裁定 2026-12-12）：连 upstream socket 收 wl_output.mode（probe.rs，
+        // 物理分辨率）。x11 feature 下同时用于 bridge Xwayland -geometry/-dpi。
+        // 探测失败：wayland-only 时 screen_size = None（capture 跳过 pooling
+        // 判断直接保存原图）；x11 时 bridge fallback 640x480/96（行为不回退）。
+        let probe_info = probe_upstream_output(&proxy.upstream_socket_path()).ok();
+        if let Some(info) = &probe_info {
+            info!(
+                "upstream output probed: {}x{} @ {}dpi",
+                info.phys_width, info.phys_height, info.dpi
+            );
+            proxy.set_screen_size(info.phys_width, info.phys_height);
+        } else {
+            warn!("upstream output probe failed: pooling 判断不可用（capture 直接保存原图）");
+        }
+
         // bridge（双路全开：启动即建；方案 B socket 见 DESIGN.md 8.8）。
         #[cfg(feature = "x11")]
         let socket_dir = cfg
@@ -355,21 +398,13 @@ impl AutomateSeat {
         // bridge Xwayland 的 -geometry/-dpi 参数来源（2026-12-10 根因修复，见
         // probe.rs）：rootful Xwayland 的 screen 尺寸是 fixed output（缺省
         // 640x480，不受 wl_output 事件影响），X11 应用看到 640x480 屏幕分辨率
-        // 过低。启动前探测 upstream compositor 输出：物理分辨率（-geometry）+
-        // 本机 DPI（-dpi，96 * 缩放比例）。探测失败 fallback 640x480/96（与
-        // Xwayland 缺省一致，行为不回退）。
+        // 过低。探测结果（上面统一探测）：物理分辨率（-geometry）+ 本机 DPI
+        // （-dpi，96 * 缩放比例）。探测失败 fallback 640x480/96（与 Xwayland
+        // 缺省一致，行为不回退）。
         #[cfg(feature = "x11")]
-        let upstream_socket = proxy.upstream_socket_path();
-        #[cfg(feature = "x11")]
-        let (geom, dpi) = match probe_upstream_output(&upstream_socket) {
-            Ok(info) => {
-                info!("bridge geometry/dpi probed: {}x{} @ {}dpi", info.phys_width, info.phys_height, info.dpi);
-                ((info.phys_width, info.phys_height), info.dpi)
-            }
-            Err(e) => {
-                warn!("upstream output probe failed, fallback 640x480 @ 96dpi: {e}");
-                ((640, 480), 96)
-            }
+        let (geom, dpi) = match probe_info {
+            Some(info) => ((info.phys_width, info.phys_height), info.dpi),
+            None => ((640, 480), 96),
         };
         #[cfg(feature = "x11")]
         let bridge = match X11Bridge::spawn(&proxy, &socket_dir, geom, dpi) {
@@ -392,10 +427,41 @@ impl AutomateSeat {
             wait_for_bridge_conn(&proxy, b.pid(), Duration::from_secs(3));
         }
 
+        // 分辨率自动连接规则（主人裁定 2026-12-12，替代阶段 A 辅助工具黑名单）：
+        // 注册 on_new_connection 回调——每开新 fd 启动延迟 5 秒的比较任务
+        // （spawn 独立线程，不阻塞 listener 线程；不轮询，capture 兜底）。
+        // 比较结果：新连接分辨率（area）大于当前绑定的连接 → 更新绑定到
+        // 分辨率最大的连接（auto_rule_compare）。失效条件（auto_rule_disabled）：
+        // capture_select 手工选定 / 注入成功后跳过。
+        let bound: Arc<Mutex<Option<Arc<AppInner>>>> = Arc::new(Mutex::new(None));
+        {
+            let bound = bound.clone();
+            // 回调 receiver 用外层 proxy（借用），闭包捕获独立 clone 的句柄
+            // （move 进闭包，不与 receiver 冲突）。
+            let proxy_for_cb = proxy.clone();
+            proxy.on_new_connection(Box::new(move |_peer_pid, app_id| {
+                // 回调在 listener 线程持 callbacks 锁调用（文档约定回调轻量，
+                // 不能阻塞/调 seat 方法）：spawn 延迟线程处理，立即返回。
+                let bound = bound.clone();
+                let proxy = proxy_for_cb.clone();
+                let spawned = std::thread::Builder::new()
+                    .name(format!("automate-auto-rule-{app_id}"))
+                    .spawn(move || {
+                        std::thread::sleep(Duration::from_secs(5));
+                        auto_rule_compare(&bound, &proxy, app_id);
+                    });
+                // spawn 失败（资源耗尽等）忽略：自动规则失效，capture 命令兜底。
+                if spawned.is_err() {
+                    warn!("auto-rule: failed to spawn delayed comparison thread");
+                }
+            }));
+        }
+
         Ok(AutomateSeat {
             proxy,
             bridge: Mutex::new(bridge),
             apps: Mutex::new(HashMap::new()),
+            bound,
             loop_signal: cfg.loop_signal,
             recheck_delay: cfg.recheck_delay.unwrap_or(detect::DEFAULT_RECHECK_DELAY),
         })
@@ -482,16 +548,20 @@ impl AutomateSeat {
             None
         };
 
-        let app = ControlledApp {
-            inner: Arc::new(AppInner {
-                conn: conn.clone(),
-                bwrap_pid,
-                transport,
-                recorder: Mutex::new(recorder.clone()),
-                record_path: Mutex::new(opts.record_path.clone()),
-                tap_attached: AtomicBool::new(recorder.is_some()),
-            }),
-        };
+        let inner = Arc::new(AppInner {
+            conn: Mutex::new(conn.clone()),
+            proxy: self.proxy.clone(),
+            auto_rule_disabled: AtomicBool::new(false),
+            bwrap_pid,
+            transport,
+            recorder: Mutex::new(recorder.clone()),
+            record_path: Mutex::new(opts.record_path.clone()),
+            tap_attached: AtomicBool::new(recorder.is_some()),
+        });
+        let app = ControlledApp { inner: inner.clone() };
+        // 分辨率自动连接规则目标更新（launch 即绑定初始连接；on_new_connection
+        // 延迟线程 5 秒后比较分辨率，大于则替换绑定，见 auto_rule_compare）。
+        *self.bound.lock().unwrap() = Some(inner);
 
         let app_id = app.app_id();
         self.apps.lock().unwrap().insert(app_id, app.clone());
@@ -561,8 +631,11 @@ impl AutomateSeat {
     /// ⑥ 绑定 AppConn（DESIGN.md 7.1 第⑥步）。
     ///
     /// 决策（双路全开只启动目标 app，bridge 连接在 spawn 前快照里）：
-    /// - 有新增直连（after 非空）：Wayland 路（或 Unknown 但有连接），先按
-    ///   xdg_toplevel app_id 识别主游戏连接（阶段 A），识别不出降级绑 after.first()；
+    /// - 有新增直连（after 非空）：Wayland 路（或 Unknown 但有连接），初始绑定
+    ///   after.first()（阶段 A 的辅助工具黑名单已被主人否决——zenity 等辅助
+    ///   工具无法穷举；改用分辨率自动连接规则：on_new_connection 延迟 5 秒
+    ///   比较分辨率，大于当前绑定则更新绑定到分辨率最大的连接，见
+    ///   auto_rule_compare）；
     /// - X11 路 / Unknown 且无新增直连：应用连 bridge 不连 proxy，绑 bridge 的
     ///   AppConn（peer_pid = Xwayland pid，X11 注入经 Xwayland 转发，见 x11_bridge_smoke）；
     /// - Wayland 路但无新增直连：异常（应用没连入），报 ConnectionClosed。
@@ -572,44 +645,25 @@ impl AutomateSeat {
         after: &[AppId],
         _bwrap_pid: u32,
     ) -> Result<Arc<AppConn>> {
-        // 新增直连优先（Wayland 路应用直连 proxy seat）。
-        if !after.is_empty() {
-            // ① 主游戏连接识别（阶段 A）：wine/Proton 启动目标游戏会建立多条
-            //    wayland 连接（实测 PvZ：ProtonFixes 修复工具先建立、短生命周期
-            //    初始化后关闭；wine server；游戏主连接后建立、长生命周期）。
-            //    after.first() 可能绑到短生命周期的辅助连接（转发线程已死 →
-            //    capture/inject 报 connection closed）。按 xdg_toplevel
-            //    set_app_id 旁路记录的 app_id 排除辅助工具，绑主游戏连接。
-            if let Some(id) = select_primary_app(after, |id| {
-                self.proxy.app(id).and_then(|c| c.xdg_app_id())
-            }) {
-                if let Some(conn) = self.proxy.app(id) {
-                    info!(
-                        "bind: primary game connection by app_id={:?} (app_id={id})",
-                        conn.xdg_app_id()
-                    );
-                    return Ok(conn);
-                }
-            }
-            // ② 降级保护：无法识别（全是辅助/空/未记录 app_id，主游戏连接
-            //    可能还没建立或没设 app_id）→ 保持现有 after.first() 行为 +
-            //    warn 日志，不破坏现有功能（实测主游戏连接可能不设 app_id）。
-            if let Some(&id) = after.first() {
-                if let Some(conn) = self.proxy.app(id) {
-                    warn!(
-                        "bind: primary game connection not identified by app_id \
-                         (all auxiliary/empty/absent), falling back to first new \
-                         connection (app_id={id}, xdg_app_id={:?})",
-                        conn.xdg_app_id()
-                    );
-                    return Ok(conn);
-                }
+        // 新增直连优先（Wayland 路应用直连 proxy seat）：初始绑定 after.first()。
+        // xdg_app_id 记录保留作元信息（conn.rs record_xdg_app_id），不再用于
+        // 黑名单识别（主人否决：辅助工具难以穷举，改用分辨率规则）。
+        if let Some(&id) = after.first() {
+            if let Some(conn) = self.proxy.app(id) {
+                info!(
+                    "bind: initial connection app_id={id} (xdg_app_id={:?}, pid={}, fd={})",
+                    conn.xdg_app_id(),
+                    conn.pid(),
+                    conn.app_fd()
+                );
+                return Ok(conn);
             }
         }
         // X11 路（或 Unknown 保守）：绑 bridge 的 AppConn。x11 feature 关时跳过
         // （wayland-only 无 X11 路，Unknown 无新增直连直接 ConnectionClosed）。
+        // 注：参数名 _observed（非 x11 下未使用），x11 分支引用时沿用该名字。
         #[cfg(feature = "x11")]
-        if matches!(observed, ObservedTransport::X11 | ObservedTransport::Unknown) {
+        if matches!(_observed, ObservedTransport::X11 | ObservedTransport::Unknown) {
             let bridge_pid = self.bridge.lock().unwrap().as_ref().map(|b| b.pid());
             if let Some(bpid) = bridge_pid {
                 for id in self.proxy.connected_apps() {
@@ -661,6 +715,67 @@ impl AutomateSeat {
     pub fn set_focus_recorder(&self, recorder: Arc<dyn FocusRecorder>) {
         self.proxy.set_focus_recorder(recorder);
     }
+}
+
+/// 分辨率自动连接规则（主人裁定 2026-12-12，替代阶段 A 辅助工具黑名单）：
+/// 新连接延迟 5 秒后比较分辨率，大于当前绑定的连接则更新绑定。
+///
+/// 规则（不轮询，capture 兜底）：
+/// 1. 失效检查：auto_rule_disabled（capture_select 手工选定 / 注入成功）→ 跳过；
+/// 2. 绑定未建立（还没 launch / 已清理）→ 跳过；
+/// 3. 新连接无分辨率（未渲染 / 已死 / 句柄没了）→ 跳过（等 capture 兜底）；
+/// 4. 新连接 area > 当前绑定连接 area → 更新绑定（AppInner::set_conn）。
+///
+/// 更新绑定后：tap/recorder 保持在旧连接上（录制 tap 迁移属边缘场景，见
+/// 报告遗留问题）；seat.apps 的 key（旧 app_id）不变（shutdown stop 与 key
+/// 无关）。多 app 场景（多次 launch）：bound 只保存最新 launch 的 AppInner，
+/// 自动规则只影响最新应用（旧应用连接不参与比较）。
+fn auto_rule_compare(bound: &Mutex<Option<Arc<AppInner>>>, proxy: &ProxySeat, new_id: AppId) {
+    // 绑定未建立（还没 launch / 已清理）：跳过。
+    let Some(inner) = bound.lock().unwrap().clone() else {
+        return;
+    };
+    // 失效标志：手工选定 / 注入成功后自动规则不再跑。
+    if inner.auto_rule_disabled.load(Ordering::SeqCst) {
+        return;
+    }
+    // 新连接：句柄 + 分辨率（未渲染 / 已死 / 句柄没了 = None，跳过等 capture 兜底）。
+    let Some(new_conn) = proxy.app(new_id) else {
+        return;
+    };
+    let Some(new_res) = new_conn.resolution() else {
+        return;
+    };
+    // 当前绑定连接 + 分辨率（None = 未渲染/已死，视为 0）。
+    let cur_conn = inner.conn();
+    let cur_res = cur_conn.resolution();
+    if should_rebind(new_conn.resolution(), cur_res) {
+        info!(
+            "auto-rule: rebinding to larger connection app_id={new_id} \
+             ({}x{} > {:?}, new pid={} fd={})",
+            new_res.0,
+            new_res.1,
+            cur_res,
+            new_conn.pid(),
+            new_conn.app_fd()
+        );
+        inner.set_conn(new_conn);
+    }
+}
+
+/// 分辨率自动规则的比较决策（纯逻辑，供单元测试）：新连接分辨率（area）
+/// 大于当前绑定连接 → true（更新绑定）。
+///
+/// - 相等：不更新（防抖，保持当前绑定）；
+/// - None（未渲染/已死/句柄没了）视为 area 0：新连接有分辨率、当前无
+///   → 更新（从 0 升级）；当前有分辨率、新连接无 → 不更新；
+/// - area 用 i64 计算（u32 大尺寸乘积不溢出）。
+fn should_rebind(new_res: Option<(u32, u32)>, cur_res: Option<(u32, u32)>) -> bool {
+    let area = |res: Option<(u32, u32)>| {
+        res.map(|(w, h)| i64::from(w) * i64::from(h))
+            .unwrap_or(0)
+    };
+    area(new_res) > area(cur_res)
 }
 
 /// 等 bridge Xwayland 连入 proxy seat（登记 AppConn，peer_pid = Xwayland pid）。
@@ -747,81 +862,31 @@ fn restore_var(key: &str, saved: Option<String>) {
 }
 
 // ------------------------------------------------------------------
-// 阶段 A：bind_app_conn 按 app_id 识别主游戏连接（辅助工具黑名单）
+// 分辨率自动连接规则（替代阶段 A 辅助工具黑名单，主人裁定 2026-12-12）
 // ------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 辅助工具黑名单匹配：已知辅助工具名命中；主游戏名不命中；大小写不敏感；
-    /// 含辅助词但不精确等于的主游戏名不误伤（精确小写匹配策略）。
+    /// 分辨率自动规则比较（should_rebind 纯逻辑）：新连接 area > 当前绑定
+    /// → true；相等 / 新连接无分辨率 / 当前无分辨率时按 area 0 语义判断。
     #[test]
-    fn is_auxiliary_app_id_matches_blacklist() {
-        // 已知辅助工具名命中（大小写不敏感）。
-        assert!(is_auxiliary_app_id("ProtonFixes"));
-        assert!(is_auxiliary_app_id("protonfixes"));
-        assert!(is_auxiliary_app_id("wine"));
-        assert!(is_auxiliary_app_id("Wine"));
-        assert!(is_auxiliary_app_id("Steam"));
-        assert!(is_auxiliary_app_id("GAMEOVERLAYRENDERER"));
-        assert!(is_auxiliary_app_id("gamescope"));
-        // 主游戏 app_id 不命中。
-        assert!(!is_auxiliary_app_id("PlantsVsZombies"));
-        assert!(!is_auxiliary_app_id("PlantsVsZombies.exe"));
-        // 含辅助词但不精确等于：不误伤（精确匹配策略）。
-        assert!(!is_auxiliary_app_id("SteamPunk"));
-        assert!(!is_auxiliary_app_id("wine-app"));
-        assert!(!is_auxiliary_app_id("proton-runner"));
-    }
-
-    /// select_primary_app（阶段 A）：辅助连接在前、主游戏连接在后 → 选主游戏。
-    /// 模拟 PvZ 实测场景：ProtonFixes（先建立，短生命周期）+ wine server +
-    /// PvZ 主连接（后建立，长生命周期）——旧实现 after.first() 会绑 ProtonFixes。
-    #[test]
-    fn select_primary_app_skips_auxiliary_connections() {
-        let after = vec![10u64, 20, 30];
-        let map: HashMap<AppId, String> = [
-            (10, "ProtonFixes".to_string()),
-            (20, "wine".to_string()),
-            (30, "PlantsVsZombies".to_string()),
-        ]
-        .into_iter()
-        .collect();
-        let app_id_of = |id: AppId| map.get(&id).cloned();
-        assert_eq!(select_primary_app(&after, app_id_of), Some(30));
-    }
-
-    /// 全是辅助连接（主游戏连接还没建立）→ None（bind_app_conn 降级绑
-    /// after.first() + warn）。
-    #[test]
-    fn select_primary_app_all_auxiliary_returns_none() {
-        let after = vec![10u64, 20];
-        let map: HashMap<AppId, String> = [
-            (10, "ProtonFixes".to_string()),
-            (20, "wine".to_string()),
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(select_primary_app(&after, |id| map.get(&id).cloned()), None);
-    }
-
-    /// 主游戏连接未设 app_id（None）→ None（bind_app_conn 降级，防误绑短生命
-    /// 周期辅助连接）；空字符串同样视为未识别。
-    #[test]
-    fn select_primary_app_unidentified_returns_none() {
-        let after = vec![10u64, 20];
-        // 全未记录（wine 主连接可能不设 app_id）。
-        assert_eq!(select_primary_app(&after, |_| None), None);
-        // 全空字符串：无信息量，视为未识别。
-        let map: HashMap<AppId, String> =
-            [(10, String::new()), (20, String::new())].into_iter().collect();
-        assert_eq!(select_primary_app(&after, |id| map.get(&id).cloned()), None);
-    }
-
-    /// 空 after（无新增连接）→ None（bind_app_conn 走 X11 路 / ConnectionClosed）。
-    #[test]
-    fn select_primary_app_empty_after_returns_none() {
-        assert_eq!(select_primary_app(&[], |_| Some("game".to_string())), None);
+    fn should_rebind_compares_resolution_area() {
+        // 新 > 当前：更新绑定。
+        assert!(should_rebind(Some((3840, 2160)), Some((1920, 1080))));
+        // 相等：不更新（防抖，保持当前绑定）。
+        assert!(!should_rebind(Some((1920, 1080)), Some((1920, 1080))));
+        // 新 < 当前：不更新。
+        assert!(!should_rebind(Some((800, 600)), Some((1920, 1080))));
+        // 新无分辨率（未渲染/已死）：不更新（等 capture 兜底）。
+        assert!(!should_rebind(None, Some((1920, 1080))));
+        // 当前无分辨率（未渲染/已死）+ 新有：更新（从 0 升级）。
+        assert!(should_rebind(Some((800, 600)), None));
+        // 都无：不更新。
+        assert!(!should_rebind(None, None));
+        // i64 计算不溢出（u32 大尺寸乘积）。
+        assert!(should_rebind(Some((65535, 65535)), Some((65534, 65534))));
+        assert!(!should_rebind(Some((1, 1)), Some((65535, 65535))));
     }
 }

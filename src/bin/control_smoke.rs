@@ -268,6 +268,70 @@ fn main() {
     assert!(resp.contains("err play"), "play 非法 JSON 响应错误: {resp}");
     println!("[ok] play 错误响应（缺参 / 非法 JSON）");
 
+    // ---- 7. capture_10 / capture_all / capture_select 验证（主人裁定 2026-12-12：
+    //      分辨率自动连接规则 + 多连接截图命令）----
+    println!("\n== capture 命令（多连接截图）==");
+    // screen_size 打印（probe 结果；None = probe 失败，capture 跳过 pooling 判断直接保存原图）。
+    println!(
+        "[capture] screen_size={:?}（probe 结果）",
+        seat.proxy().screen_size()
+    );
+    // 截图目标 = 当前绑定的 test-client 连接（pid = SO_PEERCRED 真身，fd = app_fd）。
+    let pid = app.pid();
+    let fd = app.conn().app_fd() as u32;
+    // capture_10：截图（limit=10，本例只有 test-client 1 个连接）。响应多行
+    // （每连接一行 + 汇总行），send_all 读全部。
+    let resp = client.send_all("capture_10");
+    println!("[capture] capture_10 -> {} 行响应", resp.trim().lines().count());
+    for line in resp.trim().lines() {
+        println!("[capture]   {line}");
+    }
+    assert!(resp.contains("capture done"), "capture_10 响应缺汇总: {resp}");
+    // 截图落盘：test-client 480x320 < 屏幕（probe 成功 → 无法 pooling → err 文件；
+    // probe 失败（screen = None → 跳过 pooling 判断 → png 原图）。两者都接受。
+    let png_file = Path::new(&port_dir).join(format!("{pid}.{fd}.png"));
+    let err_file = Path::new(&port_dir).join(format!("{pid}.{fd}.err"));
+    assert!(
+        png_file.exists() || err_file.exists(),
+        "capture_10 未落盘截图: {} / {}",
+        png_file.display(),
+        err_file.display()
+    );
+    println!(
+        "[ok] capture_10 截图落盘: png={} err={}（{}x{} 连接）",
+        png_file.exists(),
+        err_file.exists(),
+        app.conn().resolution().map_or(0, |r| r.0),
+        app.conn().resolution().map_or(0, |r| r.1)
+    );
+    // capture_all：同 capture_10（全部连接截图）。
+    let resp = client.send_all("capture_all");
+    assert!(resp.contains("capture done"), "capture_all 响应缺汇总: {resp}");
+    println!("[ok] capture_all（全部连接截图）");
+    // capture_select <pid>.<fd>：手工选定绑定 + 清理截图 + 自动规则失效。
+    let resp = client.send(&format!("capture_select {pid}.{fd}"));
+    println!("[capture] capture_select -> {resp}");
+    assert!(resp.contains("ok capture_select"), "capture_select 响应错误: {resp}");
+    assert!(
+        !png_file.exists() && !err_file.exists(),
+        "capture_select 未清理截图: {} / {}",
+        png_file.display(),
+        err_file.display()
+    );
+    println!("[ok] capture_select（绑定更新 + 截图清理 + 自动规则失效）");
+    // 非法参数响应。
+    let resp = client.send("capture_select");
+    assert!(
+        resp.contains("err capture_select needs"),
+        "capture_select 缺参响应错误: {resp}"
+    );
+    let resp = client.send("capture_select abc.def");
+    assert!(
+        resp.contains("err capture_select bad"),
+        "capture_select 非法参数响应错误: {resp}"
+    );
+    println!("[ok] capture_select 错误响应（缺参 / 非法参数）");
+
     // ---- 清理 ----
     println!("\n[clean] 控制平面 + seat 清理");
     client.close();
@@ -308,13 +372,62 @@ impl ControlClient {
         Self { stream, reader, banner_lines: banner }
     }
 
-    /// 发一条指令，读一行响应（parse 期指令每条一行响应）。
+    /// 发一条指令，读一行响应（ok 行）。
+    ///
+    /// 动作命令（click/cr/m/k/t/s）经 push_and_run 返回 **2 行**（ok + 执行
+    /// 结果，ee46c2c 语义）；长连接下只读 1 行会残留执行结果行，下一条命令
+    /// 读到残留串台（实测 cr 100 100 读到上条 click 的 "click 240,160" panic）。
+    /// 修复：读 ok 行后带 50ms 读超时续读残留行（TCP 包可能分次到达，超时
+    /// 等待覆盖分包窗口；超时无新数据 = 当前命令响应结束），残留行丢弃。
     fn send(&mut self, cmd: &str) -> String {
         writeln!(self.stream, "{cmd}").expect("write cmd");
         self.stream.flush().expect("flush");
         let mut resp = String::new();
         self.reader.read_line(&mut resp).expect("read resp");
+        // 续读残留行（动作命令 execute 结果行）：50ms 读超时等待分包。
+        self.stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("set read timeout");
+        loop {
+            let mut line = String::new();
+            match self.reader.read_line(&mut line) {
+                Ok(0) => break, // EOF（服务端关闭，异常路径）
+                Ok(_) => {}     // 残留行：丢弃
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break, // 超时：响应结束
+                Err(_) => break,
+            }
+        }
+        self.stream.set_read_timeout(None).expect("restore read timeout");
         resp.trim().to_string()
+    }
+
+    /// 发一条指令，读全部响应行（多行响应命令用：capture_10/capture_all 每连接
+    /// 一行 + 汇总行；阻塞读第一行后带 50ms 读超时续读，超时无新数据 = 响应结束）。
+    fn send_all(&mut self, cmd: &str) -> String {
+        writeln!(self.stream, "{cmd}").expect("write cmd");
+        self.stream.flush().expect("flush");
+        let mut out = String::new();
+        // 阻塞读第一行（必到；调用前 read timeout 已恢复 None）。
+        let mut line = String::new();
+        self.reader.read_line(&mut line).expect("read resp");
+        out.push_str(&line);
+        // 续读剩余行：50ms 读超时等待分包（与 send 同款）。
+        self.stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("set read timeout");
+        loop {
+            let mut line = String::new();
+            match self.reader.read_line(&mut line) {
+                Ok(0) => break, // EOF（服务端关闭，异常路径）
+                Ok(_) => out.push_str(&line),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break, // 超时：响应结束
+                Err(_) => break,
+            }
+        }
+        self.stream
+            .set_read_timeout(None)
+            .expect("restore read timeout");
+        out
     }
 
     fn close(self) {

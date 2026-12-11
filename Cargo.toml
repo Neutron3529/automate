@@ -55,3 +55,6 @@ thiserror = "2"
 rec-core = { path = "crates/rec-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# capture_10/capture_all 截图 PNG 编码（主人裁定 2026-12-12：引入 png crate，
+# 最小依赖——只编码 RGB 行主序像素，不做解码/变换）。
+png = "0.18"

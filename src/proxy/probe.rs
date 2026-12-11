@@ -126,7 +126,7 @@ fn header_of(buf: &[u8]) -> Result<(u32, u16, usize)> {
 ///
 /// 流程（自写 wire 层，wl-proxy 式最小客户端）：连 upstream socket →
 /// get_registry → 收 wl_output / zxdg_output_manager_v1 global → bind 两者 →
-/// get_output → 收 wl_output.mode + zxdg_output_v1.logical_size/done（500ms
+/// get_xdg_output → 收 wl_output.mode + zxdg_output_v1.logical_size/done（500ms
 /// 兜底轮询）。失败返回 Err，调用方决定 fallback（如 640x480/96）或降级。
 pub fn probe_upstream_output(socket: &Path) -> Result<ProbeInfo> {
     let stream = std::os::unix::net::UnixStream::connect(socket)
@@ -205,7 +205,7 @@ pub fn probe_upstream_output(socket: &Path) -> Result<ProbeInfo> {
         ProxyError::Other("probe: no zxdg_output_manager_v1 global from compositor".into())
     })?;
 
-    // ---- 阶段 B：bind wl_output + zxdg_output_manager_v1 + get_output ----
+    // ---- 阶段 B：bind wl_output + zxdg_output_manager_v1 + get_xdg_output ----
     let iface_out = interface::by_name("wl_output")
         .ok_or_else(|| ProxyError::Other("probe: no wl_output interface def".into()))?;
     let iface_mgr = interface::by_name("zxdg_output_manager_v1")
@@ -246,13 +246,22 @@ pub fn probe_upstream_output(socket: &Path) -> Result<ProbeInfo> {
             ],
         ),
     )?;
-    // zxdg_output_manager_v1.get_output(output, new_id zxdg_output_v1)：v1 起。
+    // zxdg_output_manager_v1.get_xdg_output(id, output)：v1 起。参数顺序按
+    // xml 声明（生成表 args = [NewId(zxdg_output_v1), Object(wl_output)]）：
+    // **new_id 在前、object 在后**——自写 wire 层重写（4e3e33b）时曾按
+    // get_output 习惯发 [Object, NewId]（顺序反了），KWin 报
+    // "invalid arguments for zxdg_output_manager_v1#N.get_xdg_output"，
+    // zxdg_output 不创建 → 收不到 logical_size → probe 一直失败。
+    // 另注意 opcode = 1（destroy=0 / get_xdg_output=1，同样曾误写 0）。
     write_msg(
         fd,
         &Message::new(
             ids.zxdg_mgr,
-            0,
-            vec![Argument::Object(ids.output), Argument::NewId(ids.zxdg_output)],
+            1, // get_xdg_output
+            vec![
+                Argument::NewId(ids.zxdg_output),
+                Argument::Object(ids.output),
+            ],
         ),
     )?;
 

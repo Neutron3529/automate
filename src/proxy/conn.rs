@@ -117,9 +117,9 @@ pub struct Conn {
     // ---- 元信息 ----
     policy: super::interfaces::InterfacePolicy,
 
-    /// 该连接 xdg_toplevel.set_app_id 旁路记录的 app_id 字符串（阶段 A：
-    /// bind_app_conn 按 app_id 识别主游戏连接用，见 seat.rs 的
-    /// AUXILIARY_APP_IDS / select_primary_app）。只记录不拦截：set_app_id
+    /// 该连接 xdg_toplevel.set_app_id 旁路记录的 app_id 字符串（元信息：
+    /// 日志/调试用；阶段 A 的辅助工具黑名单已被主人否决 2026-12-12，不再
+    /// 用于 bind_app_conn 识别主游戏连接）。只记录不拦截：set_app_id
     /// 照常转发给 KWin（KWin 需要该 app_id 做窗口管理，见 forward_app_request
     /// 的记录点）。覆盖式：后设置的**非空**值生效。
     xdg_app_id: Option<String>,
@@ -1610,16 +1610,55 @@ impl AppConn {
     pub fn app_id(&self) -> AppId {
         self.app_id
     }
-    /// 该连接 xdg_toplevel.set_app_id 旁路记录的 app_id 字符串（阶段 A：
-    /// seat.rs bind_app_conn 按 app_id 识别主游戏连接用；None = 未记录/未设置）。
-    /// 与 [`AppConn::app_id`]（ProxySeat 分配的 u64 连接 id）语义不同，这里返回
-    /// app 设置的窗口 app_id 字符串（如 "ProtonFixes" / "PlantsVsZombies"）。
+    /// 该连接 xdg_toplevel.set_app_id 旁路记录的 app_id 字符串（元信息；
+    /// None = 未记录/未设置）。与 [`AppConn::app_id`]（ProxySeat 分配的 u64
+    /// 连接 id）语义不同，这里返回 app 设置的窗口 app_id 字符串（如
+    /// "ProtonFixes" / "PlantsVsZombies"）。阶段 A 的辅助工具黑名单已被
+    /// 主人否决（2026-12-12），此字段保留作元信息（日志/调试），不再用于
+    /// bind_app_conn 识别主游戏连接。
     pub fn xdg_app_id(&self) -> Option<String> {
         self.inner.lock().unwrap().xdg_app_id.clone()
     }
     /// 对端真实 pid（SO_PEERCRED）。
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+    /// 该连接的对端 socket fd（accept 的 app stream 原始 fd；capture_10/
+    /// capture_all 截图文件名 `$pid.$fd.png` 与 capture_select `<pid>.<fd>`
+    /// 定位用——外部用户从截图文件名反查连接）。
+    pub fn app_fd(&self) -> RawFd {
+        self.inner.lock().unwrap().app_fd
+    }
+    /// 该连接当前 attached buffer 的最大分辨率（[super::capture::primary_frame]
+    /// 同款选面逻辑：area 最大 + commit_count 平局裁决；无 attached buffer /
+    /// 连接死 = None）。
+    ///
+    /// capture_10/capture_all 按分辨率（area）排序的依据 + 分辨率自动连接
+    /// 规则（seat.rs）比较「新连接 vs 当前绑定连接」的依据。注意与
+    /// [`AppConn::capture_frame`] 一致：两者都从 surfaces 选同一 surface
+    /// （area 最大 + commit_count 平局），截图尺寸 = 分辨率返回值。
+    pub fn resolution(&self) -> Option<(u32, u32)> {
+        let conn = self.inner.lock().unwrap();
+        if conn.dead {
+            return None;
+        }
+        let mut best: Option<(i64, u64, (u32, u32))> = None;
+        for state in conn.surfaces.values() {
+            let Some(attached) = state.attached.as_ref() else {
+                continue;
+            };
+            let (width, height) = match attached {
+                super::bookkeeping::AttachedFrame::Shm(f) => (f.width, f.height),
+                super::bookkeeping::AttachedFrame::Dmabuf(f) => (f.width, f.height),
+            };
+            let area = i64::from(width.max(0)) * i64::from(height.max(0));
+            match &best {
+                Some((best_area, best_commits, _))
+                    if (*best_area, *best_commits) >= (area, state.commit_count) => {}
+                _ => best = Some((area, state.commit_count, (width as u32, height as u32))),
+            }
+        }
+        best.map(|(_, _, wh)| wh)
     }
     /// 该连接走的 transport（直连 proxy = NativeWayland）。
     pub fn transport(&self) -> Transport {

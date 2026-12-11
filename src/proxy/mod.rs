@@ -134,6 +134,20 @@ struct Inner {
     /// [focus::FocusRecorder] trait 在 proxy::focus（模块内类型），不破坏
     /// ProxySeat 复用边界（不引用 automate 专属类型）。
     focus_recorder: Arc<Mutex<Option<Arc<dyn focus::FocusRecorder>>>>,
+    /// 屏幕物理分辨率（pooling 压缩判断用；seat.rs AutomateSeat::new 探测
+    /// upstream wl_output.mode 后 [ProxySeat::set_screen_size] 写入）。
+    /// None = 探测不可用（capture 命令跳过 pooling 判断直接保存原图）。
+    screen_size: Mutex<Option<(u32, u32)>>,
+}
+
+impl Clone for ProxySeat {
+    /// 浅拷贝（Inner 全 Arc 共享）：集成层（seat.rs 自动规则回调 /
+    /// AppInner）需要跨线程持有 ProxySeat 句柄访问 connected_apps/app 等。
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
 }
 
 impl ProxySeat {
@@ -217,6 +231,7 @@ impl ProxySeat {
                 next_app_id: Arc::new(AtomicU64::new(1)),
                 policy: cfg.interface_policy,
                 focus_recorder: Arc::new(Mutex::new(None)),
+                screen_size: Mutex::new(None),
             }),
         };
         seat.spawn_accept_loop(listener);
@@ -239,6 +254,18 @@ impl ProxySeat {
     /// upstream 输出尺寸，见 probe.rs）。
     pub fn upstream_socket_path(&self) -> PathBuf {
         self.inner.upstream_socket.clone()
+    }
+
+    /// 设置屏幕物理分辨率（seat.rs AutomateSeat::new 探测 upstream
+    /// wl_output.mode 后写入；pooling 压缩判断基准）。
+    pub fn set_screen_size(&self, width: u32, height: u32) {
+        *self.inner.screen_size.lock().unwrap() = Some((width, height));
+    }
+
+    /// 屏幕物理分辨率（None = 探测不可用，capture 命令跳过 pooling 判断
+    /// 直接保存原图）。
+    pub fn screen_size(&self) -> Option<(u32, u32)> {
+        *self.inner.screen_size.lock().unwrap()
     }
 
     /// 当前已连接的应用列表（app 连入 proxy seat 后登记）。

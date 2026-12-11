@@ -944,6 +944,31 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 
 **中途误判记录**：曾怀疑 id 空间冲突（server id 从 2 起撞 client 的 sync callback#3）/ wl_display op 码错位 / dmabuf feedback op 码错位——均排除（wayland.xml 1.26 的 wl_display 无 destroy、feedback op 码与 stable xml 匹配）。真正根因是 new_id 替换破坏 id 语义。
 
+### 8.16 分辨率自动连接规则 + capture 多连接截图命令（主人裁定 2026-12-12）
+
+**根因**（PvZ 实测，automate-stderr.log）：bind_app_conn 取 `after.first()` 绑错连接——wine/Proton 启动目标游戏建立多条 wayland 连接，先建立的短生命周期辅助连接（zenity 修复工具对话框）可能已死（forward loop exit: dead），长生命周期主游戏连接后建立。阶段 A（0bcb825）的辅助工具黑名单（AUXILIARY_APP_IDS + select_primary_app）被主人否决（zenity 等辅助工具无法穷举）。
+
+**主人裁定方案**：
+- **分辨率自动连接规则**：on_new_connection 回调（每开新 fd）spawn 延迟 5 秒线程，比较新连接分辨率（area）与当前绑定连接，大于则更新绑定到分辨率最大的连接。**不轮询**（capture 命令兜底）。失效条件：capture_select 手工选定 / 注入成功（连接活着 = 绑定有效）后置 `auto_rule_disabled`，自动规则跳过。
+- **capture 命令**（新增，多连接）：`capture_10 [path]` 截分辨率最大的 10 个连接；`capture_all [path]` 截全部；`capture_select <pid>.<fd>` 手工选定绑定 + 清理运行文件夹 `$pid.*.png` + `$pid.*.err` + 失效标志。截图保存 `$pid.$fd.png`（pid = SO_PEERCRED 真身，fd = app_fd）到运行文件夹（缺省 /me/fakehome/automate/）。
+- **pooling 压缩**（average pooling）：截图分辨率大于屏幕分辨率（ProbeInfo phys_width/phys_height，probe.rs 探测）时，m*n 像素块平均（m/n = 各方向 ceil(截图/屏幕)，向上取整；不是 sample pooling——会失真）。无法 pooling（块大小 <= 1，截图 <= 屏幕）写 `$pid.$fd.err`（记录截图分辨率）不生成 png；probe 不可用（screen_size = None）跳过 pooling 判断直接保存原图。
+- **PNG 编码**：引入 png crate（0.18，最小依赖，RGB 行主序编码）。
+- **bind_app_conn 改造**：移除黑名单（AUXILIARY_APP_IDS / is_auxiliary_app_id / select_primary_app），初始绑定 `after.first()`（xdg_app_id 记录保留作元信息），分辨率自动规则后续更新绑定。
+
+**实现要点**：
+- `AppConn::resolution()`（surfaces attached buffer 最大 area，primary_frame 同款选面逻辑）+ `AppConn::app_fd()`（截图文件名/定位用）。
+- `ProxySeat` 加 `Clone`（Inner 全 Arc 共享）+ `screen_size` 字段（AutomateSeat::new 探测写入，capture 命令读取）。
+- `AppInner.conn` 改 `Mutex<Arc<AppConn>>`（自动规则/ capture_select 替换绑定）+ `auto_rule_disabled: AtomicBool` + `proxy` 句柄；`ControlledApp` 注入/capture 成功后置失效标志（click/press_key/type_text/scroll/capture + apply_injection）。
+- `src/control/capture.rs`：排序（select_top_connections）/ 块大小（pooling_block_size）/ average pooling / save_png / save_err / cleanup_captures（纯函数 + 单元测试）。
+- 屏幕分辨率探测统一（x11 + wayland-only 都探测；失败 fallback：x11 bridge 640x480/96，pooling 跳过判断）。
+
+**附带修复（既有 bug，自写 wire 层重写 4e3e33b 引入）**：
+- `probe.rs` `get_xdg_output` 请求 **opcode 0→1**（生成表 zxdg_output_manager_v1：destroy=0 / get_xdg_output=1；曾误写 0 = destroy，KWin 销毁 manager）+ **参数顺序 [NewId, Object]**（xml 声明 id 在前 output 在后；曾按 get_output 习惯发 [Object, NewId]，KWin 报 invalid arguments）。两个错误叠加导致 probe 一直收不到 zxdg_output.logical_size → probe 一直失败（bridge geometry 一直 fallback 640x480 + pooling 判断不可用）。修复后实测 probe 成功（2560x1600 @ 120dpi）。
+- `control/mod.rs` handle_client 多行响应合并单次 write（减少 TCP 分包窗口）。
+- `control_smoke.rs` send/send_all 带 50ms 读超时续读残留行（ee46c2c 的 push_and_run 动作命令 2 行响应：ok + 执行结果；长连接下只读 1 行残留串台，实测 cr 100 100 读到上条 click 的响应 panic）+ capture 命令验证段。
+
+**验证**：control_smoke 全链路（launch/注入/DSL/rec/play/capture）3 连跑全过；cargo build --release --features debug 0 warning；cargo test --lib 81 全过（新增 capture/pooling/should_rebind 等 12 个测试）；cargo check --features debug,x11 通过。
+
 ---
 
 ## 9. 待确认项（实施中落实）

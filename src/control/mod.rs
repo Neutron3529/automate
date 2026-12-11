@@ -63,6 +63,9 @@
 
 pub mod device;
 pub mod batch;
+/// capture_10 / capture_all / capture_select 辅助逻辑（分辨率排序 +
+/// average pooling + PNG 编码 + 截图清理，见 capture.rs）。
+pub mod capture;
 
 use std::{
     collections::HashMap,
@@ -82,7 +85,7 @@ use tracing::{info, warn};
 
 use crate::{
     debug,
-    proxy::{KeyCombo, ModMask, focus::FocusFilterPolicy},
+    proxy::{AppConn, KeyCombo, ModMask, focus::FocusFilterPolicy},
     recording::{self, BatchPlan, LoopCount, Recorder, RecCommand, Recording},
     seat::ControlledApp,
 };
@@ -214,7 +217,7 @@ fn handle_client(
     writeln!(writer, "automate control plane ready")?;
     writeln!(
         writer,
-        "commands: click [x y] | cr [x y] | m [x y] | k <name> | t <text> | s <dur> | i <dur> | l | label <n> <data> | g <n> <flag> | p [n] | c | C | rec arm|mark start|mark end|stop [path]|replay <path> [speed]|export | play <json> | focus on|off [surface]|filter <default|none|all|focus|unfocus>|show | capture [path] | stop"
+        "commands: click [x y] | cr [x y] | m [x y] | k <name> | t <text> | s <dur> | i <dur> | l | label <n> <data> | g <n> <flag> | p [n] | c | C | rec arm|mark start|mark end|stop [path]|replay <path> [speed]|export | play <json> | focus on|off [surface]|filter <default|none|all|focus|unfocus>|show | capture [path] | capture_10 [path] | capture_all [path] | capture_select <pid>.<fd> | stop"
     )?;
     let stop = Arc::new(AtomicBool::new(false));
     let mut device = AutoDevice::new(queue, loc, recorder, stop, app, worker, play_stop);
@@ -229,9 +232,15 @@ fn handle_client(
             continue;
         }
         let responses = session.run_line(&mut device, &line);
-        for r in responses {
-            writeln!(writer, "{r}")?;
+        // 多行响应合并单次 write（行边界不变，减少 TCP 分包窗口——客户端
+        // 读行协议不变；动作命令 push_and_run 的 ok + 执行结果 2 行尤其需要，
+        // 避免客户端续读残留行时的分包竞争，见 control_smoke send 注释）。
+        let mut buf = String::new();
+        for r in &responses {
+            buf.push_str(r);
+            buf.push('\n');
         }
+        writer.write_all(buf.as_bytes())?;
         writer.flush()?;
     }
     Ok(())
@@ -437,6 +446,12 @@ impl Session {
             // 读回 wl_shm/dmabuf 帧解码为 RGB，保存 PPM；主人「直接使用 capture
             // 功能截图」——不经外部工具，走 automate 自身的帧捕获）。
             "capture" => run_capture(device, &rest),
+            // 多连接截图（主人裁定 2026-12-12：分辨率自动连接规则 + 截图命令）。
+            // capture_10：截分辨率最大的 10 个连接；capture_all：截全部连接；
+            // capture_select：手工选定绑定连接（自动规则失效 + 清理旧截图）。
+            "capture_10" => run_capture_multi(device, &rest, 10),
+            "capture_all" => run_capture_multi(device, &rest, usize::MAX),
+            "capture_select" => run_capture_select(device, &rest),
             "stop" => {
                 device.stop.store(true, Ordering::SeqCst);
                 // 无限循环保护：同时停批量指令回放（子线程 50ms 内响应，见 batch.rs）。
@@ -758,6 +773,154 @@ fn run_capture(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
     }
 }
 
+/// capture_10 / capture_all：多连接截图（主人裁定 2026-12-12）。
+///
+/// 遍历 connected_apps()，读各连接分辨率（AppConn::resolution），按 area
+/// 降序排序取前 limit 个（capture_10 = 10，capture_all = usize::MAX 全取），
+/// 逐个 capture_frame 读回帧 → pooling 决策（见 [crate::control::capture]
+/// 文档）→ 保存 `$pid.$fd.png`（运行文件夹，path 缺省 [port_dir]）；无法
+/// pooling（块大小 <= 1）写 `$pid.$fd.err`（记录截图分辨率，不生成 png）。
+///
+/// 错误处理：连接关闭 / 读不到帧（NoShmFrame / dmabuf 等）跳过该连接并
+/// 记录响应行（不中断其他连接）；保存失败同样跳过记录。
+fn run_capture_multi(device: &mut AutoDevice, rest: &[&str], limit: usize) -> Vec<String> {
+    let dir = rest
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(port_dir);
+    let proxy = device.app.proxy();
+    // 收集连接 + 分辨率（area 排序依据；resolution None = 未渲染，视为 0 排最后）。
+    let mut entries: Vec<(i64, Arc<AppConn>)> = Vec::new();
+    for id in proxy.connected_apps() {
+        if let Some(conn) = proxy.app(id) {
+            entries.push((capture::resolution_area(conn.resolution()), conn));
+        }
+    }
+    let selected = capture::select_top_connections(entries, limit);
+    let screen = proxy.screen_size();
+    let mut out = Vec::new();
+    let mut saved = 0usize;
+    let mut skipped = 0usize;
+    for conn in &selected {
+        let pid = conn.pid();
+        let fd = conn.app_fd() as u32;
+        let png_path = dir.join(format!("{pid}.{fd}.png"));
+        let err_path = dir.join(format!("{pid}.{fd}.err"));
+        match conn.capture_frame() {
+            Err(e) => {
+                // 连接关闭 / 无帧（NoShmFrame / dmabuf 布局不可读等）：跳过记录。
+                out.push(format!("skip {pid}.{fd}: {e}"));
+                skipped += 1;
+            }
+            Ok(frame) => {
+                // pooling 决策（capture.rs pooling_block_size 文档）：
+                // - screen 可用 + 截图 > 屏幕：average pooling 压缩后存 png；
+                // - screen 可用 + 截图 <= 屏幕（块 <= 1）：无法 pooling，存 err；
+                // - screen 不可用（probe 失败）：跳过 pooling 判断，直接存原图。
+                let block = capture::pooling_block_size(&frame, screen);
+                match (screen.is_some(), block) {
+                    (true, Some((bw, bh))) => {
+                        let pooled = capture::average_pool(&frame, bw, bh);
+                        match capture::save_png(&png_path, &pooled) {
+                            Ok(()) => {
+                                out.push(format!(
+                                    "ok capture saved: {} ({}x{} -> {}x{})",
+                                    png_path.display(),
+                                    frame.width,
+                                    frame.height,
+                                    pooled.width,
+                                    pooled.height
+                                ));
+                                saved += 1;
+                            }
+                            Err(e) => {
+                                out.push(format!("skip {pid}.{fd}: save failed: {e}"));
+                                skipped += 1;
+                            }
+                        }
+                    }
+                    (true, None) => {
+                        // 无法 pooling（块大小 <= 1）：写 err 不生成 png。
+                        match capture::save_err(&err_path, &frame) {
+                            Ok(()) => {
+                                out.push(format!(
+                                    "ok capture (no pooling): {} ({}x{})",
+                                    err_path.display(),
+                                    frame.width,
+                                    frame.height
+                                ));
+                                saved += 1;
+                            }
+                            Err(e) => {
+                                out.push(format!("skip {pid}.{fd}: save failed: {e}"));
+                                skipped += 1;
+                            }
+                        }
+                    }
+                    (false, _) => {
+                        // screen 不可用（probe 失败）：跳过 pooling 判断，直接保存原图。
+                        match capture::save_png(&png_path, &frame) {
+                            Ok(()) => {
+                                out.push(format!(
+                                    "ok capture saved: {} ({}x{})",
+                                    png_path.display(),
+                                    frame.width,
+                                    frame.height
+                                ));
+                                saved += 1;
+                            }
+                            Err(e) => {
+                                out.push(format!("skip {pid}.{fd}: save failed: {e}"));
+                                skipped += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.push(format!(
+        "capture done: {saved} saved, {skipped} skipped (limit={limit})"
+    ));
+    out
+}
+
+/// capture_select <pid>.<fd>：设置绑定的连接为 `<pid>.<fd>`，删除运行文件夹
+/// 的 `$pid.*.png` + `$pid.*.err`（清理截图），设置失效标志（手工选定，
+/// 分辨率自动规则失效）。
+///
+/// `<pid>.<fd>` 中的 pid = AppConn::pid()（SO_PEERCRED 对端真实 pid），
+/// fd = AppConn::app_fd()（proxy 进程 accept 的 app stream 原始 fd）——
+/// 外部用户从截图文件名 `$pid.$fd.png` 反查连接。
+fn run_capture_select(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
+    let Some(arg) = rest.first() else {
+        return vec!["err capture_select needs <pid>.<fd>".to_string()];
+    };
+    let Some((pid_s, fd_s)) = arg.split_once('.') else {
+        return vec![format!("err capture_select bad arg: {arg} (need <pid>.<fd>)")];
+    };
+    let (Ok(pid), Ok(fd)) = (pid_s.parse::<u32>(), fd_s.parse::<u32>()) else {
+        return vec![format!("err capture_select bad pid/fd: {arg}")];
+    };
+    let proxy = device.app.proxy();
+    for id in proxy.connected_apps() {
+        let Some(conn) = proxy.app(id) else { continue };
+        if conn.pid() == pid && conn.app_fd() as u32 == fd {
+            // 找到连接：更新绑定 + 手工选定失效（自动规则不再跑）+ 清理旧截图。
+            device.app.set_conn(conn.clone());
+            device.app.disable_auto_rule();
+            let dir = port_dir();
+            if let Err(e) = capture::cleanup_captures(&dir, pid) {
+                return vec![format!("err capture_select cleanup: {e}")];
+            }
+            return vec![format!(
+                "ok capture_select {pid}.{fd} bound (app_id={id}, auto rule disabled, screenshots cleaned)"
+            )];
+        }
+    }
+    vec![format!("err capture_select: no connection with pid={pid} fd={fd}")]
+}
+
 /// CapturedFrame 保存为 PPM（P6 二进制格式，rgb 直接写；PPM 无需编码库，
 /// 需要 PNG 可用 ImageMagick convert 转）。
 fn save_ppm(
@@ -956,11 +1119,14 @@ fn wait_wake(fd: libc::c_int) {
 ///
 /// 注入失败（app 未 bind 输入对象 / 连接断开）只 warn 不 panic（DESIGN.md 5：
 /// 调用方可重试或放弃；控制平面不因单次注入失败崩溃）。
+/// 注入成功（enqueue 成功 = 连接活着 = 绑定有效）后置 auto_rule_disabled：
+/// 分辨率自动连接规则失效（主人裁定 2026-12-12）。
 fn apply_injection(app: &ControlledApp, item: Injection, loc: &Arc<Mutex<(f64, f64)>>) {
     match item {
         Injection::Motion { loc: (x, y) } => {
-            if let Err(e) = app.conn().inject_motion(x, y) {
-                warn!("inject_motion failed: {e}");
+            match app.conn().inject_motion(x, y) {
+                Ok(()) => app.mark_binding_confirmed(),
+                Err(e) => warn!("inject_motion failed: {e}"),
             }
             *loc.lock().unwrap() = (x, y);
         }
@@ -968,8 +1134,9 @@ fn apply_injection(app: &ControlledApp, item: Injection, loc: &Arc<Mutex<(f64, f
             // Button 事件需要坐标：用 loc_tracker 当前指针位置（Motion 时更新；
             // click 指令先 move_abs 再 click，坐标已就位）。
             let (x, y) = *loc.lock().unwrap();
-            if let Err(e) = app.conn().inject_button(x, y, btn, pressed) {
-                warn!("inject_button failed: {e}");
+            match app.conn().inject_button(x, y, btn, pressed) {
+                Ok(()) => app.mark_binding_confirmed(),
+                Err(e) => warn!("inject_button failed: {e}"),
             }
         }
         Injection::Key { code, pressed } => {
@@ -980,8 +1147,9 @@ fn apply_injection(app: &ControlledApp, item: Injection, loc: &Arc<Mutex<(f64, f
                 modifiers: ModMask::EMPTY,
                 key,
             };
-            if let Err(e) = app.conn().inject_key(&combo, pressed) {
-                warn!("inject_key failed: {e}");
+            match app.conn().inject_key(&combo, pressed) {
+                Ok(()) => app.mark_binding_confirmed(),
+                Err(e) => warn!("inject_key failed: {e}"),
             }
         }
     }
