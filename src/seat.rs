@@ -32,14 +32,13 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use calloop::LoopSignal;
 use tracing::{info, warn};
 
 use crate::{
-    consts,
     detect::{self, ObservedTransport},
     launcher,
     proxy::{
@@ -271,12 +270,14 @@ pub struct AutomateSeat {
     #[cfg(feature = "x11")]
     bridge: Mutex<Option<X11Bridge>>,
     #[cfg(not(feature = "x11"))]
+    #[allow(dead_code)] // wayland-only 时为保持结构体布局保留，不读
     bridge: Mutex<Option<()>>,
     /// 已启动应用（app_id -> ControlledApp；shutdown 时逐个 stop 清理）。
     apps: Mutex<HashMap<AppId, ControlledApp>>,
     /// 主循环信号（透传给 launcher::spawn_target）。
     loop_signal: LoopSignal,
-    /// transport 观测延迟再确认间隔。
+    /// transport 观测延迟再确认间隔（x11 feature 关时不读，保留字段保持布局）。
+    #[allow(dead_code)]
     recheck_delay: Duration,
 }
 
@@ -293,7 +294,7 @@ impl AutomateSeat {
         #[cfg(feature = "x11")]
         let socket_dir = cfg
             .bridge_socket_dir
-            .unwrap_or_else(|| PathBuf::from(consts::X11_SOCKET_DIR));
+            .unwrap_or_else(|| PathBuf::from(crate::consts::X11_SOCKET_DIR));
         // bridge Xwayland 的 -geometry/-dpi 参数来源（2026-12-10 根因修复，见
         // probe.rs）：rootful Xwayland 的 screen 尺寸是 fixed output（缺省
         // 640x480，不受 wl_output 事件影响），X11 应用看到 640x480 屏幕分辨率
@@ -473,8 +474,29 @@ impl AutomateSeat {
         }
         #[cfg(not(feature = "x11"))]
         {
+            // wayland-only：无 X11 路，transport 必然是 Wayland（目标应用直连
+            // proxy seat）。但**不能立即返回**——spawn_target 后应用还没连上，
+            // 立即返回会让 launch 的 after 快照为空，bind_app_conn 拿不到直连
+            // → ConnectionClosed → launch 失败（实测 es2gears wayland-only 起不来）。
+            // 轮询等待 connected_apps 出现新连接（相对调用时快照）即 Wayland 命中；
+            // 超时（10s，对齐 x11 路的 OBSERVE_TIMEOUT）仍无命中返回 Unknown。
             let _ = bwrap_pid;
-            warn!("observe_transport: x11 feature off, skip (wayland-only)");
+            let baseline: std::collections::HashSet<_> =
+                self.proxy.connected_apps().into_iter().collect();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                let has_new = self
+                    .proxy
+                    .connected_apps()
+                    .into_iter()
+                    .any(|id| !baseline.contains(&id));
+                if has_new {
+                    info!("observe_transport: wayland-only, new connection observed");
+                    return ObservedTransport::Wayland;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            warn!("observe_transport: wayland-only, no new connection within 10s timeout");
             ObservedTransport::Unknown
         }
     }
@@ -488,7 +510,7 @@ impl AutomateSeat {
     /// - Wayland 路但无新增直连：异常（应用没连入），报 ConnectionClosed。
     fn bind_app_conn(
         &self,
-        observed: ObservedTransport,
+        _observed: ObservedTransport,
         after: &[AppId],
         _bwrap_pid: u32,
     ) -> Result<Arc<AppConn>> {
@@ -549,8 +571,8 @@ impl AutomateSeat {
 /// 登记后再让 launch 做「spawn 前快照」，避免 bridge 连接混进目标应用的新增连接差分。
 #[cfg(feature = "x11")]
 fn wait_for_bridge_conn(proxy: &ProxySeat, bridge_pid: u32, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
         for id in proxy.connected_apps() {
             if let Some(conn) = proxy.app(id) {
                 if conn.pid() == bridge_pid {

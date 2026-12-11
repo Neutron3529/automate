@@ -8,13 +8,14 @@ edition = "2024"
 # debug` 时开启（debug/test 场景）。
 #
 # x11 feature（主人指令 2026-12-11）：x11/xwayland 支持独立成 feature gate。
-# **标注未完成**：rootless -wm client 坑未解（DESIGN.md 8.10）+ relay 认证
+# **标注未完成 + 远期目标**（主人裁定 2026-12-11：x11 是远期目标，先关掉走纯
+# wayland 路）：rootless -wm client 坑未解（DESIGN.md 8.10）+ relay 认证
 # Xconnect auth 格式待解（DESIGN.md 8.11）；开发目标跟 rootless 放在一起做
-# （TODO.md 远期目标）。默认开（保持 bridge Xwayland 双路全开工作路径）；
-# `--no-default-features` 关 x11 跑 wayland-only（X11Bridge/relay/x11 bridge
-# smoke 不编译，seat/detect 的 X11 行为跳过）。
+# （TODO.md 远期目标）。**默认关**（wayland-only：Xwayland bridge 不启动，避免
+# 全屏黑屏；X11 应用靠 PROTON_ENABLE_WAYLAND=1 走 wayland）；需要 x11 时
+# `--features x11` 显式开启。
 [features]
-default = ["x11"]
+default = []
 debug = []
 x11 = []
 

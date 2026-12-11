@@ -24,10 +24,15 @@
 //!
 //! 本模块是集成层模块：可引用 proxy（ProxySeat/AppConn/X11Bridge）与 consts。
 
+#[cfg(feature = "x11")]
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "x11")]
 use std::path::Path;
+#[cfg(feature = "x11")]
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "x11")]
+use std::time::Instant;
 
 // x11 feature gate（主人指令 2026-12-11）：X11 路检测（bridge fd socket 对比）
 // 关 feature 时不编译（wayland-only 不做 transport 观测）。
@@ -48,14 +53,17 @@ pub enum ObservedTransport {
 }
 
 /// 观测总超时：未命中时轮询上限（DESIGN.md 3.9 流程第 4 步：超时 → Unknown）。
+#[cfg(feature = "x11")]
 const OBSERVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 轮询间隔（进程树/回调/bridge fd 都是轻查询，100ms 足够跟手）。
+#[cfg(feature = "x11")]
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// X11 路第二条件的连续确认轮询次数：tree connected socket 且 Wayland 未命中
 /// 需连续这么多轮才判 X11 路，避开 on_new_connection 回调延迟窗口（Wayland
 /// app 刚连、peer_pid 尚未收集时误判）。3 次 = 300ms，远大于回调延迟。
+#[cfg(feature = "x11")]
 const TREE_HIT_STREAK: u32 = 3;
 
 /// 默认延迟再确认间隔（DESIGN.md 3.9 主人裁定：默认 5s）。
