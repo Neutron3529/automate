@@ -829,6 +829,10 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 - 假设方向（待深度定位）：① dmabuf feedback 事件转发（tranche 数组 / fd 传递）对 EGL 应用有 bug（es2gears 期望 feedback tranche 但 proxy 转发错/缺）② dmabuf create_params（op=2）簿记/转发错 ③ wp_presentation op=0 转发错 ④ 连接死（round 28）因果待定位（es2gears 先退出 vs proxy 先死）。
 - 深度定位需：EGL wayland 初始化序列分析 + dmabuf 协议 op 语义（wayland-protocols zwp_linux_dmabuf_v1/feedback_v1 请求 op 表）+ proxy conn.rs 转发代码审查；test-client（自定义 Wayland 客户端）经 proxy 正常（前会话 seat_smoke 全绿）= bug 在 EGL/dmabuf 特有路径而非通用转发。
 
+**fd 保活修复（2026-12-11，conn.rs）**：wayland-backend 的 send_event/send_request 入队延迟发送（dispatch 时才 SCM_RIGHTS 发送 RawFd），proxy 转发 fd 用 `as_raw_fd()` 不 dup 导致原 OwnedFd 在转发函数返回后 drop 关 fd、dispatch 发送失效 fd。修复：conn.rs 加 `fd_keepalive: Mutex<Vec<OwnedFd>>` 簿记 + `dup_keepalive()` helper，三处 fd 转发（server 面请求 + 两处事件转发）改 dup + 簿记保活。**修复正确但 EGLUT 根因仍在**（修复后 es2gears 仍 EGLUT 失败）。
+
+**EGLUT 根因进展（2026-12-11 续）**：proxy debug [ev] 序列显示 feedback 事件 op 码与 wayland-protocols xml 事件表**对不上**（xml：op0=format/op1=modifier/op2=created/op3=failed/op4=done/op5=format_table/op6=main_device/op7-10=tranche_*；日志 op1 带 fd + u18032、op2 arr8、op4 arr8、op5 arr236、op6 u0、op3 done 语义错位）。es2gears 的 [req] 模式 = 反复 `get_default_feedback(op2 new_id)` → `feedback op0`（destroy/重试）多轮后放弃 = EGL dmabuf 初始化读 feedback 事件失败重试。根因假设：proxy 对 feedback 事件（带 fd 的 tranche/format 数组）的转发语义错（op 码/数组/fd 映射），待对照 xml arg 表 + wayland-backend 接口定义深挖。
+
 ---
 
 ## 9. 待确认项（实施中落实）

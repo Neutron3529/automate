@@ -291,6 +291,10 @@ pub(crate) struct Conn {
     /// SurfaceId 分配（连接内递增，供 focused_surface 返回稳定 u64）。
     pub surface_ids: HashMap<SId, SurfaceId>,
     pub next_surface_id: SurfaceId,
+    /// fd 转发保活簿记：send_event/send_request 入队延迟发送（dispatch 时才
+    /// SCM_RIGHTS 发送 RawFd），原 OwnedFd 在转发函数返回后 drop 关 fd 会导致
+    /// dispatch 发送失效 fd。转发时 dup 一份存这里保持活到连接关闭。
+    pub fd_keepalive: Mutex<Vec<OwnedFd>>,
 
     // 注入簿记。
     pub keymap_fd: Option<OwnedFd>,
@@ -411,6 +415,16 @@ impl Conn {
         } else {
             self.s2u.get(id).cloned().unwrap_or_else(CId::null)
         }
+    }
+
+    /// fd 转发保活：dup 一份并簿记保持活到连接关闭（send_event/send_request
+    /// 入队延迟发送，dispatch 时才 SCM_RIGHTS 发送 RawFd；原 OwnedFd 在转发
+    /// 函数返回后 drop 关 fd 会导致 dispatch 发送失效 fd）。
+    fn dup_keepalive(&self, fd: &OwnedFd) -> RawFd {
+        let dup = dup_fd(fd.as_fd());
+        let raw = dup.as_raw_fd();
+        self.fd_keepalive.lock().unwrap().push(dup);
+        raw
     }
 
     /// upstream 对象 id -> server 对象 id。
@@ -772,7 +786,7 @@ fn forward_request(
             Argument::Array(v) => Argument::Array(v.clone()),
             Argument::Object(id) => Argument::Object(conn.map_object_upstream(id)),
             Argument::NewId(_) => Argument::NewId(CId::null()),
-            Argument::Fd(fd) => Argument::Fd(fd.as_raw_fd()),
+            Argument::Fd(fd) => Argument::Fd(conn.dup_keepalive(fd)),
         });
     }
     let upstream_msg = Message {
@@ -1014,7 +1028,7 @@ fn forward_event(
                 Argument::Array(v) => Argument::Array(v.clone()),
                 Argument::Object(id) => Argument::Object(conn.map_object_server(id)),
                 Argument::NewId(id) => Argument::NewId(conn.map_object_server(id)),
-                Argument::Fd(fd) => Argument::Fd(fd.as_raw_fd()),
+                Argument::Fd(fd) => Argument::Fd(conn.dup_keepalive(fd)),
             })
             .collect();
         let out = Message {
@@ -1133,7 +1147,7 @@ fn forward_event(
                     .map(|(_, sid)| sid.clone())
                     .unwrap_or_else(SId::null),
             ),
-            Argument::Fd(fd) => Argument::Fd(fd.as_raw_fd()),
+            Argument::Fd(fd) => Argument::Fd(conn.dup_keepalive(fd)),
         });
     }
     let out = Message {
@@ -1385,6 +1399,7 @@ pub(crate) fn setup(
             dmabuf_params: HashMap::new(),
             surface_ids: HashMap::new(),
             next_surface_id: 0,
+            fd_keepalive: Mutex::new(Vec::new()),
             keymap_fd: None,
             keymap_size: 0,
             pointer_obj: None,
