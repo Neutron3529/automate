@@ -58,6 +58,39 @@
   细节保证 bevy 测试通过；通不过的场景/取舍写本 TODO。
 - **探索笔记**：/me/test/nested-compositor-notes.md。
 
+#### 2026-12-13 agent-6 会话进展（nested-compositor 分支）
+
+- [x] **wp_presentation 集成**：PresentationState + delegate_presentation + 每帧
+  feedback（60Hz fixed refresh + CLOCK_MONOTONIC）。wp-pres-test 客户端验证 PASS
+  （global 广告 / bind / clock_id=1）。
+- [x] **截图 readback**：control plane `screenshot`/`capture` 命令 + render_frame
+  submit 前 ExportMem readback（Abgr8888 + 行翻转）+ png 写文件。test-client
+  验收 PASS（2560x1545 RGBA PNG，测试图案方向正确）。
+- [x] **按键注入**：keycode 域修复（evdev↔xkbcommon +8 错位，control plane 注入
+  +8、input.rs 录制 -8）+ 单窗口 focus fallback（bevy NO_RENDER 窗口 bbox=0
+  时 surface_under 落空）。test-client（k/click/t）+ bevy NO_RENDER
+  （Space/KeyH/KeyI/BUTTON 272/FOCUSED）验收 PASS。
+- [x] **bevy NO_RENDER 修通**：disable 整条渲染插件链（CorePipelinePlugin 是
+  Shader panic 源）+ 补 UiScale/Image/TextureAtlasLayout 资源。
+- [x] **渲染循环修复**：8ms Timer pump（winit fd 不被客户 commit 唤醒）+
+  frame_callback 节流绕过 + pending_screenshots 清空 + submit 错误不 panic。
+- **报告**：/me/test/nested-compositor-report.md（验收证据 + 改动摘要 + 清理清单）。
+
+#### 嵌套合成器方向新增 TODO
+
+- [ ] **submit 阻塞 / EGL ContextLost 根因**（高优先级）：第二帧起
+  eglSwapBuffers 在 ppoll(KWin buffer release) 上自我死锁（主线程阻塞 → 事件
+  循环停摆 → 回复没人读），或返回 ContextLost(EGLCreateSurface(BadAlloc))。
+  与 resize 无关（NO_FULLSCREEN 实验排除）。候选：submit 独立线程 /
+  EGL_EXT_swap_buffers_with_damage / wl_surface.commit 直提。影响：client
+  commit 驱动的持续渲染不可用（画面停首帧）；截图/按键验收不受影响。
+- [ ] **bevy 渲染画面验收**（加分项）：vulkan present_modes 空（NVIDIA 驱动
+  vkGetPhysicalDeviceSurfacePresentModesKHR 返回 []，非 wp_presentation 缺失）/
+  gles 后端 wl_display 不一致（bevy 0.20 initialize_renderer display_handle=
+  None）/ 上述 submit 阻塞。三者任一不解 bevy 渲染画面跑不起来。
+- [ ] **持续渲染循环**：Timer 直驱目前只在 screenshot 请求时渲染一帧；client
+  commit 驱动的持续渲染等 submit 问题解决后恢复。
+
 ## 中期目标（主人指令 2026-12-11 优先清单）
 - [x] **1. 修复对 wayland 的支持，允许执行 wayland 应用**（**自写重写完成，2026-12-11 验收通过**）：
   - **根因已实锤**（DESIGN.md 8.13）：es2gears 经 proxy 段错误 = wayland-backend 内置 `wl_display.sync` 本地应答 `done(0)` 破坏 roundtrip 时序承诺（es2gears/libdecor 强依赖「done 时 configure 已就绪」→ libdecor frame 状态机错乱 → `libdecor_frame_commit` 垃圾指针崩）。链式/wl-proxy 对照实验确认（唯一变量 = sync 是否真实 roundtrip）。旧「版本事件序错位」假设**排除**（`xdg_toplevel op=2` 是 xdg-shell v7 的 configure_bounds，合法；KWin/libdecor/proxy 三方都用 v7 表）。
