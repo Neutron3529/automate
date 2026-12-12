@@ -5,9 +5,13 @@
 //! 渲染的应用（EGL/GBM，es2gears / glxgears / PvZ OpenGL）用的是 dmabuf
 //! buffer：GPU 驱动分配的 GEM 对象 + offset/stride/modifier/format。
 //!
-//! 两条路径都读：shm 直接 mmap pool fd；dmabuf 直接 mmap 拦截下来的 fd
-//! （NVIDIA GBM 分配的是 linear 布局，CPU 可直接读；tiled modifier 布局
-//! CPU 无法直接读，报错并提示）。读回统一解码为 RGB（types::CapturedFrame）。
+//! 两条路径都读：shm 直接 mmap pool fd；dmabuf 直接 mmap 拦截下来的 fd。
+//! dmabuf 布局按 modifier 判断：
+//! - linear（vendor NONE，或 NVIDIA pitch）：CPU 可直接 mmap 读；
+//! - NVIDIA TEGRA_TILED / BLOCK_LINEAR_2D（tiled/压缩）：布局规则专有
+//!   （GOB/sector/PageKind/SectorLayout 无公开文档），CPU 无法解码，报错
+//!   并 skip（不保存错乱图片）。详见 /me/test/capture-decode-research.md。
+//! 读回统一解码为 RGB（types::CapturedFrame）。
 //!
 //! 机制参考 agent-seat-linux 的 seat/capture.rs，自研实现；返回裸 RGB
 //! （types::CapturedFrame），不依赖 image crate（复用边界保持最小）。
@@ -33,9 +37,102 @@ const DRM_FORMAT_RGB565: u32 = 0x36314752; // 'R','G','1','6'
 
 /// DRM_FORMAT_MOD_VENDOR_*（drm_fourcc.h 的 vendor 位，modifier 高 8 位）。
 const MOD_VENDOR_NONE: u64 = 0x00;
-/// NVIDIA：桌面 GPU（nvidia-drm）的 GBM buffer 实际是 linear 布局（NVIDIA
-/// 不支持 tiled/压缩分配），modifier 带 NVIDIA vendor 位但布局可 mmap 读。
+/// NVIDIA：桌面 GPU（nvidia-drm）经 GBM 分配的 buffer 可能是 linear（pitch）
+/// 也可能是 tiled/压缩（BLOCK_LINEAR_2D / TEGRA_TILED）。modifier 带 NVIDIA
+/// vendor 位时按布局参数细分（parse_nvidia_modifier），tiled/压缩布局 CPU
+/// 无法解码，报错。
 const MOD_VENDOR_NVIDIA: u64 = 0x03;
+
+/// NVIDIA modifier 布局解析结果（drm_fourcc.h 的 NVIDIA 块定义）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NvidiaLayout {
+    /// LINEAR / INVALID（vendor NONE，或 NVIDIA vendor 的非 tiled 参数）。
+    Linear,
+    /// NVIDIA TEGRA_TILED：16x16 字节 tile（Tegra 2/3/4）。
+    TegraTiled,
+    /// NVIDIA BLOCK_LINEAR_2D(c, s, g, k, h)：GOB  arranged in 3D blocks
+    /// （桌面 GPU NV50/G80 起 + Tegra K1+）。
+    BlockLinear2D { c: u8, s: u8, g: u8, k: u16, h: u8 },
+}
+
+/// 解析 modifier 的布局类型（drm_fourcc.h 的 NVIDIA 位段定义）。
+///
+/// - vendor != NVIDIA（0x03）：非 NVIDIA 布局，Linear（调用方另行处理）；
+/// - vendor == NVIDIA 且 params bit4 == 0：非 block-linear（TEGRA_TILED=1 或
+///   其他保留参数），按 Linear/不可读分支处理；
+/// - bit4 == 1：BLOCK_LINEAR_2D，解析 c/s/g/k/h（宏定义见 drm_fourcc.h）。
+pub(crate) fn parse_nvidia_modifier(modifier: u64) -> NvidiaLayout {
+    let vendor = (modifier >> 56) & 0xff;
+    if vendor != MOD_VENDOR_NVIDIA {
+        return NvidiaLayout::Linear;
+    }
+    let params = modifier & 0x00ff_ffff_ffff_ffff;
+    if params & 0x10 == 0 {
+        // 非 block-linear：TEGRA_TILED（params == 1）；其余参数保守按 Linear。
+        if params == 1 {
+            return NvidiaLayout::TegraTiled;
+        }
+        return NvidiaLayout::Linear;
+    }
+    // BLOCK_LINEAR_2D(c, s, g, k, h)：
+    //   h   = params bits 0-3（log2 block height，GOB 数）
+    //   k   = params bits 12-19（page kind）
+    //   g   = params bits 20-21（GOB height 代次 + page kind 映射）
+    //   s   = bit22 | ((bits 25-26) & 0x6)（sector 布局，宏编码见 drm_fourcc.h）
+    //   c   = params bits 23-25（无损压缩类型）
+    let h = (params & 0xf) as u8;
+    let k = ((params >> 12) & 0xff) as u16;
+    let g = ((params >> 20) & 0x3) as u8;
+    let s = (((params >> 22) & 0x1) | ((params >> 25) & 0x6)) as u8;
+    let c = ((params >> 23) & 0x7) as u8;
+    NvidiaLayout::BlockLinear2D { c, s, g, k, h }
+}
+
+/// NVIDIA tiled/压缩布局的不可解码错误（Linear 返回 None，继续正常读）。
+///
+/// 布局规则均为 NVIDIA 专有、无公开文档/实现，CPU 无法解码：
+/// - TEGRA_TILED：Tegra 2/3/4 的 16x16 字节 tile，桌面 GPU 不会分配；
+/// - BLOCK_LINEAR_2D c=0：无压缩 tiled，GOB/sector 排列规则专有；
+/// - BLOCK_LINEAR_2D c=1/2：ROP/3D 无损帧缓冲压缩，编码格式专有；
+/// - BLOCK_LINEAR_2D c=3/4：CDE 无损压缩，编码格式专有。
+/// 调研与实验反推过程详见 /me/test/capture-decode-research.md。
+fn nvidia_layout_error(modifier: u64, layout: &NvidiaLayout) -> Option<ProxyError> {
+    match layout {
+        NvidiaLayout::Linear => None,
+        NvidiaLayout::TegraTiled => Some(ProxyError::Other(format!(
+            "NVIDIA TEGRA_TILED (modifier {modifier:#018x}) not CPU-decodable: 16x16-byte tile layout is a Tegra 2/3/4 format; desktop GPUs do not allocate it"
+        ))),
+        NvidiaLayout::BlockLinear2D { c, s, g, k, h } => {
+            let reason = match c {
+                0 => "uncompressed tiled layout: GOB/sector arrangement rules are proprietary (no public spec, reverse-engineering inconclusive)",
+                1 | 2 => "ROP/3D lossless framebuffer compression: encoding format is proprietary (no public spec)",
+                3 | 4 => "CDE lossless compression: encoding format is proprietary (no public spec)",
+                _ => "reserved compression type",
+            };
+            Some(ProxyError::Other(format!(
+                "NVIDIA BLOCK_LINEAR_2D{{c:{c},s:{s},g:{g},k:{k},h:{h}}} (modifier {modifier:#018x}) not CPU-decodable: {reason}"
+            )))
+        }
+    }
+}
+
+/// 调试：把 mmap 到的原始字节 dump 到 AUTOMATE_DUMP_RAW 指定路径（feature
+/// debug 才编译）。用于反推 tiled 布局（GOB size / 排列）与验证解码。
+#[cfg(feature = "debug")]
+fn maybe_dump_raw(frame: &OwnedDmaBufFrame, mapped: *const u8) {
+    let Ok(path) = std::env::var("AUTOMATE_DUMP_RAW") else {
+        return;
+    };
+    let len = frame.offset as usize + (frame.stride as usize) * (frame.height as usize);
+    // SAFETY: mapped 来自上面成功的 mmap，len 与 read_dmabuf_frame 的 len 一致。
+    let bytes = unsafe { std::slice::from_raw_parts(mapped, len) };
+    if let Err(e) = std::fs::write(&path, bytes) {
+        eprintln!("AUTOMATE_DUMP_RAW write failed ({path}): {e}");
+    }
+}
+
+#[cfg(not(feature = "debug"))]
+fn maybe_dump_raw(_frame: &OwnedDmaBufFrame, _mapped: *const u8) {}
 
 /// 一帧读回所需的 fd + 几何（从 conn 锁内复制出来，锁外读）。
 pub(crate) enum OwnedFrame {
@@ -212,15 +309,26 @@ fn read_dmabuf_frame(frame: &OwnedDmaBufFrame) -> Result<CapturedFrame, ProxyErr
         )));
     }
 
-    // 布局判断：LINEAR / INVALID（vendor NONE）直接可读；NVIDIA vendor 的
-    // modifier 在桌面 GPU（nvidia-drm）上实际是 linear 布局（NVIDIA 不支持
-    // tiled 分配），同样 mmap 读。其他 vendor（Intel/AMD/SAMSUNG 等）的
-    // modifier 可能是 tiled/压缩布局，CPU 不可读，报错。
+    // 布局判断：解析 modifier 布局。LINEAR（vendor NONE，或 NVIDIA pitch）
+    // 直接 mmap 读；NVIDIA tiled/压缩布局（TEGRA_TILED / BLOCK_LINEAR_2D）
+    // 布局规则专有（GOB/sector/PageKind/SectorLayout 无公开文档），CPU 无法
+    // 解码，报错 skip（不保存错乱图片）；其他 vendor 的 tiled/压缩布局同样
+    // 报错。调研详见 /me/test/capture-decode-research.md。
     let vendor = (modifier >> 56) & 0xff;
+    let layout = parse_nvidia_modifier(*modifier);
     if vendor != MOD_VENDOR_NONE && vendor != MOD_VENDOR_NVIDIA {
         return Err(ProxyError::Other(format!(
             "dmabuf modifier {modifier:#018x} has vendor {vendor:#x}; tiled/compressed layouts are not CPU-readable"
         )));
+    }
+    if let Some(err) = nvidia_layout_error(*modifier, &layout) {
+        return Err(err);
+    }
+    // 调试：记录 modifier 布局解析结果（AUTOMATE_PROXY_DEBUG 时）。
+    if super::proxy_debug_enabled() {
+        eprintln!(
+            "dmabuf layout: modifier={modifier:#018x} vendor={vendor:#x} layout={layout:?}"
+        );
     }
 
     let len = *offset as usize + (*stride as usize) * (*height as usize);
@@ -258,6 +366,9 @@ fn read_dmabuf_frame(frame: &OwnedDmaBufFrame) -> Result<CapturedFrame, ProxyErr
         *format,
         *flags,
     );
+
+    // 调试：dump 原始字节（AUTOMATE_DUMP_RAW，feature debug）。
+    maybe_dump_raw(frame, mapped as *const u8);
 
     // SAFETY: mapped 来自上面成功的 mmap，解码完成后以相同长度解除映射。
     unsafe {
@@ -390,4 +501,73 @@ fn decode_dmabuf_frame(
         }
     }
     Ok(rgb)
+}
+
+// ---------------------------------------------------------------- 单元测试
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// parse_nvidia_modifier：实测 modifier 解析（drm_fourcc.h 位段）。
+    #[test]
+    fn parse_nvidia_modifier实测() {
+        // bevy（Vulkan，RTX 5090）：0x0300000000e08014
+        //   → BlockLinear2D{c:1, s:1, g:2, k:8, h:4}
+        assert_eq!(
+            parse_nvidia_modifier(0x0300_0000_00e0_8014),
+            NvidiaLayout::BlockLinear2D { c: 1, s: 1, g: 2, k: 8, h: 4 }
+        );
+        // PvZ（wine/proton）：0x0300000000606014
+        //   → BlockLinear2D{c:0, s:1, g:2, k:6, h:4}
+        assert_eq!(
+            parse_nvidia_modifier(0x0300_0000_0060_6014),
+            NvidiaLayout::BlockLinear2D { c: 0, s: 1, g: 2, k: 6, h: 4 }
+        );
+        // TEGRA_TILED：params == 1
+        assert_eq!(
+            parse_nvidia_modifier(0x0300_0000_0000_0001),
+            NvidiaLayout::TegraTiled
+        );
+        // vendor NONE（LINEAR）→ Linear
+        assert_eq!(parse_nvidia_modifier(0x0000_0000_0000_0000), NvidiaLayout::Linear);
+        // NVIDIA vendor 但 params bit4 == 0 且 params != 1 → Linear（非 block-linear）
+        assert_eq!(
+            parse_nvidia_modifier(0x0300_0000_0000_0002),
+            NvidiaLayout::Linear
+        );
+        // 16BX2_BLOCK(v) = BLOCK_LINEAR_2D(0,0,0,0,v)：h=v，其余 0
+        assert_eq!(
+            parse_nvidia_modifier(0x0300_0000_0000_0010 | 3),
+            NvidiaLayout::BlockLinear2D { c: 0, s: 0, g: 0, k: 0, h: 3 }
+        );
+    }
+
+    /// nvidia_layout_error：Linear 无错误；tiled/压缩布局报错且信息含布局与原因。
+    #[test]
+    fn nvidia_layout_error_messages() {
+        // Linear → None
+        assert!(nvidia_layout_error(0, &NvidiaLayout::Linear).is_none());
+
+        // TegraTiled → 报错含 TEGRA_TILED
+        let e = nvidia_layout_error(0x0300_0000_0000_0001, &NvidiaLayout::TegraTiled).unwrap();
+        let msg = format!("{e}");
+        assert!(msg.contains("TEGRA_TILED"), "{msg}");
+
+        // BLOCK_LINEAR_2D 各压缩类型 → 报错含布局参数与原因
+        for (c, expect) in [
+            (0u8, "uncompressed tiled"),
+            (1, "ROP/3D"),
+            (2, "ROP/3D"),
+            (3, "CDE"),
+            (4, "CDE"),
+        ] {
+            let layout = NvidiaLayout::BlockLinear2D { c, s: 1, g: 2, k: 8, h: 4 };
+            let e = nvidia_layout_error(0x0300_0000_00e0_8014, &layout).unwrap();
+            let msg = format!("{e}");
+            assert!(msg.contains("BLOCK_LINEAR_2D"), "{msg}");
+            assert!(msg.contains(&format!("c:{c}")), "{msg}");
+            assert!(msg.contains(expect), "{msg}");
+        }
+    }
 }

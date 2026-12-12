@@ -3,6 +3,61 @@
 > 主人裁定 2026-12-10：后续任务由其他 agent 接手；本文件记录未完成目标防止遗忘。
 > 踩坑记录见 [PITFALLS.md](PITFALLS.md)；诊断工具已移 `tools` branch（本体 master 不含）。
 
+## 2026-12-12/13 会话工作（wayland-proxy 分支留档说明）
+
+> 主人 2026-12-13 睡前指示：当前 proxy 架构代码留档到 `wayland-proxy` 分支，
+> 新方向转向**嵌套合成器**（见下「新方向」）。本分支 = proxy 架构的完整存档。
+
+### 本次会话已完成
+- [x] **C 命令卡死 handle_client 修复**（原 2.1 待解项）：`execute` 循环检查全局
+  `play_stop`（跨连接 stop 可中断卡死循环）+ 进入循环清标志。TCP 实测 + 84 lib 测试过。
+- [x] **capture 截图修复（两件事）**：
+  - 截图 ≤ 屏幕时旧行为写 err 不生成 png → 改存原图 png（主人指出 2560x512/1408x768
+    应可截图；save_err 保留用于 cleanup_captures 清理旧文件）。
+  - **NVIDIA dmabuf tiled/压缩布局**：调研 + 实验反推确认 NVIDIA 桌面 GPU 的
+    `DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D`（GOB/sector/PageKind/SectorLayout bit
+    重排 + ROP/3D/CDE 压缩）是专有格式、无公开规范，**CPU 解码不可行**。已实现
+    「不可解码布局诚实报错」（nvidia_layout_error，不保存错乱图片），Linear 正常读。
+    调研报告 /me/test/capture-decode-research.md、修复报告 capture-tiled-fix-report.md。
+- [x] **KWin 截图协议调研**（agent-5，报告 capture-screencopy-report.md）：KWin 6.8
+  不支持 ext-image-copy-capture / wlr-screencopy（zkde_screencast 是 PipeWire 流语义
+  不合）；D-Bus ScreenShot2 支持且实测正确（KWin device->download 做 GPU→CPU 转换，
+  不受 NVIDIA tiled 影响）——但主人裁定新方向用嵌套合成器，proxy 集成搁置。
+- [x] **按键注入验收**（主人指令的验收 1/2）：linux bevy client（KEY 18 + BUTTON 4）
+  PASS；proton + windows bevy client 按键注入 ok（主人确认 windows 显示 key 指令）。
+  验收脚本 /me/test/verify_host.sh、报告 acceptance-report.md。
+- [x] **windows bevy client 交叉编译**：x86_64-pc-windows-gnu，wine/proton 下可跑
+  （Vulkan RTX 5090 渲染正常）；BEVY_NO_RENDER 模式仍有 init_asset panic（不影响验收）。
+
+### 通不过的场景 / 非最优取舍（主人要求记录）
+- [ ] **NVIDIA BLOCK_LINEAR_2D tiled/压缩 dmabuf 的 capture 截图**：proxy 架构下
+  CPU 解码不可行（专有格式无公开规范），当前只能诚实报错。**嵌套合成器新方向下
+  此问题自然消解**（合成器 readback CPU 可读）。
+- [ ] **wine 双窗口 auto-rule 绑错连接**：console 窗口面积 > 游戏主窗口时
+  auto-rule 按面积选连接会绑到 console，按键注入到 console 游戏收不到。当前靠
+  `capture_select` 手工绑定正确连接。**嵌套合成器新方向下此问题自然消解**
+  （合成器掌控所有 surface 的输入路由）。
+- [ ] **PvZ（DirectInput 老游戏）按键响应**：注入命令返回 ok，但游戏界面是否响应
+  未确认（capture 截图错乱看不到画面 + DirectInput 可能不读 wine 转发的消息队列）。
+  主人拿按键问题简述去咨询 AI（多 fd 路由 + 注入无响应疑点），**嵌套合成器方向
+  重点解决此问题**。
+- [ ] **bevy BEVY_NO_RENDER 模式 init_asset panic**：无渲染模式缺 Shader asset
+  初始化（RenderPlugin disable 后），手动 init_asset 时序不对仍 panic。不影响
+  验收（验收用默认渲染模式），未深修。
+
+### 新方向：嵌套合成器（主人 2026-12-13 指示，wayland-proxy 分支之后的开发线）
+- **思路来源**：monochromatic-nested-wayland-session / cua-driver——合成器内部
+  完全掌控输入路由（focus-FREE per-surface KEYBOARD injection、多指针注入）+
+  截图 readback。
+- **automate 早期就是 smithay 嵌套 compositor**（smithay 分支 commit 4face92，
+  M0~M4 完整：handlers/compositor.rs、dmabuf.rs、xdg_shell.rs、grabs/、input.rs、
+  winit.rs、state.rs），M6 才转向 proxy。新方向 = 回到/借鉴嵌套合成器架构。
+- **要解决的问题**：多 fd 路由（wine 双窗口）、focus（KWin 焦点策略）、截图
+  （NVIDIA tiled dmabuf）——嵌套合成器架构下都自然消解。
+- **验收目标**（主人指示）：截图 / bevy 模拟键盘鼠标操作；优先功能完整，允许漏
+  细节保证 bevy 测试通过；通不过的场景/取舍写本 TODO。
+- **探索笔记**：/me/test/nested-compositor-notes.md。
+
 ## 中期目标（主人指令 2026-12-11 优先清单）
 - [x] **1. 修复对 wayland 的支持，允许执行 wayland 应用**（**自写重写完成，2026-12-11 验收通过**）：
   - **根因已实锤**（DESIGN.md 8.13）：es2gears 经 proxy 段错误 = wayland-backend 内置 `wl_display.sync` 本地应答 `done(0)` 破坏 roundtrip 时序承诺（es2gears/libdecor 强依赖「done 时 configure 已就绪」→ libdecor frame 状态机错乱 → `libdecor_frame_commit` 垃圾指针崩）。链式/wl-proxy 对照实验确认（唯一变量 = sync 是否真实 roundtrip）。旧「版本事件序错位」假设**排除**（`xdg_toplevel op=2` 是 xdg-shell v7 的 configure_bounds，合法；KWin/libdecor/proxy 三方都用 v7 表）。

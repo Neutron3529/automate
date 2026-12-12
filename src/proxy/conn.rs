@@ -1325,6 +1325,16 @@ impl Conn {
                         uints.get(3),
                         uints.get(4),
                     ) {
+                        let modifier = (u64::from(hi) << 32) | u64::from(lo);
+                        if super::proxy_debug_enabled() {
+                            eprintln!(
+                                "dmabuf add: plane={} offset={} stride={} modifier={modifier:#018x} fd={}",
+                                idx,
+                                off,
+                                st,
+                                fd.as_raw_fd()
+                            );
+                        }
                         if let Some(params) = self.dmabuf_params.get_mut(&msg.sender_id) {
                             params.planes.insert(
                                 idx,
@@ -1332,7 +1342,7 @@ impl Conn {
                                     fd,
                                     offset: off,
                                     stride: st,
-                                    modifier: (u64::from(hi) << 32) | u64::from(lo),
+                                    modifier,
                                 },
                             );
                         }
@@ -1354,6 +1364,12 @@ impl Conn {
                             params.height = ints[1];
                             params.format = ints[2] as u32;
                             params.flags = ints[3] as u32;
+                            if super::proxy_debug_enabled() {
+                                eprintln!(
+                                    "dmabuf create: {}x{} format={:#x} flags={}",
+                                    params.width, params.height, params.format, params.flags
+                                );
+                            }
                         }
                     }
                 }

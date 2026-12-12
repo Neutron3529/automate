@@ -7,8 +7,9 @@
 //! - average pooling 压缩（m*n 像素块平均，不是隔 n 像素 sample——sample
 //!   pooling 会失真，主人裁定用 average）；
 //! - PNG 编码保存（png crate，RGB 行主序 width*height*3）；
-//! - 无法 pooling（块大小 <= 1）时写 `$pid.$fd.err`（记录截图分辨率，
-//!   不生成 png）；
+//! - 无法 pooling（块大小 <= 1，截图 <= 屏幕）：直接保存原图 png（主人
+//!   2026-12-12 修正：旧行为写 `$pid.$fd.err` 不生成 png，验收/日常需要看
+//!   小截图内容；save_err 保留用于 cleanup_captures 清理旧 .err 文件）；
 //! - capture_select 清理运行文件夹的 `$pid.*.png` + `$pid.*.err`。
 //!
 //! 纯函数（排序 / 块大小 / average pooling / 清理）抽出来便于单元测试；
@@ -32,7 +33,8 @@ pub fn resolution_area(res: Option<(u32, u32)>) -> i64 {
 /// - m = ceil(截图宽 / 屏幕宽)，n = ceil(截图高 / 屏幕高)（各方向独立向上取整，
 ///   宽或高大于屏幕时对应方向块 >= 2）；
 /// - 块大小 <= 1（截图 <= 屏幕）：无法 pooling（1x1 块平均 = 原像素，无压缩
-///   意义）→ None，调用方写 `$pid.$fd.err` 不生成 png；
+///   意义）→ None，调用方直接保存原图 png（主人 2026-12-12 修正，旧行为写
+///   err 不生成 png）；
 /// - screen = None（probe 不可用，如 wayland-only 无 upstream 探测）→ None，
 ///   调用方跳过 pooling 判断直接保存原图（设计决策，见报告）。
 pub fn pooling_block_size(

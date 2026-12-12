@@ -473,8 +473,16 @@ impl Session {
         self.states.clicker_flag = device.clicker_flag();
         // stop 指令也能中断 clicker 循环（clicker 原设计只认 CapsLock）。
         device.stop.store(false, Ordering::SeqCst);
+        // 修复（TODO 2.1「C 命令卡死 handle_client」）：进入循环前清全局
+        // play_stop（新执行不受之前 stop 影响；submit_play 同款语义），循环
+        // 条件增加全局 play_stop 检查。根因：handle_client 的 for line 循环
+        // 卡在 execute 里时读不了本连接的 stop 命令，局部 device.stop 无法
+        // 被置位 = 死循环；stop 命令经 worker.request_stop() 置位的是全局
+        // play_stop（所有连接共享），其他连接发 stop 即可中断卡住的循环。
+        device.play_stop.store(false, Ordering::SeqCst);
         while device.clicker_flag() == self.states.clicker_flag
             && !device.stop.load(Ordering::SeqCst)
+            && !device.play_stop.load(Ordering::SeqCst)
         {
             let cmd = if self.main.len() > self.states.curr {
                 let c = self.main[self.states.curr].clone();
@@ -778,8 +786,9 @@ fn run_capture(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
 /// 遍历 connected_apps()，读各连接分辨率（AppConn::resolution），按 area
 /// 降序排序取前 limit 个（capture_10 = 10，capture_all = usize::MAX 全取），
 /// 逐个 capture_frame 读回帧 → pooling 决策（见 [crate::control::capture]
-/// 文档）→ 保存 `$pid.$fd.png`（运行文件夹，path 缺省 [port_dir]）；无法
-/// pooling（块大小 <= 1）写 `$pid.$fd.err`（记录截图分辨率，不生成 png）。
+/// 文档）→ 保存 `$pid.$fd.png`（运行文件夹，path 缺省 [port_dir]）；截图
+/// <= 屏幕（无压缩意义）直接保存原图 png（主人 2026-12-12 修正：旧行为写
+/// err 不生成 png，验收/日常需要看小截图内容）。
 ///
 /// 错误处理：连接关闭 / 读不到帧（NoShmFrame / dmabuf 等）跳过该连接并
 /// 记录响应行（不中断其他连接）；保存失败同样跳过记录。
@@ -805,7 +814,6 @@ fn run_capture_multi(device: &mut AutoDevice, rest: &[&str], limit: usize) -> Ve
         let pid = conn.pid();
         let fd = conn.app_fd() as u32;
         let png_path = dir.join(format!("{pid}.{fd}.png"));
-        let err_path = dir.join(format!("{pid}.{fd}.err"));
         match conn.capture_frame() {
             Err(e) => {
                 // 连接关闭 / 无帧（NoShmFrame / dmabuf 布局不可读等）：跳过记录。
@@ -840,12 +848,15 @@ fn run_capture_multi(device: &mut AutoDevice, rest: &[&str], limit: usize) -> Ve
                         }
                     }
                     (true, None) => {
-                        // 无法 pooling（块大小 <= 1）：写 err 不生成 png。
-                        match capture::save_err(&err_path, &frame) {
+                        // 截图 <= 屏幕（块大小 <= 1，无压缩意义）：直接保存原图
+                        // png。旧行为（写 err 不生成 png）是 8.16 裁定，但验收/
+                        // 日常使用都需要看小截图内容确认窗口（主人 2026-12-12
+                        // 「仔细确认 capture 逻辑」），改为存原图。
+                        match capture::save_png(&png_path, &frame) {
                             Ok(()) => {
                                 out.push(format!(
-                                    "ok capture (no pooling): {} ({}x{})",
-                                    err_path.display(),
+                                    "ok capture saved: {} ({}x{}, no pooling)",
+                                    png_path.display(),
                                     frame.width,
                                     frame.height
                                 ));
@@ -973,6 +984,8 @@ impl Command {
             }
             Command::Sleep(dur) => {
                 // clicker SLP_CHK_DUR 语义：长睡眠分片睡，期间 CapsLock 变化即中断。
+                // 修复（TODO 2.1）：分片同时检查全局 play_stop（stop 命令经其他
+                // 连接置位），长睡眠期间也能被 stop 中断（最多 1 秒延迟）。
                 const SLP_CHK_DUR: Duration = Duration::from_secs(1);
                 if *dur < SLP_CHK_DUR {
                     std::thread::sleep(*dur);
@@ -981,6 +994,9 @@ impl Command {
                     while let Some(rem) = target.checked_duration_since(Instant::now()) {
                         std::thread::sleep(SLP_CHK_DUR.min(rem));
                         if device.clicker_flag() != states.clicker_flag {
+                            break;
+                        }
+                        if device.play_stop.load(Ordering::SeqCst) {
                             break;
                         }
                     }
