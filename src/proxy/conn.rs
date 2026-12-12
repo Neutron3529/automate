@@ -1376,6 +1376,8 @@ impl Conn {
     fn track_created(&mut self, role: Role, new_server: u32, msg: &Message) {
         match role {
             Role::ShmPool => {
+                // wl_shm.create_pool：注册 shm pool（fd + size），create_buffer
+                // 的 ShmBuffer 分支按 sender（pool id）查这里。
                 let mut fd = None;
                 let mut size = 0;
                 for arg in &msg.args {
@@ -1390,8 +1392,21 @@ impl Conn {
                 }
             }
             Role::ShmBuffer => {
-                // dmabuf create_immed：sender 是 params 对象。
-                if let Some(params) = self.dmabuf_params.get(&msg.sender_id) {
+                // dmabuf buffer 的两种注册路径（都要求 sender 是 params 对象，
+                // 但 sender 面不同）：
+                // - create_immed（app 请求）：sender 是 app 面 params id，
+                //   args 带几何（width/height/format/flags）。
+                // - created 事件（KWin→app，create 异步路径）：sender 是 KWin
+                //   面 params id，dmabuf_params 的 key 是 app 面 id，需经
+                //   to_server（u2s：KWin 面 → app 面）映射；事件 args 只有
+                //   buffer new_id 无几何，用 create 请求时 track_request 存进
+                //   params 的 width/height/format/flags 构造。
+                // 不映射 sender 会让 created 路径查不到 params → buffer 不注册
+                // → attach 簿记 attached=None → capture 读不到 dmabuf 帧
+                //（PvZ/wine DXVK 走 create 异步路径，实测 attach 的 buffer id
+                // 全是 KWin 分配的高位 id，attached 簿记永远空）。
+                let params_sender = self.dmabuf_params_key(msg.sender_id);
+                if let Some(params) = self.dmabuf_params.get(&params_sender) {
                     let mut ints = Vec::new();
                     for arg in &msg.args {
                         match arg {
@@ -1400,24 +1415,27 @@ impl Conn {
                             _ => {}
                         }
                     }
-                    if ints.len() >= 4 {
-                        if let Some(frame) =
-                            params.to_frame(ints[0], ints[1], ints[2] as u32, ints[3] as u32)
-                        {
-                            self.buffers.insert(
-                                new_server,
-                                BufferKind::DmaBuf {
-                                    fd: frame.fd,
-                                    offset: frame.offset,
-                                    stride: frame.stride,
-                                    modifier: frame.modifier,
-                                    width: frame.width,
-                                    height: frame.height,
-                                    format: frame.format,
-                                    flags: frame.flags,
-                                },
-                            );
-                        }
+                    // create_immed：args 自带几何；created 事件：无几何，用
+                    // params 存储的 create 几何（track_request 已填）。
+                    let frame = if ints.len() >= 4 {
+                        params.to_frame(ints[0], ints[1], ints[2] as u32, ints[3] as u32)
+                    } else {
+                        params.to_frame(params.width, params.height, params.format, params.flags)
+                    };
+                    if let Some(frame) = frame {
+                        self.buffers.insert(
+                            new_server,
+                            BufferKind::DmaBuf {
+                                fd: frame.fd,
+                                offset: frame.offset,
+                                stride: frame.stride,
+                                modifier: frame.modifier,
+                                width: frame.width,
+                                height: frame.height,
+                                format: frame.format,
+                                flags: frame.flags,
+                            },
+                        );
                     }
                     return;
                 }
@@ -1458,6 +1476,18 @@ impl Conn {
                 self.surfaces.entry(new_server).or_default();
             }
             _ => {}
+        }
+    }
+
+    /// dmabuf params 簿记的 key（app 面 id）：app 请求（create_immed）的 sender
+    /// 就是 app 面 params id；KWin 事件（created）的 sender 是 KWin 面 params id，
+    /// dmabuf_params 的 key 是 app 面 id，需经 to_server（u2s：KWin 面 → app 面）
+    /// 映射。查不到映射时回退原 sender（不会命中，走 shm 分支）。
+    fn dmabuf_params_key(&self, sender: u32) -> u32 {
+        if self.dmabuf_params.contains_key(&sender) {
+            sender
+        } else {
+            self.to_server(sender)
         }
     }
 }
@@ -1833,6 +1863,208 @@ pub(crate) fn test_conn() -> Conn {
 mod tests {
     use super::*;
     use super::test_conn;
+
+    /// dmabuf create 异步路径（PvZ/wine DXVK）：created 事件（KWin→app）的
+    /// sender 是 KWin 面 params id，dmabuf_params 的 key 是 app 面 id，需经
+    /// to_server 映射；事件 args 只有 buffer new_id 无几何，用 create 请求时
+    /// track_request 存进 params 的 width/height/format/flags 构造。
+    /// 修复前：sender 未映射 → dmabuf_params 查不到 → buffer 不注册 → attach
+    /// 簿记 attached=None → capture 读不到 dmabuf 帧（PvZ 游戏窗口读不回的根因）。
+    #[test]
+    fn dmabuf_created_event_registers_buffer_and_attach() {
+        let mut conn = test_conn();
+        let buffer_iface = interface::by_name("wl_buffer").unwrap();
+        let params_iface = interface::by_name("zwp_linux_buffer_params_v1").unwrap();
+        let surf_iface = interface::by_name("wl_surface").unwrap();
+
+        // 1. create_params：app 面 params=155，KWin 面 params=153（link 建映射）。
+        conn.objects.add_server(155, params_iface, 1);
+        conn.objects.add_upstream(153, params_iface, 1);
+        conn.objects.link(155, 153);
+        conn.dmabuf_params.insert(155, DmaBufParams::default());
+
+        // 2. add（app 请求）：fd + plane_idx=0 + offset=0 + stride + modifier_hi/lo。
+        let add = Message::new(
+            155,
+            1,
+            vec![
+                Argument::Fd(std::fs::File::open("/dev/null").unwrap().into()),
+                Argument::Uint(0),
+                Argument::Uint(0),
+                Argument::Uint(10240),
+                Argument::Uint(50331648),
+                Argument::Uint(6316052),
+            ],
+        );
+        conn.track_request(Role::DmaBufParams, &add);
+
+        // 3. create（app 请求）：width=2560, height=1600, format=XRGB8888, flags=0。
+        let create = Message::new(
+            155,
+            2,
+            vec![
+                Argument::Int(2560),
+                Argument::Int(1600),
+                Argument::Uint(0x34325258), // DRM_FORMAT_XRGB8888
+                Argument::Uint(0),
+            ],
+        );
+        conn.track_request(Role::DmaBufParams, &create);
+
+        // 4. created 事件（KWin→app）：sender 是 KWin 面 params=153，
+        //    new_id = KWin 分配的 buffer id 0xFF000007（透传，高位段）。
+        let buffer_id = 0xff00_0007u32;
+        let created = Message::new(153, 0, vec![Argument::NewId(buffer_id)]);
+        conn.objects.add_server(buffer_id, buffer_iface, 1);
+        conn.track_created(Role::ShmBuffer, buffer_id, &created);
+
+        // 5. 断言：buffer 注册进 buffers（修复前这里没有）。
+        assert!(
+            conn.buffers.contains_key(&buffer_id),
+            "created 事件应注册 dmabuf buffer"
+        );
+        match &conn.buffers[&buffer_id] {
+            BufferKind::DmaBuf {
+                width, height, format, ..
+            } => {
+                assert_eq!((*width, *height, *format), (2560, 1600, 0x34325258));
+            }
+            _ => panic!("应为 DmaBuf buffer"),
+        }
+
+        // 6. attach（app 请求）：surface=127 attach buffer_id。
+        conn.objects.add_server(127, surf_iface, 1);
+        let attach = Message::new(
+            127,
+            1,
+            vec![Argument::Object(buffer_id), Argument::Int(0), Argument::Int(0)],
+        );
+        conn.track_request(Role::Surface, &attach);
+
+        // 7. 断言：surface 127 的 attached 是 Dmabuf（修复前是 None）。
+        let state = conn.surfaces.get(&127).expect("surface 127");
+        match &state.attached {
+            Some(super::super::bookkeeping::AttachedFrame::Dmabuf(f)) => {
+                assert_eq!((f.width, f.height, f.format), (2560, 1600, 0x34325258));
+            }
+            other => panic!("attached 应为 Dmabuf，实际 {:?}", other),
+        }
+    }
+
+    /// create_immed 路径（app 请求，sender 是 app 面 params id，args 带几何）：
+    /// 修复不影响（sender 直接命中 dmabuf_params，几何用 args 的）。
+    #[test]
+    fn dmabuf_create_immed_registers_buffer() {
+        let mut conn = test_conn();
+        let buffer_iface = interface::by_name("wl_buffer").unwrap();
+        let params_iface = interface::by_name("zwp_linux_buffer_params_v1").unwrap();
+        conn.objects.add_server(155, params_iface, 1);
+        conn.dmabuf_params.insert(155, DmaBufParams::default());
+
+        // add（app 请求）：fd + plane_idx=0 + offset=0 + stride + hi/lo。
+        let add = Message::new(
+            155,
+            1,
+            vec![
+                Argument::Fd(std::fs::File::open("/dev/null").unwrap().into()),
+                Argument::Uint(0),
+                Argument::Uint(0),
+                Argument::Uint(3200),
+                Argument::Uint(0),
+                Argument::Uint(0),
+            ],
+        );
+        conn.track_request(Role::DmaBufParams, &add);
+
+        // create_immed（app 请求）：new_id=200（app 分配低位 id）+ 几何。
+        let buffer_id = 200u32;
+        let immed = Message::new(
+            155,
+            3,
+            vec![
+                Argument::NewId(buffer_id),
+                Argument::Int(800),
+                Argument::Int(600),
+                Argument::Uint(0x34325258), // DRM_FORMAT_XRGB8888
+                Argument::Uint(0),
+            ],
+        );
+        conn.objects.add_server(buffer_id, buffer_iface, 1);
+        conn.track_created(Role::ShmBuffer, buffer_id, &immed);
+
+        assert!(
+            conn.buffers.contains_key(&buffer_id),
+            "create_immed 应注册 dmabuf buffer"
+        );
+        match &conn.buffers[&buffer_id] {
+            BufferKind::DmaBuf {
+                width, height, format, ..
+            } => {
+                assert_eq!((*width, *height, *format), (800, 600, 0x34325258));
+            }
+            _ => panic!("应为 DmaBuf buffer"),
+        }
+    }
+
+    /// shm 路径回归：wl_shm.create_pool 注册 pool + wl_shm_pool.create_buffer
+    /// 注册 buffer + wl_surface.attach 拦截（确认 ShmPool 分支完好，与 dmabuf
+    /// 修复互不影响）。
+    #[test]
+    fn shm_create_pool_and_buffer_registers_and_attach() {
+        let mut conn = test_conn();
+        let surf_iface = interface::by_name("wl_surface").unwrap();
+
+        // 1. wl_shm.create_pool（opcode 0）：pool=10（app 面），fd + size。
+        let pool_id = 10u32;
+        let create_pool = Message::new(
+            8, // wl_shm sender（app 面）
+            0,
+            vec![
+                Argument::NewId(pool_id),
+                Argument::Fd(std::fs::File::open("/dev/null").unwrap().into()),
+                Argument::Int(800 * 600 * 4),
+            ],
+        );
+        conn.track_created(Role::ShmPool, pool_id, &create_pool);
+        assert!(conn.shm_pools.contains_key(&pool_id), "create_pool 应注册 shm pool");
+
+        // 2. wl_shm_pool.create_buffer（opcode 0）：buffer=11，
+        //    offset=0, 800x600, stride=3200, format=ARGB8888。
+        let buffer_id = 11u32;
+        let create_buffer = Message::new(
+            pool_id,
+            0,
+            vec![
+                Argument::NewId(buffer_id),
+                Argument::Int(0),
+                Argument::Int(800),
+                Argument::Int(600),
+                Argument::Int(3200),
+                Argument::Uint(0),
+            ],
+        );
+        conn.track_created(Role::ShmBuffer, buffer_id, &create_buffer);
+        assert!(
+            conn.buffers.contains_key(&buffer_id),
+            "create_buffer 应注册 shm buffer"
+        );
+
+        // 3. wl_surface.attach(buffer)：surface=43 拦截（shm 分支）。
+        conn.objects.add_server(43, surf_iface, 1);
+        let attach = Message::new(
+            43,
+            1,
+            vec![Argument::Object(buffer_id), Argument::Int(0), Argument::Int(0)],
+        );
+        conn.track_request(Role::Surface, &attach);
+        let state = conn.surfaces.get(&43).expect("surface 43");
+        match &state.attached {
+            Some(super::super::bookkeeping::AttachedFrame::Shm(f)) => {
+                assert_eq!((f.width, f.height, f.stride), (800, 600, 3200));
+            }
+            other => panic!("attached 应为 Shm，实际 {:?}", other),
+        }
+    }
 
     /// 真实输入 enter/leave 更新 focus 跟踪（阶段 1 验收）：
     /// wl_pointer.enter/leave + wl_keyboard.enter/leave → 映射到 app 面
