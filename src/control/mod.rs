@@ -29,6 +29,7 @@ use std::{
 };
 
 use device::{AutoDevice, Injection, InjectionQueue, WakeFd, parse_dur};
+use smithay::backend::allocator::Fourcc;
 use smithay::reexports::calloop::{generic::Generic, Interest, LoopHandle, Mode, PostAction};
 use tracing::warn;
 
@@ -346,6 +347,22 @@ impl Session {
                 device.stop.store(true, Ordering::SeqCst);
                 vec!["stop requested".to_string()]
             }
+            // 嵌套合成器截图：控制线程把请求塞进注入队列，主线程渲染一帧后
+            // readback + 写 PNG，结果经 reply channel 同步回控制线程。
+            "screenshot" | "capture" => match rest.first() {
+                None => vec!["err screenshot needs <path>".to_string()],
+                Some(p) => {
+                    let path = PathBuf::from(p);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    device
+                        .queue
+                        .push(Injection::Screenshot { path, reply: tx });
+                    match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                        Ok(msg) => vec![msg],
+                        Err(_) => vec!["err screenshot timeout (renderer not ready?)".to_string()],
+                    }
+                }
+            },
             "replay" => match rest.first() {
                 None => vec!["err replay needs <path> [speed]".to_string()],
                 Some(p) => {
@@ -537,6 +554,31 @@ fn parse_key(name: &str) -> Option<u32> {
 
 // ---------------------------------------------------------------- 主线程注入
 
+/// 注入目标 surface：pointer 位置下的 (surface, 位置)。找不到时（bevy
+/// NO_RENDER 等无 buffer 提交的窗口 bbox 为 0，element_under 落空）fallback
+/// 到唯一 toplevel 窗口（位置用注入坐标）；多窗口时不 fallback（避免误路由）。
+fn inject_target(
+    state: &AutomateState,
+    loc: (f64, f64),
+) -> Option<(
+    smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    smithay::utils::Point<f64, smithay::utils::Logical>,
+)> {
+    if let Some(r) = state.surface_under(smithay::utils::Point::from(loc)) {
+        return Some(r);
+    }
+    let mut toplevels = state
+        .space
+        .elements()
+        .filter_map(|w| w.toplevel().map(|t| t.wl_surface().clone()));
+    let first = toplevels.next()?;
+    if toplevels.next().is_none() {
+        Some((first, smithay::utils::Point::from(loc)))
+    } else {
+        None
+    }
+}
+
 /// 主线程（calloop 回调）drain 注入队列并调 seat handle 注入。
 pub fn apply_injections(state: &mut AutomateState) {
     state.inj_queue.drain_wake();
@@ -553,7 +595,7 @@ pub fn apply_injections(state: &mut AutomateState) {
         match item {
             Injection::Motion { loc } => {
                 let pos = smithay::utils::Point::from(loc);
-                let under = state.surface_under(pos);
+                let under = inject_target(state, loc);
                 if let Some(pointer) = state.seat.get_pointer() {
                     pointer.motion(
                         state,
@@ -591,9 +633,8 @@ pub fn apply_injections(state: &mut AutomateState) {
                     // 当前位置补设 keyboard focus，否则 input 被 smithay 丢弃。
                     if pressed {
                         let loc = *state.loc_tracker.lock().unwrap();
-                        if let Some((surface, _)) =
-                            state.surface_under(smithay::utils::Point::from(loc))
-                        {
+                        let under = inject_target(state, loc);
+                        if let Some((surface, _)) = under {
                             keyboard.set_focus(
                                 state,
                                 Some(surface),
@@ -601,9 +642,13 @@ pub fn apply_injections(state: &mut AutomateState) {
                             );
                         }
                     }
+                    // 域转换：Injection 的 code 是 evdev 码（parse_key / 录制统一），
+                    // smithay 的 Keycode 是 xkbcommon xkb keycode（= evdev + 8，
+                    // X11 evdev keymap 约定；smithay 发 wl_keyboard.key 时再 -8 还原
+                    // evdev，见 smithay wayland/seat/keyboard.rs）。
                     keyboard.input::<(), _>(
                         state,
-                        smithay::backend::input::Keycode::new(code),
+                        smithay::backend::input::Keycode::new(code + 8),
                         if pressed {
                             smithay::backend::input::KeyState::Pressed
                         } else {
@@ -615,9 +660,98 @@ pub fn apply_injections(state: &mut AutomateState) {
                     );
                 }
             }
+            Injection::Screenshot { path, reply } => {
+                // 渲染器未就绪（winit 未初始化 / 无 output）直接回错；
+                // 就绪则置 dirty + 请求重绘，render_frame 渲染后 readback。
+                if state.backend.is_none() || state.output.is_none() {
+                    let _ = reply.send("err screenshot: renderer not ready".to_string());
+                } else {
+                    state.dirty = true;
+                    state.pending_screenshots.push((path, reply));
+                    if let Some(backend) = state.backend.as_ref() {
+                        backend.window().request_redraw();
+                    }
+                }
+            }
         }
     }
     let _ = state.display_handle.flush_clients();
+}
+
+/// 截图 readback + 写 PNG：render_frame 渲染完一帧后调用（submit 前，
+/// BACK buffer 内容有效）。GlesRenderer::copy_framebuffer 读回 RGBA 字节流
+/// （Fourcc::Abgr8888 → GL RGBA 读格式），行序底→顶，写 PNG 前翻转。
+pub fn take_screenshots(
+    requests: &mut Vec<(std::path::PathBuf, std::sync::mpsc::Sender<String>)>,
+    renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+    framebuffer: &smithay::backend::renderer::gles::GlesTarget<'_>,
+    size: smithay::utils::Size<i32, smithay::utils::Physical>,
+) {
+    use smithay::backend::renderer::ExportMem;
+
+    if requests.is_empty() {
+        return;
+    }
+    // 取走并清空：否则请求滞留队列，每帧重复 readback + truncate 重写 PNG。
+    let requests = std::mem::take(requests);
+    let region: smithay::utils::Rectangle<i32, smithay::utils::Buffer> =
+        smithay::utils::Rectangle::from_loc_and_size(
+            smithay::utils::Point::from((0, 0)),
+            smithay::utils::Size::from((size.w, size.h)),
+        );
+    let pixels: Result<Vec<u8>, String> = match renderer.copy_framebuffer(framebuffer, region, Fourcc::Abgr8888) {
+        Ok(mapping) => match renderer.map_texture(&mapping) {
+            Ok(pixels) => {
+                // mapping 的 Drop 负责清理 PBO；这里只要像素切片。
+                let pixels: Vec<u8> = pixels.to_vec();
+                drop(mapping);
+                Ok(pixels)
+            }
+            Err(e) => {
+                drop(mapping);
+                Err(format!("err readback: {e:?}"))
+            }
+        },
+        Err(e) => Err(format!("err copy_framebuffer: {e:?}")),
+    };
+    for (path, reply) in requests {
+        let msg = match &pixels {
+            Ok(pixels) => write_screenshot_png(&path, pixels, size.w as u32, size.h as u32),
+            Err(e) => e.clone(),
+        };
+        let _ = reply.send(msg);
+    }
+}
+
+/// 把 RGBA 字节流（行序底→顶）翻转行序后写 PNG。
+fn write_screenshot_png(path: &Path, pixels: &[u8], w: u32, h: u32) -> String {
+    let row_bytes = (w as usize) * 4;
+    let mut flipped = Vec::with_capacity(pixels.len());
+    for row in (0..h as usize).rev() {
+        let start = row * row_bytes;
+        if start + row_bytes > pixels.len() {
+            return format!("err screenshot: pixel buffer too small ({})", path.display());
+        }
+        flipped.extend_from_slice(&pixels[start..start + row_bytes]);
+    }
+    let file = match std::fs::File::create(path) {
+        Ok(f) => f,
+        Err(e) => return format!("err screenshot: create {}: {e}", path.display()),
+    };
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = match encoder.write_header() {
+        Ok(w) => w,
+        Err(e) => return format!("err screenshot: png header: {e}"),
+    };
+    if let Err(e) = writer.write_image_data(&flipped) {
+        return format!("err screenshot: png write: {e}");
+    }
+    if let Err(e) = writer.finish() {
+        return format!("err screenshot: png finish: {e}");
+    }
+    format!("ok screenshot saved to {} ({}x{})", path.display(), w, h)
 }
 
 /// 把注入 pipe 接进 calloop（Level 模式：排空为止）。

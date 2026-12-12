@@ -22,11 +22,16 @@ pub const BTN_LEFT: u32 = 0x110;
 pub const BTN_RIGHT: u32 = 0x111;
 
 /// 一条待主线程注入的输入事件。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Injection {
     Motion { loc: (f64, f64) },
     Button { btn: u32, pressed: bool },
     Key { code: u32, pressed: bool },
+    /// 截图请求：主线程渲染一帧 + readback + 写 PNG，结果经 reply 回控制线程。
+    Screenshot {
+        path: std::path::PathBuf,
+        reply: std::sync::mpsc::Sender<String>,
+    },
 }
 
 /// pipe 读端包装：给 calloop Generic source 用（AsFd）。

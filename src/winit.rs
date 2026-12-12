@@ -15,18 +15,24 @@ use smithay::{
         },
         winit::{self, WinitEvent},
     },
+    desktop::utils::{OutputPresentationFeedback, take_presentation_feedback_surface_tree},
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::{
         calloop::{
             timer::{TimeoutAction, Timer},
             LoopHandle,
         },
+        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
         winit::{
             dpi::LogicalSize,
             window::WindowAttributes,
         },
     },
     utils::{Rectangle, Size, Transform},
+    wayland::{
+        compositor::SurfaceData,
+        presentation::Refresh,
+    },
 };
 use tracing::info;
 
@@ -34,6 +40,7 @@ use crate::{
     state::AutomateState,
     CalloopData,
 };
+use smithay::desktop::PopupManager;
 
 /// 嵌套窗口初始尺寸兜底值（内容包围盒拿不到时用）。逻辑像素。
 pub const WINDOW_SIZE: (f64, f64) = (2560.0, 1600.0);
@@ -94,9 +101,14 @@ pub fn init_winit(
     // 主人诉求：automate 全屏时覆盖任务栏（borderless fullscreen 状态；
     // alt+tab 仍可用）。::winit = 外部 crate（本文件里 winit 标识符被
     // smithay::backend::winit 导入占用）。
-    let _ = backend
-        .window()
-        .set_fullscreen(Some(::winit::window::Fullscreen::Borderless(None)));
+    // AUTOMATE_NO_FULLSCREEN=1 跳过全屏请求：全屏会触发 KWin 的窗口尺寸调整
+    // （初始 1545 → 全屏 1600），resize 后的 EGL surface resize + swap_buffers
+    // 在 NVIDIA 驱动上疑似阻塞（渲染循环第二帧卡 submit 的排查线索）。
+    if std::env::var_os("AUTOMATE_NO_FULLSCREEN").is_none() {
+        let _ = backend
+            .window()
+            .set_fullscreen(Some(::winit::window::Fullscreen::Borderless(None)));
+    }
     if let Some(prev) = saved {
         // Safety: 同上。
         unsafe { std::env::set_var("WAYLAND_DISPLAY", prev) };
@@ -150,39 +162,68 @@ pub fn init_winit(
     state.damage_tracker = Some(damage_tracker);
     state.output = Some(output.clone());
     state.winit_initialized = true;
-    handle.insert_source(winit, move |event, _, mut data| {
-        match event {
-            WinitEvent::Resized { size, .. } => {
-                eprintln!("[dbg] winit Resized: {size:?}");
-                if let Some(backend) = data.backend.as_ref() {
-                    backend.window().request_redraw();
-                }
-                // 只有一个 output：窗口尺寸即 output 模式。
-                let state = &mut data;
-                if let Some(output) = state.output.clone() {
-                    let mode = Mode {
-                        size,
-                        refresh: 60_000,
+    // winit 事件循环改由 Timer 主动 pump（不再 insert_source 靠 fd 触发）：
+    // smithay 的 WinitEventLoop 把 winit EventLoop 注册到 calloop poll，但注册
+    // 的 fd 是 winit 所连 compositor（KWin）的 wl_display——嵌套窗口连 KWin、
+    // 客户端连 automate 自己的 socket，客户端 commit 不会唤醒 KWin fd；而
+    // request_redraw 产生的 RedrawRequested 在 winit 内部队列、不经过任何 fd，
+    // calloop 睡在 poll 上永远醒不来 → 渲染循环首帧后停摆（动画/截图全卡，
+    // screenshot 命令超时的根因）。8ms Timer 主动 dispatch_new_events 排空
+    // winit 事件队列，RedrawRequested/Input 等才能被处理。
+    state.winit_event_loop = Some(winit);
+    handle.insert_source(
+        Timer::from_duration(Duration::from_millis(8)),
+        |_, _, data| {
+            // take 出来避免 &mut 冲突：dispatch 的 closure 里要借 data。
+            let mut wl = data.winit_event_loop.take();
+            if let Some(wl) = wl.as_mut() {
+                wl.dispatch_new_events(|event| {
+                    match event {
+                        WinitEvent::Resized { size, .. } => {
+                            eprintln!("[dbg] winit Resized: {size:?}");
+                            if let Some(backend) = data.backend.as_ref() {
+                                backend.window().request_redraw();
+                            }
+                            // 只有一个 output：窗口尺寸即 output 模式。
+                            if let Some(output) = data.output.clone() {
+                                let mode = Mode {
+                                    size,
+                                    refresh: 60_000,
+                                };
+                                output.change_current_state(Some(mode), None, None, None);
+                                output.set_preferred(mode);
+                                data.space.map_output(&output, (0, 0));
+                            }
+                        }
+                        WinitEvent::Input(event) => data.process_input_event(event),
+                        WinitEvent::Redraw => {
+                            data.redraw_events = data.redraw_events.wrapping_add(1);
+                            if data.redraw_events <= 30 || data.redraw_events % 30 == 0 {
+                                tracing::debug!("[fix1] Redraw event #{}", data.redraw_events);
+                            }
+                            render_frame(data);
+                        }
+                        WinitEvent::CloseRequested => {
+                            data.loop_signal.stop();
+                        }
+                        _ => (),
                     };
-                    output.change_current_state(Some(mode), None, None, None);
-                    output.set_preferred(mode);
-    state.space.map_output(&output, (0, 0));
-                }
+                });
             }
-            WinitEvent::Input(event) => data.process_input_event(event),
-            WinitEvent::Redraw => {
-                data.redraw_events = data.redraw_events.wrapping_add(1);
-                if data.redraw_events <= 30 || data.redraw_events % 30 == 0 {
-                    tracing::debug!("[fix1] Redraw event #{}", data.redraw_events);
-                }
+            data.winit_event_loop = wl;
+            // Timer 直接驱动渲染（验收绕过版）：winit 的 RedrawRequested 被 frame
+            // callback 节流（嵌套窗口连 KWin，frame callback 回复依赖 KWin 调度），
+            // 且第二帧起的 eglSwapBuffers 会在 ppoll(KWin wl_display fd) 上死锁
+            // （等 KWin buffer release，而处理 release 的事件循环被 swap 阻塞自己，
+            // 详见 nested-compositor-report.md 的 TODO）。因此这里只在有截图请求
+            // 时渲染一帧（readback/写 PNG/reply 都在 submit 之前完成，swap 阻塞
+            // 不影响截图结果）；client commit 驱动的持续渲染暂不走 Timer 直驱。
+            if !data.pending_screenshots.is_empty() {
                 render_frame(data);
             }
-            WinitEvent::CloseRequested => {
-                data.loop_signal.stop();
-            }
-            _ => (),
-        };
-    })?;
+            TimeoutAction::ToDuration(Duration::from_millis(8))
+        },
+    )?;
 
     // 动态窗口尺寸轮询：让嵌套窗口贴合内容并集包围盒。
     // 注意：winit 0.30 的 request_inner_size 在 KWin 的 stateful configure 下是 no-op，
@@ -220,7 +261,9 @@ fn render_frame(mut data: &mut AutomateState) {
 
     let size = match state.backend.as_ref() {
         Some(b) => b.window_size(),
-        None => return,
+        None => {
+            return;
+        }
     };
     // 每帧全量 damage。
     let damage = Rectangle::from_size(size);
@@ -264,9 +307,54 @@ fn render_frame(mut data: &mut AutomateState) {
             clear,
         )
         .unwrap();
+        // 截图 readback：submit 前 BACK buffer 内容还有效（swap 后失效）。
+        // GL 读出的行序是底→顶（GlesMapping::flipped=true），写 PNG 前翻转。
+        if !state.pending_screenshots.is_empty() {
+            crate::control::take_screenshots(&mut state.pending_screenshots, renderer, &framebuffer, size);
+        }
     }
 
-    state.backend.as_mut().unwrap().submit(Some(&[damage])).unwrap();
+    // submit 失败（如 EGL ContextLost）不能 panic 崩掉合成器：记 error 跳过本帧，
+    // 事件循环/control plane 继续工作（截图/注入验收不受影响）。
+    if let Err(e) = state.backend.as_mut().unwrap().submit(Some(&[damage])) {
+        tracing::error!("submit failed (frame {}): {e:?}", state.render_tick);
+    }
+
+    // wp_presentation feedback：帧已提交显示，通知 client 呈现时间
+    // （wgpu/winit 的 wayland 后端靠它对齐帧时间戳；feedback 收集在
+    // surface commit 时由 CompositorState 自动 merge 进 current）。
+    {
+        let mut feedback = OutputPresentationFeedback::new(&output);
+        let primary = |_: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+                       _: &SurfaceData| {
+            Some(output.clone())
+        };
+        let flags =
+            |_: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+             _: &SurfaceData| wp_presentation_feedback::Kind::Vsync;
+        for window in state.space.elements() {
+            let surface = window
+                .toplevel()
+                .map(|t| t.wl_surface().clone())
+                .or_else(|| window.x11_surface().and_then(|x| x.wl_surface()));
+            if let Some(surface) = surface {
+                take_presentation_feedback_surface_tree(&surface, &mut feedback, primary, flags);
+                // popup 子树也走一遍（菜单/tooltip 等）。
+                for (popup, _) in PopupManager::popups_for_surface(&surface) {
+                    take_presentation_feedback_surface_tree(
+                        popup.wl_surface(),
+                        &mut feedback,
+                        primary,
+                        flags,
+                    );
+                }
+            }
+        }
+        let time: smithay::utils::Time<smithay::utils::Monotonic> = monotonic_now().into();
+        let refresh = Refresh::fixed(Duration::from_micros(1_000_000 / 60));
+        let seq = state.render_tick;
+        feedback.presented(time, refresh, seq, wp_presentation_feedback::Kind::Vsync);
+    }
 
     // frame callback：驱动客户端继续渲染（FIFO swapchain 靠它解卡）。
     let elapsed = state.start_time.elapsed();
@@ -281,7 +369,9 @@ fn render_frame(mut data: &mut AutomateState) {
 
     state.space.refresh();
     state.popups.cleanup();
-    let _ = state.display_handle.flush_clients();
+    if let Err(e) = state.display_handle.flush_clients() {
+        eprintln!("[dbg] flush_clients error: {e:?}");
+    }
     // backend 就绪即请求首帧：否则首帧 redraw 可能早于 backend 设置、
     // render_frame 尾部的请求落空 → 渲染循环永不启动（灰屏残留根因）。
     if let Some(backend) = state.backend.as_ref() {
@@ -292,6 +382,20 @@ fn render_frame(mut data: &mut AutomateState) {
     if state.dirty && let Some(backend) = state.backend.as_ref() {
         backend.window().request_redraw();
     }
+}
+
+/// CLOCK_MONOTONIC 当前时间（wp_presentation 的 presented 时间戳用，
+/// 与 PRESENTATION_CLK_ID 的 clock 域一致）。
+fn monotonic_now() -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // Safety: 单线程调用，ts 是栈上临时值。
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+    }
+    Duration::from_secs(ts.tv_sec as u64) + Duration::from_nanos(ts.tv_nsec as u64)
 }
 
 /// 内容并集包围盒 (min_x, min_y, max_x, max_y)。

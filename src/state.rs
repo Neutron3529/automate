@@ -33,6 +33,7 @@ use smithay::{
         compositor::{CompositorClientState, CompositorState},
         dmabuf::DmabufState,
         output::OutputManagerState,
+        presentation::PresentationState,
         selection::data_device::DataDeviceState,
         shell::xdg::XdgShellState,
         shm::ShmState,
@@ -45,6 +46,10 @@ use smithay::{
 use crate::CalloopData;
 use tracing::info;
 use smithay::delegate_xwayland_shell;
+
+/// wp_presentation 的 presentation clock：POSIX clockid_t 值，CLOCK_MONOTONIC=1
+/// （presentation-time.xml 约定 client 用 clock_gettime() 接受的 id）。
+pub const PRESENTATION_CLK_ID: u32 = libc::CLOCK_MONOTONIC as u32;
 
 pub struct AutomateState {
     pub start_time: Instant,
@@ -103,6 +108,9 @@ pub struct AutomateState {
     pub seat_state: SeatState<AutomateState>,
     pub data_device_state: DataDeviceState,
     pub dmabuf_state: DmabufState,
+    /// wp_presentation 协议状态：向 client 广告 presentation global（wgpu/vulkan
+    /// wayland surface 靠它枚举 present mode，缺了 bevy 会 present mode panic）。
+    pub presentation_state: PresentationState,
 
     pub seat: Seat<AutomateState>,
 
@@ -111,10 +119,15 @@ pub struct AutomateState {
     /// 上一次请求的嵌套窗口尺寸（动态贴合内容用，去重）。
     pub requested_window_size: Option<Size<i32, Logical>>,
 
+    /// 待处理截图请求（path + 回复 channel）：render_frame 渲染后 readback + 写 PNG。
+    pub pending_screenshots: Vec<(std::path::PathBuf, std::sync::mpsc::Sender<String>)>,
+
     // winit 后端（init_winit 之后才可用；M0 用 Option 表达初始化顺序）
     pub backend: Option<WinitGraphicsBackend<GlesRenderer>>,
     pub damage_tracker: Option<OutputDamageTracker>,
     pub output: Option<Output>,
+    /// winit 事件循环（init_winit 后接管）：Timer 主动 pump 驱动，见 winit.rs。
+    pub winit_event_loop: Option<smithay::backend::winit::WinitEventLoop>,
 }
 
 impl AutomateState {
@@ -133,6 +146,9 @@ impl AutomateState {
         let data_device_state = DataDeviceState::new::<Self>(&dh);
         let dmabuf_state = DmabufState::new();
         let popups = PopupManager::default();
+        // wp_presentation global：bevy/wgpu 等 client 绑定后枚举 present mode
+        // （vulkan wayland surface 的 FIFO 支持依赖它）。clk_id = CLOCK_MONOTONIC。
+        let presentation_state = PresentationState::new::<Self>(&dh, PRESENTATION_CLK_ID);
 
         // seat = 键鼠（+触摸）设备组；自动化与人工输入都从这对句柄进路由。
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "automate");
@@ -192,12 +208,15 @@ impl AutomateState {
             seat_state,
             data_device_state,
             dmabuf_state,
+            presentation_state,
             seat,
             alt: false,
             requested_window_size: None,
+            pending_screenshots: Vec::new(),
             backend: None,
             damage_tracker: None,
             output: None,
+            winit_event_loop: None,
         }
     }
 

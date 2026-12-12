@@ -18,7 +18,7 @@ use smithay::wayland::selection::data_device::{
     set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
 };
 use smithay::wayland::selection::SelectionHandler;
-use smithay::{delegate_data_device, delegate_output, delegate_seat};
+use smithay::{delegate_data_device, delegate_output, delegate_presentation, delegate_seat};
 
 //
 // Wl Seat
@@ -45,6 +45,13 @@ impl SeatHandler for AutomateState {
 }
 
 delegate_seat!(AutomateState);
+
+//
+// wp_presentation（帧呈现时间反馈）：wgpu/vulkan wayland surface 靠它枚举
+// present mode + 拿帧时间戳。dispatch 委托给 smithay 的 PresentationState /
+// PresentationFeedbackState（feedback 的收集在渲染循环 render_frame 里做）。
+//
+delegate_presentation!(AutomateState);
 
 //
 // Wl Data Device（剪贴板/拖放；XWayland 桥接也依赖它）

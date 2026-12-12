@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace]
-members = ["test-client"]
+members = ["test-client", "wp-pres-test"]
 
 [dependencies]
 winit = "0.30"
@@ -26,3 +26,5 @@ bitflags = "2"
 # M2：bwrap launcher 的 prctl/waitid/getuid + clicker DSL 的键名解析。
 libc = "0.2"
 kwin-mouse-loc = { version = "0.0.4", features = ["keyboard"] }
+# 截图 readback 写 PNG（registry 已有 png-0.18.1，离线可用）。
+png = "0.18"

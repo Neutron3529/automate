@@ -33,7 +33,11 @@ impl AutomateState {
 
                 // Alt（KEY_LEFTALT=56 / KEY_RIGHTALT=102）状态跟踪：
                 // Alt+拖拽 = 移动/缩放指针下的窗口（见 PointerButton 分支）。
-                let code = u32::from(event.key_code());
+                // 域转换：key_code() 是 xkbcommon xkb keycode（smithay winit 后端
+                // 由 winit 的 evdev key + 8 构造，见 smithay backend/winit/input.rs）；
+                // automate 内部（Alt 检测 / 录制 / 注入）统一用 evdev 码，注入时
+                // control::apply_injections 再 +8 转回 xkb keycode。
+                let code = u32::from(event.key_code()) - 8;
                 match code {
                     56 | 102 => {
                         self.alt = matches!(event.state(), KeyState::Pressed);
