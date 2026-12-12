@@ -393,7 +393,17 @@ impl ProxySeat {
 
 impl Drop for ProxySeat {
     fn drop(&mut self) {
-        self.shutdown();
+        // 只有最后一个共享句柄 drop 才执行 shutdown：Clone 是浅拷贝（Inner 全
+        // Arc 共享），集成层（seat.rs AppInner.proxy / 分辨率自动规则延迟线程
+        // / on_new_connection 回调捕获的 proxy_for_cb）会跨线程持有 clone。
+        // 任意一个 clone 提前 drop（如延迟线程 sleep 5 秒比较完成后线程退出，
+        // 其捕获的 ProxySeat clone 随线程结束 drop）都触发 shutdown 会误关
+        // 所有连接（目标程序启动约 5 秒后断连退出的 bug 根因）。
+        // Arc::strong_count == 1 时本实例是最后持有者，等价独占所有权语义，
+        // 兜底 shutdown 保留；显式 shutdown() 幂等，重复调用无害。
+        if Arc::strong_count(&self.inner) == 1 {
+            self.shutdown();
+        }
     }
 }
 
