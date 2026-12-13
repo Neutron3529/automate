@@ -25,8 +25,10 @@ use smithay::{delegate_data_device, delegate_output, delegate_presentation, dele
 //
 
 impl SeatHandler for AutomateState {
-    type KeyboardFocus = WlSurface;
-    type PointerFocus = WlSurface;
+    // 焦点目标统一 wayland surface 与 xwayland X11 窗口（wine/proton 客户端
+    // 的窗口是 X11 窗口，没有 WlSurface；见 src/focus.rs）。
+    type KeyboardFocus = crate::focus::AutomateFocus;
+    type PointerFocus = crate::focus::AutomateFocus;
     type TouchFocus = WlSurface;
 
     fn seat_state(&mut self) -> &mut SeatState<AutomateState> {
@@ -37,9 +39,13 @@ impl SeatHandler for AutomateState {
         // M0：不管理光标图案（嵌套窗口的光标由 KWin/winit 侧决定）。M1 再补。
     }
 
-    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&crate::focus::AutomateFocus>) {
         let dh = &self.display_handle;
-        let client = focused.and_then(|s| dh.get_client(s.id()).ok());
+        let client = focused.and_then(|f| match f {
+            crate::focus::AutomateFocus::Wayland(s) => dh.get_client(s.id()).ok(),
+            // X11 窗口没有 wayland client：data device focus 不设。
+            crate::focus::AutomateFocus::X11(_) => None,
+        });
         set_data_device_focus(dh, seat, client);
     }
 }

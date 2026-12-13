@@ -44,6 +44,7 @@ use smithay::{
 };
 
 use crate::CalloopData;
+use crate::focus::AutomateFocus;
 use tracing::info;
 use smithay::delegate_xwayland_shell;
 
@@ -266,6 +267,21 @@ impl AutomateState {
             window
                 .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
                 .map(|(s, p)| (s, (p + location).to_f64()))
+        })
+    }
+
+    /// 指针位置 → (座位焦点目标, 目标内坐标)。与 surface_under 的区别：
+    /// xwayland X11 窗口（wine/proton 客户端）没有 WlSurface，直接以
+    /// X11Surface 作为焦点目标（smithay xwm 为它实现了 KeyboardTarget /
+    /// PointerTarget，内部转发 X11 set_input_focus 与关联 wl_surface）。
+    pub fn focus_under(&self, pos: Point<f64, Logical>) -> Option<(AutomateFocus, Point<f64, Logical>)> {
+        self.space.element_under(pos).and_then(|(window, location)| {
+            if let Some(xs) = window.x11_surface() {
+                return Some((AutomateFocus::X11(xs.clone()), location.to_f64()));
+            }
+            window
+                .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
+                .map(|(s, p)| (AutomateFocus::Wayland(s), (p + location).to_f64()))
         })
     }
 }
@@ -524,18 +540,31 @@ impl XwmHandler for AutomateState {
         &mut self,
         _xwm: XwmId,
         window: X11Surface,
-        _x: Option<i32>,
-        _y: Option<i32>,
+        x: Option<i32>,
+        y: Option<i32>,
         w: Option<u32>,
         h: Option<u32>,
         _reorder: Option<Reorder>,
     ) {
         info!("[dbg] xwm configure_request: {:?} w={w:?} h={h:?}", window.title());
-        // 只接受尺寸请求，不允许窗口自行乱移（与 anvil 同款策略）。
-        // configure_request 一律 no-op（只记日志）：wine 会发 113x2/111x1 之类
-        // 垃圾尺寸，应用它们会让表面/buffer 不一致 → 黑边/裁切（PvZ 显示异常）。
-        // 表面尺寸以 smithay xwm 从客户端 ConfigureNotify/MapNotify 同步的为准。
-        let _ = (w, h, &window);
+        // 垃圾窗口（wine 的 113x2/111x1 fake window / 空 title）：忽略请求
+        // （应用它们会让表面/buffer 不一致 → 黑边/裁切，PvZ 显示异常）。
+        let title = window.title();
+        let junk = title.is_empty() || title.contains("fake window");
+        if junk {
+            return;
+        }
+        // 合法窗口（游戏/bevy 主窗口等）：授予尺寸/位置请求，更新 X11Surface
+        // 几何。否则 map 时 smithay xwm 同步的几何停在客户端初始值（wine 的
+        // 119x34），主窗口判断（≥200x150）/全屏化全部失效，窗口缩成垃圾小窗。
+        let geo = window.geometry();
+        let new_w = w.unwrap_or(geo.size.w as u32) as i32;
+        let new_h = h.unwrap_or(geo.size.h as u32) as i32;
+        let loc = Point::from((x.unwrap_or(geo.loc.x), y.unwrap_or(geo.loc.y)));
+        let _ = window.configure(Some(Rectangle::from_loc_and_size(
+            loc,
+            Size::from((new_w, new_h)),
+        )));
     }
 
     fn configure_notify(

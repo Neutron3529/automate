@@ -24,7 +24,7 @@ impl PointerGrab<AutomateState> for MoveSurfaceGrab {
         &mut self,
         data: &mut AutomateState,
         handle: &mut PointerInnerHandle<'_, AutomateState>,
-        _focus: Option<(WlSurface, Point<f64, Logical>)>,
+        _focus: Option<(crate::focus::AutomateFocus, Point<f64, Logical>)>,
         event: &MotionEvent,
     ) {
         // grab 期间客户端没有指针焦点。
@@ -40,7 +40,7 @@ impl PointerGrab<AutomateState> for MoveSurfaceGrab {
         &mut self,
         data: &mut AutomateState,
         handle: &mut PointerInnerHandle<'_, AutomateState>,
-        focus: Option<(WlSurface, Point<f64, Logical>)>,
+        focus: Option<(crate::focus::AutomateFocus, Point<f64, Logical>)>,
         event: &RelativeMotionEvent,
     ) {
         handle.relative_motion(data, focus, event);

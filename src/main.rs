@@ -5,6 +5,7 @@
 //! M2 会加入 bwrap 隔离 launcher 与 TCP 控制平面；M4 加入 XWayland。
 
 mod grabs;
+mod focus;
 mod handlers;
 mod input;
 mod state;

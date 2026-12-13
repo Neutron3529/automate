@@ -3,6 +3,7 @@
 
 use smithay::{
     delegate_xdg_shell,
+    wayland::seat::WaylandFocus,
     desktop::{find_popup_root_surface, get_popup_toplevel_coords, PopupKind, PopupManager, Space, Window},
     input::{
         pointer::{Focus, GrabStartData as PointerGrabStartData},
@@ -244,7 +245,7 @@ fn check_grab(
 
     let (focus, _) = start_data.focus.as_ref()?;
     // grab 焦点不在该表面就忽略请求。
-    if !focus.id().same_client_as(&surface.id()) {
+    if !focus.same_client_as(&surface.id()) {
         return None;
     }
 

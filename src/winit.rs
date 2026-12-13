@@ -276,9 +276,13 @@ fn render_frame(mut data: &mut AutomateState) {
             return;
         };
         let (renderer, mut framebuffer) = backend.bind().unwrap();
-        // 有内容时透明清屏：嵌套窗口动态贴合内容，缝隙处透出桌面；
-        // 无内容时深灰，避免窗口完全不可见。
-        let clear = if state.space.elements().next().is_some() {
+        // 不透明背景：wayland/EGL 的透明合成在 KWin 下不可靠——透明像素
+        // （alpha=0）在截图里能截到，但显示时会把下方桌面内容完全遮住而
+        // 非透出（主人 2026-12-13 反馈）。空白区域统一不透明深灰；
+        // AUTOMATE_TRANSPARENT=1 保留透明清屏（实验对照用）。
+        let clear = if std::env::var_os("AUTOMATE_TRANSPARENT").is_some()
+            && state.space.elements().next().is_some()
+        {
             [0.0, 0.0, 0.0, 0.0]
         } else {
             [0.1, 0.1, 0.1, 1.0]
@@ -309,6 +313,8 @@ fn render_frame(mut data: &mut AutomateState) {
         .unwrap();
         // 截图 readback：submit 前 BACK buffer 内容还有效（swap 后失效）。
         // GL 读出的行序是底→顶（GlesMapping::flipped=true），写 PNG 前翻转。
+        // 注意：readback 的 map_texture 曾解绑 EGL surface 导致 submit 失败，
+        // 已由 smithay patch（Cargo.toml [patch.crates-io]）修复。
         if !state.pending_screenshots.is_empty() {
             crate::control::take_screenshots(&mut state.pending_screenshots, renderer, &framebuffer, size);
         }

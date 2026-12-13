@@ -75,7 +75,8 @@ impl AutomateState {
 
                 let pointer = self.seat.get_pointer().unwrap();
 
-                let under = self.surface_under(pos);
+                // 焦点目标含 xwayland X11 窗口（wine/proton 客户端），见 src/focus.rs。
+                let under = self.focus_under(pos);
 
                 pointer.motion(
                     self,
@@ -134,19 +135,18 @@ impl AutomateState {
                         .space
                         .element_under(pointer.current_location())
                         .map(|(w, l)| (w.clone(), l))
-                        // X11 窗口没有 xdg toplevel：grab（移动/缩放）暂不支持。
-                        .filter(|(w, _)| w.toplevel().is_some())
                     {
                         self.space.raise_element(&window, true);
-                        // X11 窗口 toplevel() 是 None：wl_surface 从 x11_surface 拿。
-                        keyboard.set_focus(
-                            self,
+                        // 焦点目标：X11 窗口（wine/proton）用 X11Surface，wayland
+                        // 窗口用 toplevel 的 wl_surface（见 src/focus.rs）。
+                        let focus = if let Some(xs) = window.x11_surface() {
+                            Some(crate::focus::AutomateFocus::X11(xs.clone()))
+                        } else {
                             window
                                 .toplevel()
-                                .map(|t| t.wl_surface().clone())
-                                .or_else(|| window.x11_surface().and_then(|x| x.wl_surface())),
-                            serial,
-                        );
+                                .map(|t| crate::focus::AutomateFocus::Wayland(t.wl_surface().clone()))
+                        };
+                        keyboard.set_focus(self, focus, serial);
                         self.space.elements().for_each(|window| {
                             if let Some(t) = window.toplevel() {
                                 t.send_pending_configure();
@@ -159,7 +159,7 @@ impl AutomateState {
                                 t.send_pending_configure();
                             }
                         });
-                        keyboard.set_focus(self, Option::<WlSurface>::None, serial);
+                        keyboard.set_focus(self, Option::<crate::focus::AutomateFocus>::None, serial);
                     }
                 };
 

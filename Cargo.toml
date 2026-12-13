@@ -28,3 +28,13 @@ libc = "0.2"
 kwin-mouse-loc = { version = "0.0.4", features = ["keyboard"] }
 # 截图 readback 写 PNG（registry 已有 png-0.18.1，离线可用）。
 png = "0.18"
+
+[patch.crates-io]
+# smithay 0.7.0 的 GlesRenderer::map_texture 用 eglMakeCurrent(NO_SURFACE,
+# NO_SURFACE) 解绑 draw/read surface，导致截图 readback 后 eglSwapBuffers 报
+# EGL_BAD_SURFACE「not current draw surface」→ smithay swap_buffers 触发
+# surface 重建 → eglCreatePlatformWindowSurfaceEXT 报 EGL_BAD_ALLOC →
+# submit failed (ContextLost)。patch 版（/me/test/smithay-patch）改为
+# context 已 current 时跳过 make_current，保持调用者的 surface 绑定。
+# 详见 /me/test/submit-deadlock-report.md。
+smithay = { path = "vendor/smithay" }

@@ -554,25 +554,43 @@ fn parse_key(name: &str) -> Option<u32> {
 
 // ---------------------------------------------------------------- 主线程注入
 
-/// 注入目标 surface：pointer 位置下的 (surface, 位置)。找不到时（bevy
+/// 注入目标：pointer 位置下的 (座位焦点目标, 位置)。焦点目标含 xwayland
+/// X11 窗口（wine/proton 客户端），见 src/focus.rs。找不到时（bevy
 /// NO_RENDER 等无 buffer 提交的窗口 bbox 为 0，element_under 落空）fallback
-/// 到唯一 toplevel 窗口（位置用注入坐标）；多窗口时不 fallback（避免误路由）。
+/// 到唯一窗口（位置用注入坐标）；多窗口时不 fallback（避免误路由）。
 fn inject_target(
     state: &AutomateState,
     loc: (f64, f64),
 ) -> Option<(
-    smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    crate::focus::AutomateFocus,
     smithay::utils::Point<f64, smithay::utils::Logical>,
 )> {
-    if let Some(r) = state.surface_under(smithay::utils::Point::from(loc)) {
+    let r = state.focus_under(smithay::utils::Point::from(loc));
+    if let Some(r) = r {
         return Some(r);
     }
-    let mut toplevels = state
-        .space
-        .elements()
-        .filter_map(|w| w.toplevel().map(|t| t.wl_surface().clone()));
-    let first = toplevels.next()?;
-    if toplevels.next().is_none() {
+    // fallback：过滤 wine 的垃圾窗口（fake window / wgpu Device Class / 空
+    // title / 极小尺寸），只留主窗口；过滤后唯一才 fallback（避免误路由）。
+    let mut windows = state.space.elements().filter_map(|w| {
+        if let Some(xs) = w.x11_surface() {
+            let title = xs.title();
+            let geo = xs.geometry();
+            let junk = title.is_empty()
+                || title.contains("fake window")
+                || title.contains("wgpu")
+                || geo.size.w < 200
+                || geo.size.h < 150;
+            if junk {
+                return None;
+            }
+            Some(crate::focus::AutomateFocus::X11(xs.clone()))
+        } else {
+            w.toplevel()
+                .map(|t| crate::focus::AutomateFocus::Wayland(t.wl_surface().clone()))
+        }
+    });
+    let first = windows.next()?;
+    if windows.next().is_none() {
         Some((first, smithay::utils::Point::from(loc)))
     } else {
         None
