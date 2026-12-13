@@ -97,6 +97,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         loop_signal: event_loop.get_signal(),
     };
 
+    // TC_FAST=1：8ms Timer 直驱 draw+commit（不等 frame callback），模拟高频
+    // GPU 客户端的 commit 节奏（验证嵌套合成器 submit 在高频渲染下是否阻塞）。
+    if std::env::var_os("TC_FAST").is_some() {
+        let qh_timer = qh.clone();
+        event_loop
+            .handle()
+            .insert_source(
+                calloop::timer::Timer::from_duration(std::time::Duration::from_millis(8)),
+                move |_now: std::time::Instant, _meta: &mut (), app: &mut App| {
+                    app.draw(&qh_timer);
+                    calloop::timer::TimeoutAction::ToDuration(std::time::Duration::from_millis(8))
+                },
+            )
+            .expect("insert TC_FAST timer");
+    }
+
     app.draw(&qh);
 
     event_loop.run(None, &mut app, |_| {})?;
