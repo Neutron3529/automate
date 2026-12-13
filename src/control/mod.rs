@@ -10,6 +10,7 @@
 //!   s|sleep <dur> / i|interval <dur>                    dur: Nms|N|Ns|Nm
 //!   l|location                                          回当前指针位置
 //!   label <name> <data> / g|goto <name> <flag>          控制流（Timer/Counter）
+//!                                                       见下「指令重复语义」
 //!   p|pop [n] / c|continue / C|CLICKER|clicker          指令表操作/执行
 //!   rec <arm|mark start|mark end|stop [path]|replay <path> [speed]|export>
 //!                                                       结构化录制（recording.rs）
@@ -19,6 +20,37 @@
 //!
 //! 执行模型与 clicker 一致：clicker/continue 触发 execute 循环；CapsLock 变化
 //! 即停止（clicker_flag）；goto 跳指令表下标。
+//!
+//! ## 指令重复语义（主人裁定 2026-12-14）
+//!
+//! **所有指令默认不重复**：execute 循环表跑完（curr >= main.len()）即停止，
+//! 不再「表跑完从头再来」。需要重复的指令手工加 goto：
+//!
+//! - **无限循环**：用 Timer 模拟（不引入独立的「无条件 goto」语义）。
+//!   ```
+//!   label start 31536000s   # 1 年 = 365 天秒数（Timer，一年内 goto 一直跳）
+//!   click 100 200
+//!   key space
+//!   goto start 0            # 跳回 start，一年内无限循环
+//!   ```
+//! - **限制循环次数**：`label start 10`（Counter 10）+ `goto start 0`，循环 10 次。
+//! - **限制循环时间**：`label start 5s`（Timer 5 秒）+ `goto start 0`，循环 5 秒。
+//! - **goto 语义**（clicker 原样）：Timer 到期前跳 / Counter 先减再判 >=0 跳 /
+//!   Comment 不跳；goto 跳回 label 的指令表下标，execute 循环从该下标继续。
+//! - **循环功能暂不入 gui**（rec-gui）：日后调整 gui 时再把「循环」加到 gui 里。
+//!
+//! ## 执行中断与键盘鼠标屏蔽（主人裁定 2026-12-14）
+//!
+//! - **开始执行屏蔽键盘鼠标**：execute 开始时 `set_input_gate(false)`（只放行
+//!   inject_* 注入事件），避免真人同时动鼠标干扰自动化指令。
+//! - **所有中断统一恢复键盘鼠标**：execute 结束时 `set_input_gate(true)`（正常
+//!   转发真实输入）。所有中断路径都走到这里：
+//!   - CapsLock 变化（clicker_flag，clicker 原设计）
+//!   - 表跑完「执行完成」（curr >= main.len()，默认不重复）
+//!   - stop 中断（device.stop）
+//!   - play_stop 中断（device.play_stop，批量回放全局停止）
+//! - **日后可加的中断**：「执行完成」中断已实现（表跑完停止）；「收到中断指令」
+//!   中断已有 stop / play_stop。
 //!
 //! Phase 5（migrate-control）注入后端重连（DESIGN.md 3.11 / 7.3）：
 //! - 消费端从「smithay seat handle（仅主线程）」改为「ControlledApp 注入 API」。
@@ -480,23 +512,29 @@ impl Session {
         // 被置位 = 死循环；stop 命令经 worker.request_stop() 置位的是全局
         // play_stop（所有连接共享），其他连接发 stop 即可中断卡住的循环。
         device.play_stop.store(false, Ordering::SeqCst);
+        // 主人裁定 2026-12-14：开始执行指令时屏蔽键盘鼠标操作（input gate 关闭，
+        // 只放行 inject_* 注入事件），避免真人同时动鼠标干扰自动化指令。
+        device.app.set_input_gate(false);
         while device.clicker_flag() == self.states.clicker_flag
             && !device.stop.load(Ordering::SeqCst)
             && !device.play_stop.load(Ordering::SeqCst)
         {
-            let cmd = if self.main.len() > self.states.curr {
-                let c = self.main[self.states.curr].clone();
-                self.states.curr += 1;
-                c
-            } else {
-                self.states.curr = 1;
-                if self.main.is_empty() {
-                    break;
-                }
-                self.main[0].clone()
-            };
+            // 主人裁定 2026-12-14：所有指令默认不重复（表跑完停止），重复靠
+            // goto+label。goto 跳回 label 下标后 curr < main.len()，循环继续执行
+            // （label→goto 之间的段重复）；表跑完（curr >= main.len()）停止。
+            // 无限循环用 Timer 模拟：`label start 31536000s`（1 年 = 365 天秒数）
+            // + 末行 `goto start`，一年内 goto 一直跳回 start。
+            if self.states.curr >= self.main.len() {
+                break;
+            }
+            let cmd = self.main[self.states.curr].clone();
+            self.states.curr += 1;
             out.append(&mut cmd.execute(device, &mut self.states));
         }
+        // 主人裁定 2026-12-14：所有中断（CapsLock 变化 / 表跑完「执行完成」/
+        // stop 中断 / play_stop 中断）都走到这里，统一恢复键盘鼠标响应
+        // （input gate 打开，正常转发真实输入）。
+        device.app.set_input_gate(true);
         device.reset_flag();
         out.push(format!("exec done (curr={})", self.states.curr));
         out
