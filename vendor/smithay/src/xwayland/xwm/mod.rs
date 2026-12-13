@@ -2235,22 +2235,33 @@ where
             }
         }
         Event::FocusIn(n) => {
-            conn.change_property32(
-                PropMode::REPLACE,
-                xwm.screen.root,
-                xwm.atoms._NET_ACTIVE_WINDOW,
-                AtomEnum::WINDOW,
-                &[n.event],
-            )?;
+            // 过滤 root 的焦点事件：input focus 设为 None/PointerRoot 时 X
+            // server 把 FocusIn 发给 root（n.event=root）。把 _NET_ACTIVE_WINDOW
+            // 设成 root 会让 wine 的 net_active_window 状态机 mismatch（wine
+            // 期望实际窗口），导致 foreground/focus 混乱、键盘硬件消息路由
+            // 失败（wine 的 QS_KEY 按线程 input focus 路由，见 wineserver
+            // queue.c 的 find_hardware_message_window）。root 焦点事件不更新。
+            if n.event != xwm.screen.root {
+                conn.change_property32(
+                    PropMode::REPLACE,
+                    xwm.screen.root,
+                    xwm.atoms._NET_ACTIVE_WINDOW,
+                    AtomEnum::WINDOW,
+                    &[n.event],
+                )?;
+            }
         }
         Event::FocusOut(n) => {
-            conn.change_property32(
-                PropMode::REPLACE,
-                xwm.screen.root,
-                xwm.atoms._NET_ACTIVE_WINDOW,
-                AtomEnum::WINDOW,
-                &[n.event],
-            )?;
+            // 同 FocusIn：root 的焦点事件不更新 _NET_ACTIVE_WINDOW。
+            if n.event != xwm.screen.root {
+                conn.change_property32(
+                    PropMode::REPLACE,
+                    xwm.screen.root,
+                    xwm.atoms._NET_ACTIVE_WINDOW,
+                    AtomEnum::WINDOW,
+                    &[n.event],
+                )?;
+            }
         }
         Event::ClientMessage(msg) => {
             if let Some(reply) = conn.get_atom_name(msg.type_)?.reply_unchecked()? {
