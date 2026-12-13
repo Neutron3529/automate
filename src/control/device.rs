@@ -27,6 +27,8 @@ pub enum Injection {
     Motion { loc: (f64, f64) },
     Button { btn: u32, pressed: bool },
     Key { code: u32, pressed: bool },
+    /// 重置修饰键状态（modsreset 调试命令入队，主线程执行 reset_modifiers_on_unfocus）。
+    ResetModifiers,
     /// 截图请求：主线程渲染一帧 + readback + 写 PNG，结果经 reply 回控制线程。
     Screenshot {
         path: std::path::PathBuf,
@@ -183,6 +185,11 @@ impl AutoDevice {
         self.queue.push(Injection::Key { code, pressed: true });
         std::thread::sleep(self.half_interval);
         self.queue.push(Injection::Key { code, pressed: false });
+    }
+
+    /// 入队修饰键重置请求（modsreset 调试命令）。
+    pub fn reset_modifiers(&mut self) {
+        self.queue.push(Injection::ResetModifiers);
     }
 }
 

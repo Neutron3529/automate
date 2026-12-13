@@ -206,6 +206,11 @@ pub fn init_winit(
                         WinitEvent::CloseRequested => {
                             data.loop_signal.stop();
                         }
+                        WinitEvent::Focus(false) => {
+                            // 嵌套窗口失去焦点（alt+tab 切出等）：重置修饰键
+                            // 状态，避免 Alt 释放事件丢失导致 mods_state stuck。
+                            data.reset_modifiers_on_unfocus();
+                        }
                         _ => (),
                     };
                 });

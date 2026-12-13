@@ -132,6 +132,80 @@ pub struct AutomateState {
 }
 
 impl AutomateState {
+    /// unfocus（alt+tab 切出等）时重置修饰键状态。
+    ///
+    /// 切出嵌套窗口时 Alt 的释放事件发给新焦点窗口（KWin 桌面），smithay
+    /// seat 收不到 → pressed_keys/mods_state stuck 在 Alt 按下 → 后续注入
+    /// 按键的 wl_keyboard.key 事件 mods_depressed 全带 Alt（Mod1Mask）→
+    /// wine 当成 Alt 组合键（WM_SYSCHAR 而非 WM_CHAR）→ 游戏不响应。
+    /// 窗口失去焦点时清掉 stuck 的修饰键状态（PvZ 键盘排查的治本方案）。
+    pub fn reset_modifiers_on_unfocus(&mut self) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        // 确保转发目标：set_focus 到主窗口（X11 非 junk 窗口）。xwayland/wine
+        // 侧自己跟踪 X11 修饰键状态（stuck 的 Alt Pressed 已到达它们那边），
+        // 清除跟踪需要 Alt 的 KeyRelease 事件经 wl_keyboard.key 转发到
+        // xwayland 的关联 surface——keyboard 无 focus 时 input_forward 不转发，
+        // 所以这里先确保 focus 落在主窗口上。
+        let target = self
+            .space
+            .elements()
+            .filter_map(|w| w.x11_surface())
+            .find(|xs| {
+                let title = xs.title();
+                let geo = xs.geometry();
+                !title.is_empty()
+                    && !title.contains("fake window")
+                    && !title.contains("wgpu")
+                    && geo.size.w >= 200
+                    && geo.size.h >= 150
+            })
+            .cloned();
+        if let Some(xs) = target {
+            keyboard.set_focus(
+                self,
+                Some(crate::focus::AutomateFocus::X11(xs.clone())),
+                smithay::utils::SERIAL_COUNTER.next_serial(),
+            );
+        }
+        let before_mods = keyboard.modifier_state();
+        tracing::debug!(
+            "[unfocus] before: mods_depressed={:#x} mods_latched={:#x} pressed_keys={}",
+            before_mods.serialized.depressed,
+            before_mods.serialized.latched,
+            keyboard.pressed_keys().len()
+        );
+        // 修饰键 evdev keycode：LEFTALT/RIGHTALT/LEFTCTRL/RIGHTCTRL/
+        // LEFTSHIFT/RIGHTSHIFT/LEFTMETA/RIGHTMETA。smithay 的 Keycode 是
+        // xkb 域 = evdev+8（见 control/mod.rs 的 apply_injections 域转换）。
+        const MODIFIERS_EVDEV: [u32; 8] = [56, 102, 29, 97, 42, 54, 125, 126];
+        for evdev in MODIFIERS_EVDEV {
+            // 用 input（Forward）而不是 input_intercept：Released 事件要转发给
+            // focused client（xwayland 的关联 surface）——xwayland/wine 侧自己
+            // 跟踪 X11 修饰键状态（stuck 的 Alt 按下已在它们那边记录），只有
+            // 收到 Alt 的 KeyRelease 才会清除跟踪状态；intercept 不转发会导致
+            // smithay 侧清干净了、wine 侧 state 仍带 Alt（Mod1Mask）。
+            keyboard.input::<(), _>(
+                self,
+                smithay::backend::input::Keycode::new(evdev + 8),
+                smithay::backend::input::KeyState::Released,
+                smithay::utils::SERIAL_COUNTER.next_serial(),
+                0,
+                |_, _, _| smithay::input::keyboard::FilterResult::Forward,
+            );
+        }
+        // 兜底：清掉 xkb state 的 latched/locked/layout 残留，mods_state 归零。
+        keyboard.set_modifier_state(smithay::input::keyboard::ModifiersState::default());
+        let after_mods = keyboard.modifier_state();
+        tracing::debug!(
+            "[unfocus] after: mods_depressed={:#x} mods_latched={:#x} pressed_keys={}",
+            after_mods.serialized.depressed,
+            after_mods.serialized.latched,
+            keyboard.pressed_keys().len()
+        );
+    }
+
     pub fn new(event_loop: &mut EventLoop<'static, CalloopData>, display: Display<AutomateState>) -> Self {
         let start_time = Instant::now();
 

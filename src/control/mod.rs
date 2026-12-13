@@ -347,6 +347,12 @@ impl Session {
                 device.stop.store(true, Ordering::SeqCst);
                 vec!["stop requested".to_string()]
             }
+            "modsreset" => {
+                // 调试入口：手动触发修饰键重置（正常路径是窗口 unfocus 时
+                // WinitEvent::Focus(false) 自动触发 reset_modifiers_on_unfocus）。
+                device.reset_modifiers();
+                vec!["modsreset requested".to_string()]
+            }
             // 嵌套合成器截图：控制线程把请求塞进注入队列，主线程渲染一帧后
             // readback + 写 PNG，结果经 reply channel 同步回控制线程。
             "screenshot" | "capture" => match rest.first() {
@@ -677,6 +683,10 @@ pub fn apply_injections(state: &mut AutomateState) {
                         |_, _, _| smithay::input::keyboard::FilterResult::Forward,
                     );
                 }
+            }
+            Injection::ResetModifiers => {
+                // modsreset 调试命令：执行修饰键重置（与 unfocus 自动重置同路径）。
+                state.reset_modifiers_on_unfocus();
             }
             Injection::Screenshot { path, reply } => {
                 // 渲染器未就绪（winit 未初始化 / 无 output）直接回错；
