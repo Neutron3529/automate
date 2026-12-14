@@ -58,3 +58,6 @@ serde_json = "1"
 # capture_10/capture_all 截图 PNG 编码（主人裁定 2026-12-12：引入 png crate，
 # 最小依赖——只编码 RGB 行主序像素，不做解码/变换）。
 png = "0.18"
+# 信号处理（主人裁定 2026-12-14）：SIGTERM/SIGINT 转发给主循环退出回收，确保
+# kill automate 时子进程（bwrap/es2gears 独立进程组）被 kill(-pgid) 回收不残留。
+signal-hook = "0.4"

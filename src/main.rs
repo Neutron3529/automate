@@ -95,6 +95,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut event_loop: EventLoop<()> = EventLoop::try_new()?;
     let loop_signal = event_loop.get_signal();
 
+    // 信号处理（主人裁定 2026-12-14）：SIGTERM/SIGINT 收到时 stop 主循环，走
+    // 正常退出回收（app.stop() kill(-pgid) 子进程 + seat.shutdown()）。修复：
+    // kill automate 时默认信号行为直接 terminate，主循环被中断没执行 app.stop()，
+    // 子进程 bwrap/es2gears 是独立进程组（父进程退出不影响）导致残留。
+    // 用 signal_hook flag::register（libc 信号常量，不加 nix 依赖）+ 独立线程
+    // 轮询标志位，收到信号时 loop_signal.stop() 唤醒主循环。
+    let term_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    signal_hook::flag::register(libc::SIGTERM, std::sync::Arc::clone(&term_flag))
+        .expect("failed to register SIGTERM handler");
+    signal_hook::flag::register(libc::SIGINT, std::sync::Arc::clone(&term_flag))
+        .expect("failed to register SIGINT handler");
+    {
+        let flag = std::sync::Arc::clone(&term_flag);
+        let ls = loop_signal.clone();
+        std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            info!("received signal, stopping main loop for cleanup");
+            // stop() 只设 stop 标志，不唤醒 epoll_wait；必须 wakeup() 发 dummy
+            // event 唤醒主循环，否则主线程卡在 do_epoll_wait 不返回（实测根因）。
+            ls.stop();
+            ls.wakeup();
+        });
+    }
+
     // AutomateSeat::new（双路全开：proxy seat + bridge；bridge 失败降级仅 Wayland 路）。
     // gaming env 默认注入（env_if_unset 语义：用户直接设 env 可覆盖默认值）。
     // 旧注释「gaming 套会让 PvZ 起不来」实为旧版 automate proxy BUG（主人澄清），开关已删。
