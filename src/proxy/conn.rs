@@ -360,6 +360,26 @@ fn upstream_handshake(conn: &mut Conn) -> Result<()> {
             "automate proxy: upstream handshake done: {} globals",
             conn.globals.len()
         );
+        // 任务 3 调研（2026-12-14）：打印 KWin 支持的截图相关 global，确认
+        // ext-image-copy-capture / wlr-screencopy / zoom 等截图协议的支持情况。
+        let mut ifaces: Vec<&str> = conn
+            .globals
+            .values()
+            .map(|e| e.iface.name)
+            .filter(|n| {
+                n.contains("screencopy")
+                    || n.contains("image_copy")
+                    || n.contains("capture")
+                    || n.contains("zoom")
+                    || n.contains("screenshot")
+            })
+            .collect();
+        ifaces.sort();
+        eprintln!("automate proxy: capture-related globals: {:?}", ifaces);
+        // 全量接口名（调试用，看 KWin 到底广播了哪些 global）。
+        let mut all: Vec<&str> = conn.globals.values().map(|e| e.iface.name).collect();
+        all.sort();
+        eprintln!("automate proxy: all globals: {:?}", all);
     }
     Ok(())
 }

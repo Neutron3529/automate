@@ -15,7 +15,13 @@ edition = "2024"
 # 全屏黑屏；X11 应用靠 PROTON_ENABLE_WAYLAND=1 走 wayland）；需要 x11 时
 # `--features x11` 显式开启。
 [features]
-default = []
+default = ["kwin"]
+# kwin（主人裁定 2026-12-14，默认开启）：KWin 集成（ScreenShot2 D-Bus 截图等）。
+# kwin 引用 screenshot-dbus（开启 kwin 即开启 D-Bus 截图实现）。
+kwin = ["screenshot-dbus"]
+# screenshot-dbus：org.kde.KWin.ScreenShot2 D-Bus 截图实现（zbus blocking）。
+# 单独 feature 便于日后扩展别的截图途径（wayland 截图协议等）时独立开关。
+screenshot-dbus = ["dep:zbus"]
 debug = []
 x11 = []
 
@@ -58,6 +64,11 @@ serde_json = "1"
 # capture_10/capture_all 截图 PNG 编码（主人裁定 2026-12-12：引入 png crate，
 # 最小依赖——只编码 RGB 行主序像素，不做解码/变换）。
 png = "0.18"
+# ScreenShot2 D-Bus 截图（kwin/screenshot-dbus feature，主人裁定 2026-12-14）：
+# zbus blocking 封装同步调用 KWin 的 org.kde.KWin.ScreenShot2（CaptureActiveScreen
+# 等），截图在自动化子线程调用防止阻塞主线程 calloop。optional + 关 default
+# features：关 feature 时不编译（遵主人「尽可能少第三方依赖」裁定）。
+zbus = { version = "5", optional = true, default-features = false, features = ["async-io", "blocking-api"] }
 # 信号处理（主人裁定 2026-12-14）：SIGTERM/SIGINT 转发给主循环退出回收，确保
 # kill automate 时子进程（bwrap/es2gears 独立进程组）被 kill(-pgid) 回收不残留。
 signal-hook = "0.4"

@@ -98,6 +98,10 @@ pub mod batch;
 /// capture_10 / capture_all / capture_select 辅助逻辑（分辨率排序 +
 /// average pooling + PNG 编码 + 截图清理，见 capture.rs）。
 pub mod capture;
+/// ScreenShot2 D-Bus 截图（kwin/screenshot-dbus feature，主人裁定 2026-12-14）。
+/// 私有模块（主人裁定：除必须暴露的截图接口外不加 pub），feature gate 隔离。
+#[cfg(feature = "screenshot-dbus")]
+mod screenshot_dbus;
 
 use std::{
     collections::HashMap,
@@ -804,18 +808,52 @@ fn run_capture(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
         .first()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/me/fakehome/automate/capture.ppm"));
-    match device.app.capture() {
-        Ok(frame) => match save_ppm(&path, &frame) {
-            Ok(()) => vec![format!(
-                "capture saved: {} ({}x{}, rgb={})",
-                path.display(),
-                frame.width,
-                frame.height,
-                frame.rgb.len()
-            )],
-            Err(e) => vec![format!("err capture save: {e}")],
-        },
-        Err(e) => vec![format!("err capture: {e}")],
+    // kwin/screenshot-dbus feature（主人裁定 2026-12-14）：用 org.kde.KWin.
+    // ScreenShot2 D-Bus 接口截图（KWin 提供的编程接口，不受 NVIDIA tiled
+    // dmabuf 限制）。D-Bus 调用放到子线程，防止阻塞主线程 calloop。
+    #[cfg(feature = "screenshot-dbus")]
+    {
+        let _ = device; // ScreenShot2 D-Bus 截图不需要 device（dmabuf 读回才用）。
+        let handle = std::thread::spawn(|| screenshot_dbus::capture_active_window());
+        return match handle.join() {
+            Ok(Ok((rgb, w, h))) => {
+                let frame = crate::proxy::types::CapturedFrame {
+                    width: w,
+                    height: h,
+                    rgb,
+                    stride: w.saturating_mul(3),
+                };
+                match save_ppm(&path, &frame) {
+                    Ok(()) => vec![format!(
+                        "capture saved (kwin ScreenShot2 dbus): {} ({}x{}, rgb={})",
+                        path.display(),
+                        w,
+                        h,
+                        frame.rgb.len()
+                    )],
+                    Err(e) => vec![format!("err capture save: {e}")],
+                }
+            }
+            Ok(Err(e)) => vec![format!("err capture: {e}")],
+            Err(_) => vec!["err capture: screenshot thread panicked".to_string()],
+        };
+    }
+    // 默认（关 screenshot-dbus feature）：dmabuf/shm 读回（NVIDIA tiled 会报错）。
+    #[cfg(not(feature = "screenshot-dbus"))]
+    {
+        match device.app.capture() {
+            Ok(frame) => match save_ppm(&path, &frame) {
+                Ok(()) => vec![format!(
+                    "capture saved: {} ({}x{}, rgb={})",
+                    path.display(),
+                    frame.width,
+                    frame.height,
+                    frame.rgb.len()
+                )],
+                Err(e) => vec![format!("err capture save: {e}")],
+            },
+            Err(e) => vec![format!("err capture: {e}")],
+        }
     }
 }
 
