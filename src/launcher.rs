@@ -94,12 +94,23 @@ pub fn spawn_target(
         c.args(&args[1..]);
         c
     } else {
-        let mut c = Command::new("bwrap");
+        // pdeathsig_wrapper 设置 prctl PR_SET_PDEATHSIG = SIGTERM（automate 死亡
+        // 时 bwrap 收 SIGTERM 退出，解决 SIGKILL 无法转发导致的残留），然后 exec
+        // bwrap（继承 prctl + uid/gid，进程级设置 exec 保留）。主人裁定 2026-12-14。
+        // wrapper 在 automate exe 同目录（target/release/pdeathsig_wrapper），用
+        // current_exe() 的父目录拼完整路径（相对命令名不在 PATH 会 spawn 失败）。
+        let wrapper_path = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("pdeathsig_wrapper")))
+            .unwrap_or_else(|| std::path::PathBuf::from("pdeathsig_wrapper"));
+        let mut c = Command::new(&wrapper_path);
+        c.arg("bwrap");
         c.args(["--dev-bind", "/", "/"])
             .args(["--bind", "/me/fakehome", "/home/neutron"])
             .args(["--ro-bind", "/game", "/game"])
-            .args(args)
-            .uid(unsafe { libc::getuid() })
+            .args(args);
+        // uid/gid 设置在 wrapper 上，wrapper exec bwrap 后继承（exec 保留 uid/gid）。
+        c.uid(unsafe { libc::getuid() })
             .gid(unsafe { libc::getgid() });
         c
     };
