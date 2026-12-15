@@ -562,6 +562,10 @@ pub(crate) fn run_forward_loop(
             let mut guard = conn.lock().unwrap();
             std::mem::take(&mut guard.actions)
         };
+        // 调试日志（主人 2026-12-15 键盘注入 bug 定位）：drain 注入动作的 actions 数量。
+        if super::proxy_debug_enabled() && !actions.is_empty() {
+            eprintln!("automate proxy: [drain-action] {} action(s) to execute", actions.len());
+        }
         for action in actions {
             let mut guard = conn.lock().unwrap();
             if guard.dead {
@@ -1143,6 +1147,12 @@ fn forward_kwin_event(
                     ev.kind_label(),
                     ev.surface
                 );
+            }
+            // unfocus 时释放 Alt/Tab 修饰键（主人裁定 2026-12-15）：wine 侧
+            // Alt 键 stuck 是 wine 内部状态（release 事件丢失），unfocus 被
+            // 过滤时发送 Alt 左/右 + Tab 的 release 事件清除 stuck 状态。
+            if ev.kind.is_unfocus() {
+                super::input::release_unfocus_modifiers(conn);
             }
             return Ok(());
         }

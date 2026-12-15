@@ -95,6 +95,40 @@ fn next_serial(conn: &mut Conn) -> u32 {
     s
 }
 
+/// unfocus 时释放 Alt/Tab 修饰键（主人裁定 2026-12-15）：wine 侧 Alt 键 stuck
+/// 是 wine 内部状态（alt+tab 切窗口等场景下 Alt/Tab 的 release 事件丢失，wine
+/// 认为 Alt/Tab 一直按下，导致后续注入的按键被当成 Alt 组合键 WM_SYSCHAR，
+/// 游戏不响应）。unfocus 被过滤（不转发给 app）时，发送 Alt 左/右 + Tab 的
+/// release 事件给 app，清除 wine 侧的 stuck 状态。
+///
+/// keycode（linux input event / input-event-codes.h）：
+/// - KEY_LEFTALT = 56
+/// - KEY_RIGHTALT = 100
+/// - KEY_TAB = 15
+///
+/// 只在 app 已创建 wl_keyboard 时发送（keyboard_obj 存在）；无 keyboard 时
+/// 静默跳过（best-effort，不阻断 unfocus 过滤流程）。
+pub(crate) fn release_unfocus_modifiers(conn: &mut Conn) {
+    let Some(keyboard) = conn.keyboard_obj else {
+        return; // app 还没创建 wl_keyboard，静默跳过
+    };
+    // Alt 左（56）/ Alt 右（100）/ Tab（15）的 release 事件（KEY_RELEASED=0）。
+    for keycode in [56u32, 100, 15] {
+        let mut args = Vec::new();
+        args.push(Argument::Uint(next_serial(conn)));
+        args.push(Argument::Uint(now_ms()));
+        args.push(Argument::Uint(keycode));
+        args.push(Argument::Uint(KEY_RELEASED));
+        if let Err(e) = send(conn, keyboard, KBD_KEY, args) {
+            if super::proxy_debug_enabled() {
+                eprintln!("automate proxy: [unfocus-release] keycode={keycode} failed: {e}");
+            }
+        } else if super::proxy_debug_enabled() {
+            eprintln!("automate proxy: [unfocus-release] keycode={keycode} released");
+        }
+    }
+}
+
 /// 选注入目标 surface：键盘聚焦的 surface 优先，否则最近 commit 最多的。
 fn target_surface(conn: &Conn) -> Option<u32> {
     if let Some(s) = conn.focus.focused_surface {
@@ -568,7 +602,24 @@ pub(crate) fn execute_action(conn: &mut Conn, action: Action) {
             }
             Ok(())
         }
-        Action::Key { combo, pressed } => expand_key_combo(conn, &combo, pressed, now),
+        Action::Key { combo, pressed } => {
+            // 调试日志（主人 2026-12-15 键盘注入 bug 定位）：Action::Key 被调用 +
+            // expand_key_combo 的结果（mods_depressed 当前状态）。
+            if super::proxy_debug_enabled() {
+                eprintln!(
+                    "automate proxy: [action-key] key={:?} pressed={pressed} mods_depressed=0x{:x}",
+                    combo.key, conn.mods_depressed
+                );
+            }
+            let r = expand_key_combo(conn, &combo, pressed, now);
+            if super::proxy_debug_enabled() {
+                match &r {
+                    Ok(_) => eprintln!("automate proxy: [action-key] expand ok"),
+                    Err(e) => eprintln!("automate proxy: [action-key] expand FAILED: {e}"),
+                }
+            }
+            r
+        }
         Action::Text(text) => expand_text(conn, &text, now),
         Action::Scroll { dx, dy } => {
             push_step(conn, now, InjectStep::PointerFocus { x: 0.0, y: 0.0 });
