@@ -20,6 +20,8 @@ use std::{
 
 use libc::c_int;
 
+use crate::proxy::types::{TapSink, TappedEvent};
+
 pub const BTN_LEFT: u32 = 0x110;
 pub const BTN_RIGHT: u32 = 0x111;
 
@@ -276,4 +278,28 @@ pub fn parse_dur(s: &str, default: Duration) -> Duration {
         return Duration::from_secs_f64(dur * 60.);
     }
     default
+}
+
+/// LocTrackerTap：tap sink 跟踪指针位置，更新 loc（主人裁定 2026-12-15）。
+///
+/// proxy 转发 KWin 的 wl_pointer.motion 时回调 on_input，更新 loc 为真实指针
+/// 位置（surface-local，与 AutoDevice::move_abs 注入坐标同语义）。l / location
+/// 命令返回真实指针位置（修复：之前 loc 只在 move_abs 注入时更新，真实移动
+/// 鼠标不更新，loc 恒为初始 (0,0)）。
+///
+/// 与 AutoDevice::move_abs 共存：两者共享同一 Arc<Mutex<(f64, f64)>>，最后
+/// 事件生效（真实移动 / 注入更新都写同一值）。on_input 回调必须轻量（tap
+/// 约定：不阻塞转发线程，见 proxy/types.rs）——只锁 + 写 2 个 f64。
+pub struct LocTrackerTap {
+    /// 共享 AutoDevice 的 loc（同一 Arc：tap 真实更新 + move_abs 注入更新）。
+    pub loc: Arc<Mutex<(f64, f64)>>,
+}
+
+impl TapSink for LocTrackerTap {
+    fn on_input(&self, ev: &TappedEvent) {
+        // 轻量回调：只更新 loc（锁竞争短，转发线程不阻塞）。
+        if let TappedEvent::Motion { x, y } = ev {
+            *self.loc.lock().unwrap() = (*x, *y);
+        }
+    }
 }

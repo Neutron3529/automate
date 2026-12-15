@@ -121,7 +121,7 @@ use std::{
 };
 
 use batch::BatchWorkerHandle;
-use device::{AutoDevice, Injection, InjectionQueue, parse_dur};
+use device::{AutoDevice, Injection, InjectionQueue, LocTrackerTap, parse_dur};
 use tracing::{info, warn};
 
 use crate::{
@@ -269,10 +269,16 @@ fn handle_client(
     writeln!(writer, "automate control plane ready")?;
     writeln!(
         writer,
-        "commands: click [x y] | cr [x y] | m [x y] | k <name> | press <name> | release <name> | t <text> | s <dur> | i <dur> | l | label <n> <data> | g <n> <flag> | run <path> | run_command <dsl> | rec arm|mark start|mark end|stop [path]|replay <path> [speed]|export | play <json> | focus on|off [surface]|filter <default|none|all|focus|unfocus>|show | capture [path] | capture_select <uuid> [path] | stop"
+        "commands: click [x y] | cr [x y] | m [x y] | k <name> | press <name> | release <name> | t <text> | s <dur> | i <dur> | l | label <n> <data> | g <n> <flag> | run <path> | run_command <dsl> | rec arm|mark start|mark end|stop [path]|replay <path> [speed]|export | play <json> | focus on|off [surface]|filter <default|none|all|focus|unfocus>|show | capture [path] | capture_select <uuid> [path] | capture_with_pointing <x> <y> [color] | stop"
     )?;
     let stop = Arc::new(AtomicBool::new(false));
+    // LocTrackerTap（主人裁定 2026-12-15）：注册 tap sink 跟踪真实指针位置
+    // （proxy 转发 KWin 的 wl_pointer.motion 时回调更新 loc，l / location 返回
+    // 真实指针位置）。loc 在 AutoDevice::new 被 move，先 clone 一份共享给
+    // LocTrackerTap（同一 Arc：tap 真实更新 + move_abs 注入更新共存）。
+    let loc_for_tap = loc.clone();
     let mut device = AutoDevice::new(queue, loc, recorder, stop, app, worker, play_stop, windows);
+    device.app.conn().set_tap(Box::new(LocTrackerTap { loc: loc_for_tap }));
     let mut session = Session::default();
     for line in reader.lines() {
         let line = match line {
@@ -539,6 +545,9 @@ impl Session {
             // 主人裁定 2026-12-15）。capture_10 / capture_all 已删除（主人裁定
             // 2026-12-15：截图统一走 capture 自动锁定 uuid + capture_select 手工绑定）。
             "capture_select" => run_capture_select(device, &rest),
+            // capture_with_pointing：截图 + 以 (x, y) 为中心画准星（主人裁定
+            // 2026-12-15：允许模型检查某个点击坐标是否的确是自己希望的坐标）。
+            "capture_with_pointing" => run_capture_with_pointing(device, &rest),
             // 窗口查询（kwin feature，主人裁定 2026-12-14）：用 KRunner Match
             // 查询窗口列表（UUID + caption + app_id），测试 app_id 自动获取窗口。
             #[cfg(feature = "kwin")]
@@ -936,19 +945,41 @@ fn run_focus(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
     }
 }
 
-/// capture 命令：截图（ControlledApp::capture → conn.capture_frame，读回
-/// wl_shm/dmabuf 帧解码为 RGB，保存 PPM）。主人「直接使用 capture 功能截图」
-/// ——不经外部工具（spectacle 等），走 automate 自身的帧捕获。
-/// path 缺省 /me/fakehome/automate/capture.ppm；需要 PNG 可用 ImageMagick
-/// convert 转（PPM 无需编码库，capture 模块不依赖 image crate）。
+/// capture 命令：截图（kwin ScreenShot2 D-Bus 截图为主；关 feature 回退
+/// app 帧捕获），保存 PNG（png crate 编码，主人裁定 2026-12-15：ppm 格式
+/// 可能导致图形尺寸过大）。主人「直接使用 capture 功能截图」——不经外部
+/// 工具（spectacle 等），走 automate 自身的帧捕获。
+/// path 缺省 /me/fakehome/automate/capture.png。
 fn run_capture(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
     let path = rest
         .first()
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/me/fakehome/automate/capture.ppm"));
-    // kwin/screenshot-dbus feature（主人裁定 2026-12-14）：用 org.kde.KWin.
-    // ScreenShot2 D-Bus 接口截图（KWin 提供的编程接口，不受 NVIDIA tiled
-    // dmabuf 限制）。D-Bus 调用放到子线程，防止阻塞主线程 calloop。
+        .unwrap_or_else(|| PathBuf::from("/me/fakehome/automate/capture.png"));
+    match capture_frame_locked(device) {
+        Ok((frame, source)) => match capture::save_png(&path, &frame) {
+            Ok(()) => vec![format!(
+                "ok capture ({source}): {} ({}x{}, rgb={})",
+                path.display(),
+                frame.width,
+                frame.height,
+                frame.rgb.len()
+            )],
+            Err(e) => vec![format!("err capture save: {e}")],
+        },
+        Err(e) => vec![format!("err capture: {e}")],
+    }
+}
+
+/// capture 截图核心（主人裁定 2026-12-15 抽取，run_capture /
+/// run_capture_with_pointing 共用）：自动锁定 uuid（xdg_app_id → window_tracker）
+/// 后 CaptureWindow 截图（不必激活窗口）；无 uuid 锁定报错（提示 capture_select
+/// 手工绑定）；关 kwin feature 回退 capture_active_window（截当前活跃窗口）；
+/// 关 screenshot-dbus feature 走 app 帧捕获（dmabuf/shm，NVIDIA tiled 会报错）。
+/// D-Bus 调用放到子线程，防止阻塞主线程 calloop。
+/// 返回 (CapturedFrame, 来源描述)；Err = 截图失败 / 无 uuid 锁定。
+fn capture_frame_locked(
+    device: &mut AutoDevice,
+) -> std::result::Result<(crate::proxy::types::CapturedFrame, String), String> {
     #[cfg(feature = "screenshot-dbus")]
     {
         // 窗口记录（kwin feature，主人裁定 2026-12-14）：截图时同步窗口记录表
@@ -972,19 +1003,17 @@ fn run_capture(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
         }
         // 自动锁定 uuid（主人裁定 2026-12-15）：xdg_app_id → window_tracker
         // 的 uuids_for_app 查窗口 UUID，对自动锁定的 uuid 用 CaptureWindow
-        // 截图（不必激活窗口）。复用 capture_select 的截图逻辑。
-        // 锁定出错（无 uuid）时日志报错，提示用 capture_select 手工绑定。
+        // 截图（不必激活窗口）。
         #[cfg(feature = "kwin")]
         let locked_uuid = {
             let xdg_app_id = device.app.conn().xdg_app_id();
             let windows = device.windows.clone();
-            let result = xdg_app_id.and_then(|id| {
+            xdg_app_id.and_then(|id| {
                 let tracker = windows.lock().unwrap();
                 tracker.uuids_for_app(&id).into_iter().next()
-            });
-            result
+            })
         };
-        // 有锁定 uuid → capture_window(uuid) 截图；无 uuid → 日志报错。
+        // 有锁定 uuid → capture_window(uuid) 截图；无 uuid → 报错提示。
         #[cfg(feature = "kwin")]
         let uuid_opt = Some(locked_uuid);
         #[cfg(not(feature = "kwin"))]
@@ -994,7 +1023,7 @@ fn run_capture(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
                 // clone 一份给 closure（move），format! 用原来的 uuid。
                 let uuid_for_thread = uuid.clone();
                 let handle = std::thread::spawn(move || screenshot_dbus::capture_window(&uuid_for_thread));
-                return match handle.join() {
+                match handle.join() {
                     Ok(Ok((rgb, w, h))) => {
                         let frame = crate::proxy::types::CapturedFrame {
                             width: w,
@@ -1002,33 +1031,21 @@ fn run_capture(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
                             rgb,
                             stride: w.saturating_mul(3),
                         };
-                        match save_ppm(&path, &frame) {
-                            Ok(()) => vec![format!(
-                                "capture saved (kwin ScreenShot2 dbus, uuid={uuid}): {} ({}x{}, rgb={})",
-                                path.display(),
-                                w,
-                                h,
-                                frame.rgb.len()
-                            )],
-                            Err(e) => vec![format!("err capture save: {e}")],
-                        }
+                        Ok((frame, format!("kwin ScreenShot2 dbus, uuid={uuid}")))
                     }
-                    Ok(Err(e)) => vec![format!("err capture: {e}")],
-                    Err(_) => vec!["err capture: screenshot thread panicked".to_string()],
-                };
+                    Ok(Err(e)) => Err(format!("capture: {e}")),
+                    Err(_) => Err("capture: screenshot thread panicked".to_string()),
+                }
             }
-            Some(None) => {
-                // 锁定出错：无窗口 uuid，日志报错提示用 capture_select。
-                return vec![
-                    "err capture: no window uuid locked (app has no recorded window; \
-                     use capture_select <uuid> to bind manually)"
-                        .to_string(),
-                ];
-            }
+            Some(None) => Err(
+                "no window uuid locked (app has no recorded window; \
+                 use capture_select <uuid> to bind manually)"
+                    .to_string(),
+            ),
             None => {
                 // 关 kwin feature：回退 capture_active_window（截当前活跃窗口）。
                 let handle = std::thread::spawn(|| screenshot_dbus::capture_active_window());
-                return match handle.join() {
+                match handle.join() {
                     Ok(Ok((rgb, w, h))) => {
                         let frame = crate::proxy::types::CapturedFrame {
                             width: w,
@@ -1036,20 +1053,11 @@ fn run_capture(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
                             rgb,
                             stride: w.saturating_mul(3),
                         };
-                        match save_ppm(&path, &frame) {
-                            Ok(()) => vec![format!(
-                                "capture saved (kwin ScreenShot2 dbus): {} ({}x{}, rgb={})",
-                                path.display(),
-                                w,
-                                h,
-                                frame.rgb.len()
-                            )],
-                            Err(e) => vec![format!("err capture save: {e}")],
-                        }
+                        Ok((frame, "kwin ScreenShot2 dbus (active window)".to_string()))
                     }
-                    Ok(Err(e)) => vec![format!("err capture: {e}")],
-                    Err(_) => vec!["err capture: screenshot thread panicked".to_string()],
-                };
+                    Ok(Err(e)) => Err(format!("capture: {e}")),
+                    Err(_) => Err("capture: screenshot thread panicked".to_string()),
+                }
             }
         }
     }
@@ -1057,18 +1065,157 @@ fn run_capture(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
     #[cfg(not(feature = "screenshot-dbus"))]
     {
         match device.app.capture() {
-            Ok(frame) => match save_ppm(&path, &frame) {
+            Ok(frame) => Ok((frame, "app frame capture".to_string())),
+            Err(e) => Err(format!("capture: {e}")),
+        }
+    }
+}
+
+/// capture_with_pointing <x> <y> [color]：截图 + 以 (x, y) 为中心画准星
+/// （主人裁定 2026-12-15）。目的：允许模型检查某个点击坐标是否的确是自己
+/// 希望的坐标。
+///
+/// - x, y：准星中心坐标（surface-local 像素，与 move_abs / TappedEvent::Motion
+///   同语义）；
+/// - color：准星颜色（0xRRGGBBAA，低 8 位 alpha），缺省 0xFF000080（红，半透明）；
+///   支持 0xABCDEF80 或不带 0x 的十六进制（二者都按十六进制理解，见
+///   [`parse_color`]）；
+/// - 输出路径固定 /me/fakehome/automate/capture.png（与 capture 同默认路径）。
+///
+/// 截图逻辑复用 capture（自动锁定 uuid + CaptureWindow，不必激活窗口）。
+/// 准星 = 十字线（水平线 + 垂直线），颜色 alpha blending 混合到 RGB 像素
+/// （out = src * alpha + dst * (1 - alpha)），保存 PNG。
+fn run_capture_with_pointing(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
+    let (Some(xs), Some(ys)) = (rest.first(), rest.get(1)) else {
+        return vec!["err capture_with_pointing needs <x> <y> [color]".to_string()];
+    };
+    let (Ok(x), Ok(y)) = (xs.parse::<f64>(), ys.parse::<f64>()) else {
+        return vec!["err capture_with_pointing: x y must be numbers".to_string()];
+    };
+    let color = match rest.get(2) {
+        Some(c) => match parse_color(c) {
+            Some(c) => c,
+            None => return vec![format!("err capture_with_pointing: bad color {c}")],
+        },
+        None => DEFAULT_POINTING_COLOR,
+    };
+    let path = PathBuf::from("/me/fakehome/automate/capture.png");
+    match capture_frame_locked(device) {
+        Ok((mut frame, source)) => {
+            draw_crosshair(
+                &mut frame.rgb,
+                frame.width as usize,
+                frame.height as usize,
+                x,
+                y,
+                color,
+                CROSSHAIR_RADIUS,
+                CROSSHAIR_WIDTH,
+            );
+            match capture::save_png(&path, &frame) {
                 Ok(()) => vec![format!(
-                    "capture saved: {} ({}x{}, rgb={})",
+                    "ok capture_with_pointing ({source}): {} ({}x{}, rgb={}, pointing={x},{y})",
                     path.display(),
                     frame.width,
                     frame.height,
                     frame.rgb.len()
                 )],
-                Err(e) => vec![format!("err capture save: {e}")],
-            },
-            Err(e) => vec![format!("err capture: {e}")],
+                Err(e) => vec![format!("err capture_with_pointing save: {e}")],
+            }
         }
+        Err(e) => vec![format!("err capture_with_pointing: {e}")],
+    }
+}
+
+/// capture_with_pointing 默认准星颜色：RGBA 0xFF000080（红，alpha=0x80 半透明）。
+const DEFAULT_POINTING_COLOR: u32 = 0xFF000080;
+/// 准星半径（十字线半长，像素）：水平/垂直线从中心向两侧各延伸该值。
+const CROSSHAIR_RADIUS: i64 = 20;
+/// 准星线宽（像素）：十字线从中心行向下延伸该值。
+const CROSSHAIR_WIDTH: i64 = 2;
+
+/// 解析准星颜色（0xRRGGBBAA，低 8 位 alpha）：支持 0xABCDEF80 或不带 0x 的
+/// 十六进制（二者都按十六进制理解，主人裁定 2026-12-15）。
+fn parse_color(s: &str) -> Option<u32> {
+    let s = s.strip_prefix("0x").unwrap_or(s);
+    u32::from_str_radix(s, 16).ok()
+}
+
+/// 准星绘制：以 (cx, cy) 为中心画十字线（水平线 + 垂直线），颜色 alpha
+/// blending 混合到 RGB 像素（out = src * alpha + dst * (1 - alpha)）。
+///
+/// 颜色布局 0xRRGGBBAA（低 8 位 alpha，主人裁定 2026-12-15：「color 默认
+/// 0xFF000080（RGBA，alpha=0x80）」「颜色输入支持 0xABCDEF80」——最后两位
+/// 是 alpha）。
+///
+/// - cx, cy：准星中心（f64 surface-local 像素坐标，round 取整定位）；
+/// - color：0xRRGGBBAA（低 8 位 alpha）；
+/// - size：十字线半径（每方向半长，像素）；
+/// - line_width：线宽（像素，从中心行向下延伸）。
+/// 超出截图范围的像素跳过（越界安全）。中心像素被水平线 + 垂直线各混合一次
+/// （十字线交叉处颜色叠加加深，视觉更醒目）。
+fn draw_crosshair(
+    rgb: &mut Vec<u8>,
+    width: usize,
+    height: usize,
+    cx: f64,
+    cy: f64,
+    color: u32,
+    size: i64,
+    line_width: i64,
+) {
+    let alpha = (color & 0xFF) as f64 / 255.0;
+    let sr = ((color >> 24) & 0xFF) as f64;
+    let sg = ((color >> 16) & 0xFF) as f64;
+    let sb = ((color >> 8) & 0xFF) as f64;
+    let cx = cx.round() as i64;
+    let cy = cy.round() as i64;
+    // 线宽：从中心行向下延伸 line_width 行（line_width=2 -> {0, 1} = 中心行 + 下一行）。
+    let w_end = line_width - 1;
+    // 水平线：x 从 cx - size 到 cx + size，y 向下加宽。
+    for dx in -size..=size {
+        let px = cx + dx;
+        if px < 0 || px >= width as i64 {
+            continue;
+        }
+        for dy in 0..=w_end {
+            let py = cy + dy;
+            if py >= 0 && py < height as i64 {
+                blend_pixel(rgb, width, px as usize, py as usize, sr, sg, sb, alpha);
+            }
+        }
+    }
+    // 垂直线：y 从 cy - size 到 cy + size，x 向下加宽。
+    for dy in -size..=size {
+        let py = cy + dy;
+        if py < 0 || py >= height as i64 {
+            continue;
+        }
+        for dx in 0..=w_end {
+            let px = cx + dx;
+            if px >= 0 && px < width as i64 {
+                blend_pixel(rgb, width, px as usize, py as usize, sr, sg, sb, alpha);
+            }
+        }
+    }
+}
+
+/// alpha blending 混合单像素：out = src * alpha + dst * (1 - alpha)。
+/// 调用方保证 px/py 在截图范围内（越界判断在 [`draw_crosshair`]）。
+fn blend_pixel(
+    rgb: &mut Vec<u8>,
+    width: usize,
+    px: usize,
+    py: usize,
+    sr: f64,
+    sg: f64,
+    sb: f64,
+    alpha: f64,
+) {
+    let idx = (py * width + px) * 3;
+    for (i, s) in [sr, sg, sb].iter().enumerate() {
+        let dst = rgb[idx + i] as f64;
+        rgb[idx + i] = (s * alpha + dst * (1.0 - alpha)).round() as u8;
     }
 }
 
@@ -1105,7 +1252,7 @@ fn run_windows(device: &mut AutoDevice, _rest: &[&str]) -> Vec<String> {
 /// （截图失败）时日志报错；run_capture（capture 命令）自动锁定 uuid 后
 /// 复用本函数的截图逻辑。
 ///
-/// path 缺省 /me/fakehome/automate/capture.ppm。
+/// path 缺省 /me/fakehome/automate/capture.png。
 fn run_capture_select(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
     // capture_select 按 UUID 截图，不需要 device（不绑定连接）；保留参数
     // 为了接口一致（run_capture 复用截图逻辑时传 device）。
@@ -1116,7 +1263,7 @@ fn run_capture_select(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
     let path = rest
         .get(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/me/fakehome/automate/capture.ppm"));
+        .unwrap_or_else(|| PathBuf::from("/me/fakehome/automate/capture.png"));
     // screenshot-dbus feature：用 CaptureWindow 按 UUID 截图。
     #[cfg(feature = "screenshot-dbus")]
     {
@@ -1131,7 +1278,7 @@ fn run_capture_select(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
                     rgb,
                     stride: w.saturating_mul(3),
                 };
-                match save_ppm(&path, &frame) {
+                match capture::save_png(&path, &frame) {
                     Ok(()) => vec![format!(
                         "ok capture_select {uuid} saved: {} ({}x{}, rgb={})",
                         path.display(),
@@ -1152,21 +1299,6 @@ fn run_capture_select(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
         let _ = (device, path);
         vec!["err capture_select needs screenshot-dbus feature".to_string()]
     }
-}
-
-/// CapturedFrame 保存为 PPM（P6 二进制格式，rgb 直接写；PPM 无需编码库，
-/// 需要 PNG 可用 ImageMagick convert 转）。
-fn save_ppm(
-    path: &std::path::Path,
-    frame: &crate::proxy::types::CapturedFrame,
-) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut f = std::fs::File::create(path)?;
-    write!(f, "P6\n{} {}\n255\n", frame.width, frame.height)?;
-    f.write_all(&frame.rgb)?;
-    Ok(())
 }
 
 /// 解析 focus on/off 的 surface 参数：缺省 None（proxy 选最佳/当前聚焦）；
@@ -1611,6 +1743,131 @@ mod tests {
         assert!(!dir.join(PORTS_DIR_NAME).join("41419").exists());
         assert!(dir.join(PORTS_DIR_NAME).join("44135").exists());
         remove_port_files_in(&dir, 44135);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ------------------------------------------------------------------
+    // capture_with_pointing：颜色解析 + 准星绘制（主人裁定 2026-12-15）
+    // ------------------------------------------------------------------
+
+    /// parse_color：0x 前缀 / 不带 0x 的十六进制（二者都按十六进制理解）；
+    /// 非法值 / 空串 / 仅前缀返回 None。
+    #[test]
+    fn parse_color_hex_with_and_without_prefix() {
+        assert_eq!(parse_color("0xFF000080"), Some(0xFF000080));
+        assert_eq!(parse_color("FF000080"), Some(0xFF000080));
+        assert_eq!(parse_color("0x123456"), Some(0x123456));
+        assert_eq!(parse_color("123456"), Some(0x123456));
+        assert_eq!(parse_color("0xff0000"), Some(0x00FF0000));
+        assert_eq!(parse_color("xyz"), None);
+        assert_eq!(parse_color(""), None);
+        assert_eq!(parse_color("0x"), None);
+    }
+
+    /// draw_crosshair：十字线 alpha blending（红 0xFF000080，alpha=0x80，
+    /// 混合到全黑帧 out = round(255 * 128/255) = 128）；线宽 1 只画中心
+    /// 行/列；中心像素被水平线 + 垂直线各混合一次（128 + round(128 * 0.498)
+    /// = 192）；越界安全（中心在角落不 panic）。
+    #[test]
+    fn draw_crosshair_blends_and_clips() {
+        // 21x21 全黑帧。
+        let (w, h) = (21usize, 21usize);
+        let mut rgb = vec![0u8; w * h * 3];
+        // 中心 (10, 10)，半径 2，线宽 1。
+        draw_crosshair(&mut rgb, w, h, 10.0, 10.0, 0xFF000080, 2, 1);
+        // alpha = 0x80/255；out = round(255 * 128/255) = 128。
+        let expect = (255.0_f64 * 128.0 / 255.0).round() as u8;
+        // 水平线：x ∈ [8, 12]，y = 10；垂直线：y ∈ [8, 12]，x = 10。
+        // 中心 (10, 10) 被两条线各混合一次，单独断言（192）。
+        for x in 8..=12usize {
+            if x == 10 {
+                continue;
+            }
+            let idx = (10 * w + x) * 3;
+            assert_eq!(rgb[idx], expect); // R
+            assert_eq!(rgb[idx + 1], 0); // G
+            assert_eq!(rgb[idx + 2], 0); // B
+        }
+        for y in 8..=12usize {
+            if y == 10 {
+                continue;
+            }
+            let idx = (y * w + 10) * 3;
+            assert_eq!(rgb[idx], expect);
+        }
+        // 中心像素：水平线 + 垂直线各混合一次 -> 128 + round(128 * (1 - 128/255)) = 192。
+        let center = (255.0_f64 * 128.0 / 255.0 + 128.0 * (1.0 - 128.0 / 255.0)).round() as u8;
+        let idx = (10 * w + 10) * 3;
+        assert_eq!(rgb[idx], center);
+        // 非十字线像素不受影响。
+        let idx = (12 * w + 12) * 3;
+        assert_eq!(rgb[idx], 0);
+        // 越界安全：中心在角落，准星超出范围不 panic，中心像素仍混合（两次 = 192）。
+        let mut rgb2 = vec![0u8; 4 * 4 * 3];
+        draw_crosshair(&mut rgb2, 4, 4, 0.0, 0.0, 0xFF000080, 2, 1);
+        let idx = (0 * 4 + 0) * 3;
+        assert_eq!(rgb2[idx], center);
+    }
+
+    /// draw_crosshair 线宽 2：从中心行向下延伸（y ∈ {5, 6}；垂直线 x ∈ {5, 6}）。
+    #[test]
+    fn draw_crosshair_line_width_2() {
+        let (w, h) = (11usize, 11usize);
+        let mut rgb = vec![0u8; w * h * 3];
+        // 蓝色 0x0000FFFF（0xRRGGBBAA：B=0xFF，alpha=0xFF=255，混合到全黑帧 B = 255）。
+        draw_crosshair(&mut rgb, w, h, 5.0, 5.0, 0x0000FFFF, 2, 2);
+        let expect = (255.0_f64 * 255.0 / 255.0).round() as u8;
+        // 水平线：y ∈ {5, 6}，x ∈ [3, 7]。
+        for y in [5usize, 6usize] {
+            for x in 3..=7usize {
+                let idx = (y * w + x) * 3;
+                assert_eq!(rgb[idx + 2], expect); // B
+            }
+        }
+        // 垂直线：x ∈ {5, 6}，y ∈ [3, 7]。
+        for x in [5usize, 6usize] {
+            for y in 3..=7usize {
+                let idx = (y * w + x) * 3;
+                assert_eq!(rgb[idx + 2], expect);
+            }
+        }
+        // 非十字线像素不受影响（y=7 行只有垂直线覆盖 x ∈ {5,6}）。
+        let idx = (7 * w + 1) * 3;
+        assert_eq!(rgb[idx + 2], 0);
+    }
+
+    /// capture_with_pointing 完整路径：构造 frame -> draw_crosshair（准星）->
+    /// capture::save_png -> png crate 解码验证准星像素（alpha blending 结果
+    /// 真的写进了 png）。
+    #[test]
+    fn capture_with_pointing_full_path() {
+        // 40x40 全黑帧。
+        let (w, h) = (40u32, 40u32);
+        let mut frame = crate::proxy::types::CapturedFrame {
+            width: w,
+            height: h,
+            rgb: vec![0u8; w as usize * h as usize * 3],
+            stride: w * 3,
+        };
+        // 准星：中心 (20, 20)，红色 0xFF000080（0xRRGGBBAA，alpha=0x80）。
+        draw_crosshair(&mut frame.rgb, w as usize, h as usize, 20.0, 20.0, 0xFF000080, 10, 2);
+        // 保存 png。
+        let dir = std::env::temp_dir().join(format!("automate-cwp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pointing.png");
+        capture::save_png(&path, &frame).unwrap();
+        // png crate 解码验证：尺寸 + 准星中心像素。
+        let file = std::fs::File::open(&path).unwrap();
+        let decoder = png::Decoder::new(std::io::BufReader::new(file));
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("png output buffer")];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!((info.width, info.height), (w, h));
+        // 中心 (20, 20) 被水平线 + 垂直线各混合一次：
+        // 128 + round(128 * (1 - 128/255)) = 192（红通道）。
+        let expect = (255.0_f64 * 128.0 / 255.0 + 128.0 * (1.0 - 128.0 / 255.0)).round() as u8;
+        let idx = (20 * w as usize + 20) * 3;
+        assert_eq!(buf[idx], expect);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
