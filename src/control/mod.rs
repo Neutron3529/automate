@@ -1148,11 +1148,24 @@ const CROSSHAIR_RADIUS: i64 = 20;
 /// 准星线宽（像素）：十字线从中心行向下延伸该值。
 const CROSSHAIR_WIDTH: i64 = 2;
 
-/// 解析准星颜色（0xRRGGBBAA，低 8 位 alpha）：支持 0xABCDEF80 或不带 0x 的
-/// 十六进制（二者都按十六进制理解，主人裁定 2026-12-15）。
+/// 解析准星颜色（主人裁定 2026-12-15）：
+/// - **六位颜色**（RRGGBB）：解析成 RGB，alpha 默认为 0x80（0xRRGGBB80）
+/// - **八位颜色**（RRGGBBAA）：使用 RGBA（低 8 位 alpha）
+/// 支持 0x 前缀或不带 0x 的十六进制（二者都按十六进制理解）。
+/// 其他长度报错（bad color）。
 fn parse_color(s: &str) -> Option<u32> {
     let s = s.strip_prefix("0x").unwrap_or(s);
-    u32::from_str_radix(s, 16).ok()
+    match s.len() {
+        // 六位颜色（RRGGBB）：解析成 RGB，alpha 默认为 0x80（RRGGBB80）。
+        6 => {
+            let rgb = u32::from_str_radix(s, 16).ok()?;
+            Some((rgb << 8) | 0x80)
+        }
+        // 八位颜色（RRGGBBAA）：使用 RGBA（低 8 位 alpha）。
+        8 => u32::from_str_radix(s, 16).ok(),
+        // 其他长度报错。
+        _ => None,
+    }
 }
 
 /// 准星绘制：以 (cx, cy) 为中心画十字线（水平线 + 垂直线），颜色 alpha
@@ -1764,18 +1777,26 @@ mod tests {
     // capture_with_pointing：颜色解析 + 准星绘制（主人裁定 2026-12-15）
     // ------------------------------------------------------------------
 
-    /// parse_color：0x 前缀 / 不带 0x 的十六进制（二者都按十六进制理解）；
-    /// 非法值 / 空串 / 仅前缀返回 None。
+    /// parse_color（主人裁定 2026-12-15）：
+    /// - 八位颜色（RRGGBBAA）：使用 RGBA（低 8 位 alpha）
+    /// - 六位颜色（RRGGBB）：解析成 RGB，alpha 默认为 0x80（RRGGBB80）
+    /// - 0x 前缀 / 不带 0x 的十六进制（二者都按十六进制理解）
+    /// - 非法值 / 空串 / 仅前缀 / 其他长度返回 None
     #[test]
     fn parse_color_hex_with_and_without_prefix() {
+        // 八位颜色（RRGGBBAA）：使用 RGBA。
         assert_eq!(parse_color("0xFF000080"), Some(0xFF000080));
         assert_eq!(parse_color("FF000080"), Some(0xFF000080));
-        assert_eq!(parse_color("0x123456"), Some(0x123456));
-        assert_eq!(parse_color("123456"), Some(0x123456));
-        assert_eq!(parse_color("0xff0000"), Some(0x00FF0000));
+        // 六位颜色（RRGGBB）：解析成 RGB，alpha 默认为 0x80（RRGGBB80）。
+        assert_eq!(parse_color("0x123456"), Some(0x12345680));
+        assert_eq!(parse_color("123456"), Some(0x12345680));
+        assert_eq!(parse_color("0xff0000"), Some(0xff000080));
+        // 非法值 / 空串 / 仅前缀 / 其他长度返回 None。
         assert_eq!(parse_color("xyz"), None);
         assert_eq!(parse_color(""), None);
         assert_eq!(parse_color("0x"), None);
+        assert_eq!(parse_color("1234"), None);  // 四位（其他长度）
+        assert_eq!(parse_color("1234567"), None);  // 七位（其他长度）
     }
 
     /// draw_crosshair：十字线 alpha blending（红 0xFF000080，alpha=0x80，
