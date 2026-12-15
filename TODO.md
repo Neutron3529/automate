@@ -41,6 +41,21 @@
   未确认（capture 截图错乱看不到画面 + DirectInput 可能不读 wine 转发的消息队列）。
   主人拿按键问题简述去咨询 AI（多 fd 路由 + 注入无响应疑点），**嵌套合成器方向
   重点解决此问题**。
+- [ ] **删除 Clicker 命令（C 命令）的相关操作**（主人裁定 2026-12-15）：当前 C
+  命令（CLICKER）触发 execute 循环执行指令表，主人裁定 Clicker 命令应当删除，
+  要直接执行每一个发过去的命令（push_and_run 的 execute 语义）。**先写 TODO
+  记录，等修完键盘注入 BUG 再删**（避免同时改两处引入新问题）。删除范围：
+  - 命令分发的 `"C" | "CLICKER" | "clicker"` 分支（mod.rs:489）
+  - execute 循环（mod.rs:522，C/c 命令触发的指令表执行）
+  - Command 枚举的指令表相关（main: Vec<Command> / States.curr / labels）
+  - 文档注释的 clicker DSL 指令集说明
+- [ ] **键盘注入没执行 BUG**（主人 2026-12-15 发现）：k 命令返回 ok（push_and_run
+  执行了 Command::Key 的 execute），但 injection consumer 线程没处理注入
+  （automate-pvz.log 无 inj-diag / inject_key 日志）。injection consumer 线程
+  State=S（阻塞 wait_wake 的 poll），push 写 wake pipe 后线程没被唤醒。疑点：
+  push 的 write wake_write 返回值没检查（可能 EAGAIN/EBADF 失败），或者
+  wake_read/wake_write 的 pipe fd 问题。**需加调试日志定位**（push 的 write
+  返回值 + injection consumer 的 wake 日志 + take_all 的 items 数量）。
 - [ ] **bevy BEVY_NO_RENDER 模式 init_asset panic**：无渲染模式缺 Shader asset
   初始化（RenderPlugin disable 后），手动 init_asset 时序不对仍 panic。不影响
   验收（验收用默认渲染模式），未深修。

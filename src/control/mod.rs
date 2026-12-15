@@ -308,6 +308,12 @@ enum Command {
     Sleep(Duration),
     Key(u32),
     Type(Vec<u32>),
+    /// 临时 press/release（temp-key-inject feature，主人裁定 2026-12-15）：
+    /// 单独发送 press 或 release 事件，用于 Alt stuck 排查。
+    #[cfg(feature = "temp-key-inject")]
+    PressKey(u32),
+    #[cfg(feature = "temp-key-inject")]
+    ReleaseKey(u32),
     Label { name: String, data: LabelData },
     /// `flag` 是 clicker goto 命令的标志参数（DSL 语义保留；当前执行逻辑
     /// 暂不消费，Timer/Counter 跳转不依赖它）。
@@ -427,6 +433,28 @@ impl Session {
                     None => vec![format!("err unknown key name: {name}")],
                 },
                 None => vec!["err key needs <name>".into()],
+            },
+            // 临时 press/release（temp-key-inject feature，主人裁定 2026-12-15）：
+            // 单独发送 press 或 release 事件，用于 Alt stuck 排查。
+            #[cfg(feature = "temp-key-inject")]
+            "press" => match rest.first() {
+                Some(name) => match parse_key(name) {
+                    Some(code) => {
+                        self.push_and_run(device, Command::PressKey(code), format!("ok press {name} ({code})"))
+                    }
+                    None => vec![format!("err unknown key name: {name}")],
+                },
+                None => vec!["err press needs <name>".into()],
+            },
+            #[cfg(feature = "temp-key-inject")]
+            "release" => match rest.first() {
+                Some(name) => match parse_key(name) {
+                    Some(code) => {
+                        self.push_and_run(device, Command::ReleaseKey(code), format!("ok release {name} ({code})"))
+                    }
+                    None => vec![format!("err unknown key name: {name}")],
+                },
+                None => vec!["err release needs <name>".into()],
             },
             "t" | "type" => {
                 let text = rest.join(" ");
@@ -1145,6 +1173,18 @@ impl Command {
                 device.click_key(*code);
                 vec![format!("key {code}")]
             }
+            // 临时 press/release（temp-key-inject feature，主人裁定 2026-12-15）：
+            // 单独发送 press 或 release 事件，用于 Alt stuck 排查。
+            #[cfg(feature = "temp-key-inject")]
+            Command::PressKey(code) => {
+                device.click_key_press(*code);
+                vec![format!("press {code}")]
+            }
+            #[cfg(feature = "temp-key-inject")]
+            Command::ReleaseKey(code) => {
+                device.click_key_release(*code);
+                vec![format!("release {code}")]
+            }
             Command::Type(codes) => {
                 let mut n = 0;
                 for code in codes.iter().copied() {
@@ -1204,6 +1244,11 @@ impl std::fmt::Debug for Command {
             Command::Sleep(d) => write!(f, "sleep {d:?}"),
             Command::Key(k) => write!(f, "key {k}"),
             Command::Type(c) => write!(f, "type {:?} chars", c.len()),
+            // 临时 press/release（temp-key-inject feature）。
+            #[cfg(feature = "temp-key-inject")]
+            Command::PressKey(k) => write!(f, "press {k}"),
+            #[cfg(feature = "temp-key-inject")]
+            Command::ReleaseKey(k) => write!(f, "release {k}"),
             Command::Label { name, data } => write!(f, "label {name} {data:?}"),
             Command::Goto { name, .. } => write!(f, "goto {name}"),
         }
@@ -1236,8 +1281,12 @@ pub fn spawn_injection_consumer(
             loop {
                 // 阻塞等 pipe 可读（push 写 1 字节唤醒；EINTR 重试）。
                 wait_wake(queue.wake_read);
+                // 调试日志（主人 2026-12-15 键盘注入 bug 定位）：poll 返回后记录。
+                tracing::debug!("inject consumer: wait_wake returned, draining");
                 queue.drain_wake();
                 let items = queue.take_all();
+                // 调试日志：take_all 的 items 数量。
+                tracing::debug!("inject consumer: take_all {} item(s)", items.len());
                 for item in items {
                     apply_injection(&app, item, &loc);
                 }

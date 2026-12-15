@@ -90,6 +90,16 @@ pub struct Conn {
     pub(crate) pointer_obj: Option<u32>,
     pub(crate) keyboard_obj: Option<u32>,
     pub(crate) text_input_obj: Option<u32>,
+    /// 最近活动的键盘 object（app 侧 id，主人裁定 2026-12-15）：代理转发 KWin
+    /// 的键盘事件（role=Keyboard）时记录 sender（to_server 后的 app 侧 object
+    /// id）。键盘注入（按键/release）往这里发，而不是固定的 keyboard_obj——
+    /// 解决多 app 连接（zenity + 游戏）场景下 keyboard_obj 绑错（绑到 zenity
+    /// 的 wl_keyboard 而非游戏的）导致注入按键到达不了游戏的问题。
+    pub(crate) last_keyboard_object: Option<u32>,
+    /// 最近活动的鼠标 object（app 侧 id，主人裁定 2026-12-15）：代理转发 KWin
+    /// 的鼠标事件（role=Pointer）时记录 sender。鼠标注入（motion/button）往
+    /// 这里发，而不是固定的 pointer_obj——鼠标事件发送也有明确目标。
+    pub(crate) last_pointer_object: Option<u32>,
     /// 聚焦状态跟踪（真实输入 enter/leave + 注入合成 enter/leave 更新，
     /// rec 架构重构阶段 1；pointer_focus/keyboard_focus/focused_surface 三字段
     /// 合并为状态结构，见 focus.rs）。
@@ -265,6 +275,11 @@ pub(crate) fn setup(
         pointer_obj: None,
         keyboard_obj: None,
         text_input_obj: None,
+        // 最近活动的键盘/鼠标 object（主人裁定 2026-12-15）：代理转发键盘/鼠标
+        // 事件时分别记录，键盘注入往 last_keyboard_object 发，鼠标注入往
+        // last_pointer_object 发。初始 None（还没活动）。
+        last_keyboard_object: None,
+        last_pointer_object: None,
         focus: FocusState::default(),
         next_serial: 1,
         mods_depressed: 0,
@@ -1164,6 +1179,47 @@ fn forward_kwin_event(
 
     let server_sender = conn.to_server(msg.sender_id);
 
+    // 记录最近活动的键盘/鼠标 object（主人裁定 2026-12-15）：代理转发 KWin 的
+    // 键盘/鼠标事件给 app 时，分别记录 sender（to_server 后的 app 侧 object id）。
+    // 键盘注入往 last_keyboard_object 发，鼠标注入往 last_pointer_object 发，
+    // 而不是固定的 keyboard_obj/pointer_obj——解决多 app 连接（zenity + 游戏）
+    // 场景下 object 绑错（绑到 zenity 的 wl_keyboard/wl_pointer 而非游戏的）
+    // 导致注入事件到达不了游戏的问题。
+    //
+    // 目标切换日志用 cfg(feature = "debug-object-track")（主人裁定 2026-12-15）：
+    // 更换追踪目标（prev != now）时打印之前的目标和现在的目标。debug feature
+    // 引用 debug-object-track（开启 debug 即开启），但注入逻辑不直接绑
+    // cfg(feature = "debug")——单独开关目标切换日志。
+    if server_sender != NULL_ID {
+        match role {
+            Role::Keyboard => {
+                #[cfg(feature = "debug-object-track")]
+                let prev = conn.last_keyboard_object;
+                conn.last_keyboard_object = Some(server_sender);
+                #[cfg(feature = "debug-object-track")]
+                if prev != Some(server_sender) {
+                    eprintln!(
+                        "automate proxy: [last-active] keyboard target switch: prev={:?} now={}",
+                        prev, server_sender
+                    );
+                }
+            }
+            Role::Pointer => {
+                #[cfg(feature = "debug-object-track")]
+                let prev = conn.last_pointer_object;
+                conn.last_pointer_object = Some(server_sender);
+                #[cfg(feature = "debug-object-track")]
+                if prev != Some(server_sender) {
+                    eprintln!(
+                        "automate proxy: [last-active] pointer target switch: prev={:?} now={}",
+                        prev, server_sender
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
     // wl_display.delete_id / error 的 object_id 是 KWin 侧 id（Uint 参数，
     // 通用 object 映射不覆盖 Uint）：显式映射成 server 侧 id 转发，否则
     // client 收到 KWin 侧 id 数值会误销毁自己同名 id 的对象（实测 es2gears
@@ -1748,11 +1804,34 @@ impl AppConn {
             if conn.dead {
                 return Err(ProxyError::ConnectionClosed);
             }
+            // 调试日志（主人 2026-12-15 键盘注入 bug 定位）：enqueue push 到哪个
+            // conn（app_fd）+ actions 数量 + action 类型（push 前打印，避免 move）。
+            if super::proxy_debug_enabled() {
+                let variant = match &action {
+                    Action::Motion { .. } => "Motion",
+                    Action::Button { .. } => "Button",
+                    Action::Click { .. } => "Click",
+                    Action::Key { .. } => "Key",
+                    Action::Text(_) => "Text",
+                    Action::Scroll { .. } => "Scroll",
+                    Action::Focus { .. } => "Focus",
+                };
+                eprintln!(
+                    "automate proxy: [enqueue] app_fd={} actions_before={} action={}",
+                    conn.app_fd,
+                    conn.actions.len(),
+                    variant
+                );
+            }
             conn.actions.push(action);
         }
         // 唤醒转发线程（失败忽略：poll 循环 200ms 超时兜底）。
         // SAFETY: notify_w 是本连接创建的 pipe 写端；单次 1 字节写入。
-        let _ = unsafe { libc::write(self.notify_w, b"x".as_ptr().cast(), 1) };
+        let wret = unsafe { libc::write(self.notify_w, b"x".as_ptr().cast(), 1) };
+        // 调试日志：notify_w 写入返回值（定位 notify pipe 唤醒是否成功）。
+        if super::proxy_debug_enabled() {
+            eprintln!("automate proxy: [enqueue] notify_w write ret={wret}");
+        }
         Ok(())
     }
 
@@ -1887,6 +1966,11 @@ pub(crate) fn test_conn() -> Conn {
         pointer_obj: None,
         keyboard_obj: None,
         text_input_obj: None,
+        // 最近活动的键盘/鼠标 object（主人裁定 2026-12-15）：代理转发键盘/鼠标
+        // 事件时分别记录，键盘注入往 last_keyboard_object 发，鼠标注入往
+        // last_pointer_object 发。初始 None（还没活动）。
+        last_keyboard_object: None,
+        last_pointer_object: None,
         focus: FocusState::default(),
         next_serial: 1,
         mods_depressed: 0,

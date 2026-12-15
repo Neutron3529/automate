@@ -15,14 +15,25 @@ edition = "2024"
 # 全屏黑屏；X11 应用靠 PROTON_ENABLE_WAYLAND=1 走 wayland）；需要 x11 时
 # `--features x11` 显式开启。
 [features]
-default = ["kwin"]
+default = ["kwin", "temp-key-inject"]
 # kwin（主人裁定 2026-12-14，默认开启）：KWin 集成（ScreenShot2 D-Bus 截图等）。
 # kwin 引用 screenshot-dbus（开启 kwin 即开启 D-Bus 截图实现）。
 kwin = ["screenshot-dbus"]
 # screenshot-dbus：org.kde.KWin.ScreenShot2 D-Bus 截图实现（zbus blocking）。
 # 单独 feature 便于日后扩展别的截图途径（wayland 截图协议等）时独立开关。
 screenshot-dbus = ["dep:zbus"]
-debug = []
+# temp-key-inject（主人裁定 2026-12-15，默认开启）：临时 press/release 按键命令
+# （control plane 的 `press <key>` / `release <key>`），单独发送 press 或 release
+# 事件（不绑定 press+release 序列），用于 Alt stuck 排查（验证 wine 侧 release
+# 能否清空 Alt 标记）。排查完成后可关 feature 移除命令。
+temp-key-inject = []
+# debug-object-track（主人裁定 2026-12-15）：追踪目标切换日志。last_keyboard_object
+# / last_pointer_object 更换追踪目标时，打印之前的目标和现在的目标（排查注入
+# 目标绑错问题）。debug 引用此 feature（开启 debug 即开启目标切换日志）；注入/
+# 记录逻辑用 cfg(feature = "debug-object-track") 判断，不是 cfg(feature = "debug")
+# ——单独开关目标切换日志，不绑定整个 debug feature。
+debug-object-track = []
+debug = ["debug-object-track"]
 x11 = []
 
 # x11 工具 bin 随 x11 feature 编译（关 feature 时不编译）。x11_proto.rs 是

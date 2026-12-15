@@ -95,36 +95,57 @@ fn next_serial(conn: &mut Conn) -> u32 {
     s
 }
 
-/// unfocus 时释放 Alt/Tab 修饰键（主人裁定 2026-12-15）：wine 侧 Alt 键 stuck
-/// 是 wine 内部状态（alt+tab 切窗口等场景下 Alt/Tab 的 release 事件丢失，wine
-/// 认为 Alt/Tab 一直按下，导致后续注入的按键被当成 Alt 组合键 WM_SYSCHAR，
-/// 游戏不响应）。unfocus 被过滤（不转发给 app）时，发送 Alt 左/右 + Tab 的
+/// unfocus 时释放 Alt 修饰键（主人裁定 2026-12-15）：wine 侧 Alt 键 stuck
+/// 是 wine 内部状态（alt+tab 切窗口等场景下 Alt 的 release 事件丢失，wine
+/// 认为 Alt 一直按下，导致后续注入的按键被当成 Alt 组合键 WM_SYSCHAR，
+/// 游戏不响应）。unfocus 被过滤（不转发给 app）时，发送 Alt 左/右的
 /// release 事件给 app，清除 wine 侧的 stuck 状态。
+///
+/// **不发送 Tab release**（主人裁定 2026-12-15）：alt+tab 切窗口时 KWin 的
+/// 窗口切换器拦截 Tab 的 key 事件（只发 AltLeft press，不发 Tab press），
+/// app 侧 Tab 没有 press；若发送 Tab release 会造成 app 按键状态不平衡
+/// （bevy client 实测：Tab 0 press + N release）。只 release Alt 左右即可。
 ///
 /// keycode（linux input event / input-event-codes.h）：
 /// - KEY_LEFTALT = 56
 /// - KEY_RIGHTALT = 100
-/// - KEY_TAB = 15
 ///
 /// 只在 app 已创建 wl_keyboard 时发送（keyboard_obj 存在）；无 keyboard 时
 /// 静默跳过（best-effort，不阻断 unfocus 过滤流程）。
+///
+/// **注入目标用 last_keyboard_object**（主人裁定 2026-12-15）：代理转发键盘
+/// 事件时记录的最近活动键盘 object，而不是固定的 keyboard_obj——解决多 app
+/// 连接（zenity + 游戏）场景下 keyboard_obj 绑错（绑到 zenity 的 wl_keyboard
+/// 而非游戏的）导致 release 到达不了游戏的问题。last_keyboard_object 不存在
+/// 时回退 keyboard_obj，都没有则日志报错（best-effort，不阻断 unfocus 过滤）。
 pub(crate) fn release_unfocus_modifiers(conn: &mut Conn) {
-    let Some(keyboard) = conn.keyboard_obj else {
-        return; // app 还没创建 wl_keyboard，静默跳过
+    // 优先用 last_keyboard_object（最近活动的键盘 object），回退 keyboard_obj。
+    let target = match conn.last_keyboard_object.or(conn.keyboard_obj) {
+        Some(obj) => obj,
+        None => {
+            // 最近活动键盘 object 不存在，日志报错（主人裁定 2026-12-15）。
+            eprintln!(
+                "automate proxy: [unfocus-release] last_keyboard_object=None keyboard_obj=None, \
+                 no active keyboard object to release Alt to (skip)"
+            );
+            return;
+        }
     };
-    // Alt 左（56）/ Alt 右（100）/ Tab（15）的 release 事件（KEY_RELEASED=0）。
-    for keycode in [56u32, 100, 15] {
+    // Alt 左（56）/ Alt 右（100）的 release 事件（KEY_RELEASED=0）。
+    // 不含 Tab：KWin 窗口切换器拦截 Tab key 事件，app 侧 Tab 无 press，
+    // 发 Tab release 会造成按键状态不平衡（主人裁定 2026-12-15）。
+    for keycode in [56u32, 100] {
         let mut args = Vec::new();
         args.push(Argument::Uint(next_serial(conn)));
         args.push(Argument::Uint(now_ms()));
         args.push(Argument::Uint(keycode));
         args.push(Argument::Uint(KEY_RELEASED));
-        if let Err(e) = send(conn, keyboard, KBD_KEY, args) {
+        if let Err(e) = send(conn, target, KBD_KEY, args) {
             if super::proxy_debug_enabled() {
-                eprintln!("automate proxy: [unfocus-release] keycode={keycode} failed: {e}");
+                eprintln!("automate proxy: [unfocus-release] keycode={keycode} target={target} failed: {e}");
             }
         } else if super::proxy_debug_enabled() {
-            eprintln!("automate proxy: [unfocus-release] keycode={keycode} released");
+            eprintln!("automate proxy: [unfocus-release] keycode={keycode} target={target} released");
         }
     }
 }
@@ -309,6 +330,16 @@ pub fn keycode_for_key(name: &str) -> Option<u32> {
         "tab" => Some(15),
         "enter" | "return" => Some(28),
         "space" => Some(57),
+        // 修饰键（主人裁定 2026-12-15：Alt stuck 排查需要直接发送 Alt 键）。
+        "alt" | "alt_l" | "alt_left" => Some(56),   // KEY_LEFTALT
+        "alt_r" | "alt_right" => Some(100),          // KEY_RIGHTALT
+        "altgr" | "alt_gr" => Some(108),             // KEY_RIGHTALT（ISO 布局）
+        "shift" | "shift_l" | "shift_left" => Some(42),  // KEY_LEFTSHIFT
+        "shift_r" | "shift_right" => Some(54),            // KEY_RIGHTSHIFT
+        "ctrl" | "ctrl_l" | "ctrl_left" => Some(29),     // KEY_LEFTCTRL
+        "ctrl_r" | "ctrl_right" => Some(97),              // KEY_RIGHTCTRL
+        "super" | "meta" | "super_l" | "super_left" => Some(125),  // KEY_LEFTMETA
+        "super_r" | "meta_r" | "super_right" | "meta_right" => Some(126), // KEY_RIGHTMETA
         "up" => Some(103),
         "down" => Some(108),
         "left" => Some(105),
@@ -415,8 +446,11 @@ fn execute_step(conn: &mut Conn, step: InjectStep) -> Result<(), String> {
             }
         }
         InjectStep::Motion { x, y } => {
+            // 鼠标注入目标：优先 last_pointer_object（最近活动的鼠标 object），
+            // 回退 pointer_obj（主人裁定 2026-12-15）。
             let pointer = conn
-                .pointer_obj
+                .last_pointer_object
+                .or(conn.pointer_obj)
                 .ok_or_else(|| "the app has not created a wl_pointer yet".to_string())?;
             let mut motion = Vec::new();
             motion.push(Argument::Uint(now_ms()));
@@ -426,8 +460,10 @@ fn execute_step(conn: &mut Conn, step: InjectStep) -> Result<(), String> {
             send(conn, pointer, PTR_FRAME, Vec::new())
         }
         InjectStep::Button { btn, pressed } => {
+            // 鼠标注入目标：优先 last_pointer_object，回退 pointer_obj。
             let pointer = conn
-                .pointer_obj
+                .last_pointer_object
+                .or(conn.pointer_obj)
                 .ok_or_else(|| "the app has not created a wl_pointer yet".to_string())?;
             let mut ev = Vec::new();
             ev.push(Argument::Uint(next_serial(conn)));
@@ -438,8 +474,10 @@ fn execute_step(conn: &mut Conn, step: InjectStep) -> Result<(), String> {
             send(conn, pointer, PTR_FRAME, Vec::new())
         }
         InjectStep::Frame => {
+            // 鼠标注入目标：优先 last_pointer_object，回退 pointer_obj。
             let pointer = conn
-                .pointer_obj
+                .last_pointer_object
+                .or(conn.pointer_obj)
                 .ok_or_else(|| "the app has not created a wl_pointer yet".to_string())?;
             send(conn, pointer, PTR_FRAME, Vec::new())
         }
@@ -486,8 +524,11 @@ fn execute_step(conn: &mut Conn, step: InjectStep) -> Result<(), String> {
                 }
             }
             ensure_keyboard_focus(conn, surface)?;
+            // 键盘注入目标：优先 last_keyboard_object（最近活动的键盘 object），
+            // 回退 keyboard_obj（主人裁定 2026-12-15）。
             let keyboard = conn
-                .keyboard_obj
+                .last_keyboard_object
+                .or(conn.keyboard_obj)
                 .ok_or_else(|| "the app has not created a wl_keyboard yet".to_string())?;
             let mut args = Vec::new();
             args.push(Argument::Uint(next_serial(conn)));
@@ -497,8 +538,10 @@ fn execute_step(conn: &mut Conn, step: InjectStep) -> Result<(), String> {
             send(conn, keyboard, KBD_KEY, args)
         }
         InjectStep::Modifiers { mods_depressed } => {
+            // 键盘注入目标：优先 last_keyboard_object，回退 keyboard_obj。
             let keyboard = conn
-                .keyboard_obj
+                .last_keyboard_object
+                .or(conn.keyboard_obj)
                 .ok_or_else(|| "the app has not created a wl_keyboard yet".to_string())?;
             conn.mods_depressed = mods_depressed;
             let mut args = Vec::new();

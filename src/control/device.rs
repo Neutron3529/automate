@@ -67,13 +67,20 @@ impl InjectionQueue {
         self.q.lock().unwrap().push_back(inj);
         // 写一个字节唤醒主线程；pipe 满（已有唤醒未消费）时写失败无所谓。
         let b = [1u8];
-        unsafe {
+        // 调试日志（主人 2026-12-15 键盘注入 bug 定位）：检查 write 返回值。
+        let written = unsafe {
             libc::write(
                 self.wake_write,
                 b.as_ptr() as *const _,
                 1,
-            );
+            )
         };
+        if written < 0 {
+            let e = std::io::Error::last_os_error();
+            tracing::warn!("push: write wake_write fd={} FAILED: {e}", self.wake_write);
+        } else {
+            tracing::debug!("push: write wake_write fd={} ok ({written} byte)", self.wake_write);
+        }
     }
 
     /// 排空 pipe 读端（Level 模式下 calloop 会反复唤醒直到不可读）。
@@ -208,6 +215,19 @@ impl AutoDevice {
         std::thread::sleep(self.half_interval);
         self.queue.push(Injection::Key { code, pressed: false });
         std::thread::sleep(self.half_interval);
+    }
+
+    /// 临时 press/release（temp-key-inject feature，主人裁定 2026-12-15）：
+    /// 单独发送 press 或 release 事件（不绑定 press+release 序列，无 sleep），
+    /// 用于 Alt stuck 排查（验证 wine 侧 release 能否清空 Alt 标记）。
+    #[cfg(feature = "temp-key-inject")]
+    pub fn click_key_press(&mut self, code: u32) {
+        self.queue.push(Injection::Key { code, pressed: true });
+    }
+
+    #[cfg(feature = "temp-key-inject")]
+    pub fn click_key_release(&mut self, code: u32) {
+        self.queue.push(Injection::Key { code, pressed: false });
     }
 }
 
