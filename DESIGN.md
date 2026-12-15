@@ -102,7 +102,7 @@ automate/src/
 pub struct SeatConfig {
     /// 私有 WAYLAND_DISPLAY 名（如 "automate-seat"）。缺省动态生成（含 pid/随机后缀避免冲突）。
     pub socket_name: Option<String>,
-    /// socket 所在目录。缺省读 XDG_RUNTIME_DIR；回退 /me/fakehome（consts::FAKEHOME）。
+    /// socket 所在目录。缺省读 XDG_RUNTIME_DIR；回退 <fakehome>（consts::FAKEHOME）。
     pub runtime_dir: Option<PathBuf>,
     /// 上游真实 KWin 的 WAYLAND_DISPLAY。缺省继承当前进程 env（wayland-1）。
     pub upstream_display: Option<String>,
@@ -355,12 +355,12 @@ impl ControlledApp {
 主人裁定：**非必要不硬编码**，动态数据一律运行时获取；以下是**必须硬编码**的语义常量，集中此处方便日改：
 
 ```rust
-/// 沙箱/游戏配置 HOME（替换真实家目录；gaming 同款 --bind /me/fakehome /home/neutron）。
-pub const FAKEHOME: &str = "/me/fakehome";
+/// 沙箱/游戏配置 HOME（替换真实家目录；gaming 同款 --bind <fakehome> <realhome>）。
+pub const FAKEHOME: &str = "<fakehome>";
 /// 真实家目录（动态读 HOME 失败时的兜底；仅 fallback 用）。
-pub const REAL_HOME: &str = "/home/neutron";
+pub const REAL_HOME: &str = "<realhome>";
 /// bridge X server socket 目录（沙箱可见；见 8.8 X socket 发现机制）。
-pub const X11_SOCKET_DIR: &str = "/me/fakehome/automate/x11";
+pub const X11_SOCKET_DIR: &str = "<fakehome>/automate/x11";
 
 /// —— 动态获取（不进 consts）——
 /// 当前用户 HOME：env::var("HOME") 或 getpwuid。
@@ -716,9 +716,9 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 
 **两个方案**：
 - **方案 A（X11 约定路径，最简）**：bridge X server socket 直接放 `/tmp/.X11-unix/X<N>`（Xwayland 默认行为或 `-listenfd` 指定）。沙箱内程序按默认路径即可找到，**无需 symlink**。缺点：`/tmp/.X11-unix` 是系统共享目录（1777），socket 可能与其他 X server 冲突/被清理。
-- **方案 B（fakehome + symlink，主人原意）**：socket 放 `consts::X11_SOCKET_DIR`（`/me/fakehome/automate/x11/X<N>`，0700 可控），再 symlink `/tmp/.X11-unix/X<N>` → fakehome socket。满足「放 fakehome、避开 /tmp 共享目录」，但需管理 symlink 创建/清理。
+- **方案 B（fakehome + symlink，主人原意）**：socket 放 `consts::X11_SOCKET_DIR`（`<fakehome>/automate/x11/X<N>`，0700 可控），再 symlink `/tmp/.X11-unix/X<N>` → fakehome socket。满足「放 fakehome、避开 /tmp 共享目录」，但需管理 symlink 创建/清理。
 
-**两方案都满足「沙箱内程序能找到 socket」**（实测 /tmp/.X11-unix 沙箱内可见）。方案 A 最简，方案 B 更可控。**Phase 4 已落地方案 B**（主人此前裁定 fakehome 可控；agent-3 实现：socket 实体放 X11_SOCKET_DIR + symlink /tmp/.X11-unix/X<N>，kill 清 symlink+lock 幂等，x11_bridge_smoke 验证）。bridge socket 权限 0700 + 目录归 neutron，安全靠 bwrap 隔离收敛。
+**两方案都满足「沙箱内程序能找到 socket」**（实测 /tmp/.X11-unix 沙箱内可见）。方案 A 最简，方案 B 更可控。**Phase 4 已落地方案 B**（主人此前裁定 fakehome 可控；agent-3 实现：socket 实体放 X11_SOCKET_DIR + symlink /tmp/.X11-unix/X<N>，kill 清 symlink+lock 幂等，x11_bridge_smoke 验证）。bridge socket 权限 0700 + 目录归 <user>，安全靠 bwrap 隔离收敛。
 
 ### 8.9 debug 代码 feature gate 隔离（主人指令）
 
@@ -733,7 +733,7 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 | AUTOMATE_LOG_FILE | 日志落盘（Steam 启动场景 stderr 被吞） | 不落盘，日志走 stderr |
 | AUTOMATE_NO_BWRAP | 跳过 bwrap 沙箱直接起目标 | 永远走 bwrap 沙箱 |
 | AUTOMATE_EXIT_GRACE | 目标退出后整组 SIGKILL 前 grace 秒数 | 恒 3 |
-| AUTOMATE_PORT_DIR | 控制平面端口落盘目录覆盖 | 落默认 PORT_FILE_DIR（/me/fakehome/automate） |
+| AUTOMATE_PORT_DIR | 控制平面端口落盘目录覆盖 | 落默认 PORT_FILE_DIR（<fakehome>/automate） |
 | AUTOMATE_PROXY_DEBUG | proxy 转发/注入/桥接调试日志 | 不产生（proxy_debug_enabled 恒 false） |
 | AUTOMATE_BUILD_TIME | 构建时间戳（编译期 env，build.rs 注入） | 启动日志/info.json 打印 "unknown" |
 
@@ -801,7 +801,7 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 **认证调试发现（2026-12-11 续）**：
 - 程序（Xlib）无 cookie 连 relay 时 Xconnect 授权字段全 0（name_len/data_len/auth_name_len/auth_data_len = 0，relay 调试打印确认）；
 - KWin Xwayland 拒绝 relay 带 cookie 的 Xconnect，reason = "Authorization required, but no authorization protocol specified"（上游响应可解析）——relay 授权字段格式未被上游识别，待调试；
-- XAUTHORITY（/run/user/1000/xauth_*）格式**非标准**：常规 Xauthority 解析（family/addr-len/address/display/name-len/name/data-len/data 大端）对不上字段边界（display 字段值异常、条目长度不规则），cookie 值肉眼可从 hex 读出（MIT-MAGIC-COOKIE-1 后 16 字节，重复 4 次）但用它连上游仍被拒；「直接读取 XAUTHORITY 利用相同 Xwayland」路线待格式破解或主人提供 cookie。
+- XAUTHORITY（<runtime>/xauth_*）格式**非标准**：常规 Xauthority 解析（family/addr-len/address/display/name-len/name/data-len/data 大端）对不上字段边界（display 字段值异常、条目长度不规则），cookie 值肉眼可从 hex 读出（MIT-MAGIC-COOKIE-1 后 16 字节，重复 4 次）但用它连上游仍被拒；「直接读取 XAUTHORITY 利用相同 Xwayland」路线待格式破解或主人提供 cookie。
 
 **X 协议解析（主人指令 2026-12-11：解析系统到程序方向为主，程序到系统方向只需要截图）**：
 - `src/bin/x11_proto.rs`：X core 协议头解析器——请求头（opcode+data+length units）/ 响应头（type=0+sequence+length units）/ 事件（总长 32）/ 错误（总长 32）/ GetImage 请求 opcode 73（x11rb-protocol xproto::GET_IMAGE_REQUEST）/ GetImage 响应像素段（头 16 bytes 后）；6 个单元测试全过。
@@ -818,7 +818,7 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 
 **Wayland 原生 gears 验证**：
 - `es2gears_wayland` **直连 KWin（wayland-1）渲染成功**（截图三齿轮窗口显示，EGL/wgpu 软件路径可用，无需 /dev/dri）✅
-- 经 automate 包装（bwrap 沙箱 + proxy seat）**失败**：`EGLUT: failed to initialize native display` + ConnectionClosed。根因假设 = DSH 沙箱嵌套限制：automate launcher 的 bwrap `--dev-bind / /` 不递归绑定 /me/test（DSH 沙箱的独立 mount）→ bwrap 里 proxy socket（/me/test/xdg-runtime/automate-seat-*）不可达 → EGL 初始化失败。**主人环境（/me/test 是普通目录，bwrap 可达）需重测验证 automate Wayland 路对真实 Wayland 程序的支持**。
+- 经 automate 包装（bwrap 沙箱 + proxy seat）**失败**：`EGLUT: failed to initialize native display` + ConnectionClosed。根因假设 = DSH 沙箱嵌套限制：automate launcher 的 bwrap `--dev-bind / /` 不递归绑定 <test>（DSH 沙箱的独立 mount）→ bwrap 里 proxy socket（<test>/xdg-runtime/automate-seat-*）不可达 → EGL 初始化失败。**主人环境（<test> 是普通目录，bwrap 可达）需重测验证 automate Wayland 路对真实 Wayland 程序的支持**。
 - 同环境限制下 seat_smoke（test-client 经 automate）也失败（ConnectionClosed/NoCompositor），无法在沙箱内区分「bwrap 嵌套限制」vs「proxy 转发 bug」。
 
 **PROTON_ENABLE_WAYLAND=1 调查方向**（主人怀疑 automate Wayland 路支持有问题）：
@@ -883,7 +883,7 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 
 **已完成（2026-12-11 全部落地）**：build.rs 生成器（177 接口 + wl_registry.bind wire 修正）/ interface.rs / wire.rs / object.rs / bookkeeping.rs / conn.rs（核心转发 + sync 拦截 + AppConn）/ input.rs 迁移 / interfaces.rs 去 wayland / probe.rs 自写迁移 / capture.rs 适配 / mod.rs 接入。**编译零错误零警告 + cargo test 27 个全过（lib 21 + x11_relay 6）**。
 
-**es2gears 验收通过（2026-12-11）**：经新 proxy 5 轮稳定（EGLUT 错误=0 / Broken pipe=0 / 转发消息数恒定 424 / 截图三齿轮 + libdecor 装饰正常）。sync 拦截实锤生效：`wl_callback.done` 带真实 serial（如 435821）而非旧实现的假 `done(0)`。验收环境：DSH 沙箱 /run/user/1000 只读 + 无 /dev/dri，用可写 XDG_RUNTIME_DIR（/me/test/.dri_round_*）+ symlink wayland-1 跑通（es2gears 软件渲染可行）；主人环境可直接 `bash /me/test/repro_wayland.sh` 复验。
+**es2gears 验收通过（2026-12-11）**：经新 proxy 5 轮稳定（EGLUT 错误=0 / Broken pipe=0 / 转发消息数恒定 424 / 截图三齿轮 + libdecor 装饰正常）。sync 拦截实锤生效：`wl_callback.done` 带真实 serial（如 435821）而非旧实现的假 `done(0)`。验收环境：DSH 沙箱 <runtime> 只读 + 无 /dev/dri，用可写 XDG_RUNTIME_DIR（<test>/.dri_round_*）+ symlink wayland-1 跑通（es2gears 软件渲染可行）；主人环境可直接 `bash <test>/repro_wayland.sh` 复验。
 
 **验收期修复（es2gears 跑通过程中新发现并修复的 9 个坑，详见 PITFALLS.md「自写 wayland 重写」）**：
 1. **Mutex 重入死锁**：run_forward_loop 的 pollfds 数组字面量里两次 `conn.lock().unwrap()`，MutexGuard 临时值生命周期延长到整个数组表达式结束 → 第二次 lock 同线程重入死锁（转发线程卡 futex，es2gears 收不到任何响应）。修复：一次 lock 取出双 fd 再构造数组。
@@ -901,11 +901,11 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 **聚焦/节流卡点（2026-12-11 主人裁定记 TODO，优先级 rec-gui 之后、x11 之前）**：delete_id/短写修复后 es2gears 动画流畅仍不稳定（消息数 424=卡住 / 2万+=流畅）。**根因链**：es2gears 动画依赖 frame callback → KWin 对未聚焦窗口节流 frame callback → **KWin 直连时稳定激活 es2gears 窗口（keyboard.enter 启动后 0.42 秒到达，5 次全中），经 proxy 时不稳定激活**（有时 0.21 秒到达、有时 5 秒都不到）→ 未聚焦 → 节流 → 动画卡住。主人实验：ctrl+enter（输入活动）动画恢复，停止输入又卡。**已排除**：xdg 流程完整（configure/ack_configure/set_window_geometry/commit 都正常转发）、input_gate 默认打开。**待解**：KWin 为什么经 proxy 不稳定激活窗口（focus stealing prevention / 窗口映射时序 / client pid 识别都解释不通）。**候选方案**：A. plasma 协议 `org_kde_plasma_window.set_state(active)` 主动激活（改透明语义，get_window deprecated）；B. 深挖 KWin 根源；C. 调整验收标准。详见 TODO.md 条目 2.5。
 
 **验证方法**：
-- `bash /me/test/repro_wayland.sh`（5 轮 es2gears 经 proxy_seat_smoke + 截图；成功=无 EGLUT 错误+截图三齿轮）。注意：DSH 沙箱 /run/user/1000 只读时脚本建不了 seat socket，需可写 XDG_RUNTIME_DIR + symlink wayland-1（本次验收即此法，5 轮全过）。
+- `bash <test>/repro_wayland.sh`（5 轮 es2gears 经 proxy_seat_smoke + 截图；成功=无 EGLUT 错误+截图三齿轮）。注意：DSH 沙箱 <runtime> 只读时脚本建不了 seat socket，需可写 XDG_RUNTIME_DIR + symlink wayland-1（本次验收即此法，5 轮全过）。
 - es2gears `WAYLAND_DEBUG=1` 对比直连 vs 经 proxy 的事件流（看 done serial 真/假）。
 - `cargo test`（wire/object/interface/probe/input 单元测试 + record_smoke）。
-- `CARGO_HOME=/me/test/.cargo-home`（/me/fakehome/.cargo 只读，已复制缓存）。
-- 环境：KWin 6.8.3（WAYLAND_DISPLAY=wayland-1）+ /dev/dri 可用 + XDG_RUNTIME_DIR=/run/user/1000 可写 + libdecor 0.2.5（xdg-shell v7）。
+- `CARGO_HOME=<test>/.cargo-home`（<fakehome>/.cargo 只读，已复制缓存）。
+- 环境：KWin 6.8.3（WAYLAND_DISPLAY=wayland-1）+ /dev/dri 可用 + XDG_RUNTIME_DIR=<runtime> 可写 + libdecor 0.2.5（xdg-shell v7）。
 
 ---
 
@@ -950,7 +950,7 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 
 **主人裁定方案**：
 - **分辨率自动连接规则**：on_new_connection 回调（每开新 fd）spawn 延迟 5 秒线程，比较新连接分辨率（area）与当前绑定连接，大于则更新绑定到分辨率最大的连接。**不轮询**（capture 命令兜底）。失效条件：capture_select 手工选定 / 注入成功（连接活着 = 绑定有效）后置 `auto_rule_disabled`，自动规则跳过。
-- **capture 命令**（新增，多连接）：`capture_10 [path]` 截分辨率最大的 10 个连接；`capture_all [path]` 截全部；`capture_select <pid>.<fd>` 手工选定绑定 + 清理运行文件夹 `$pid.*.png` + `$pid.*.err` + 失效标志。截图保存 `$pid.$fd.png`（pid = SO_PEERCRED 真身，fd = app_fd）到运行文件夹（缺省 /me/fakehome/automate/）。
+- **capture 命令**（新增，多连接）：`capture_10 [path]` 截分辨率最大的 10 个连接；`capture_all [path]` 截全部；`capture_select <pid>.<fd>` 手工选定绑定 + 清理运行文件夹 `$pid.*.png` + `$pid.*.err` + 失效标志。截图保存 `$pid.$fd.png`（pid = SO_PEERCRED 真身，fd = app_fd）到运行文件夹（缺省 <fakehome>/automate/）。
 - **pooling 压缩**（average pooling）：截图分辨率大于屏幕分辨率（ProbeInfo phys_width/phys_height，probe.rs 探测）时，m*n 像素块平均（m/n = 各方向 ceil(截图/屏幕)，向上取整；不是 sample pooling——会失真）。无法 pooling（块大小 <= 1，截图 <= 屏幕）写 `$pid.$fd.err`（记录截图分辨率）不生成 png；probe 不可用（screen_size = None）跳过 pooling 判断直接保存原图。
 - **PNG 编码**：引入 png crate（0.18，最小依赖，RGB 行主序编码）。
 - **bind_app_conn 改造**：移除黑名单（AUXILIARY_APP_IDS / is_auxiliary_app_id / select_primary_app），初始绑定 `after.first()`（xdg_app_id 记录保留作元信息），分辨率自动规则后续更新绑定。

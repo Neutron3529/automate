@@ -40,7 +40,7 @@
 - **CStr vs CString**：`as_bytes_with_nul` 是 CString 的方法，CStr 没有；要含 NUL 字节用 `CString::as_bytes_with_nul()` 或 `CStr::to_bytes_with_nul()`。wayland string 解析：`CStr::from_bytes_with_nul(data)` 后 `.to_owned()` 转 CString。
 - **wayland wire format fd 语义**：fd 参数**不占 wire 字节**、length 字段不含 fd，fd 纯经 SCM_RIGHTS 控制消息按参数顺序传递（参考 wayland-backend rs/wire.rs 验证 + 单测）。recvmsg/sendmsg 用 `libc::{cmsghdr, iovec, msghdr, recvmsg, sendmsg, SCM_RIGHTS, SOL_SOCKET}`——**libc 没有 `control` 模块**（别写 `use libc::control`）。
 - **parse_message 返回借用要显式生命周期**：`fn parse_message<'a>(raw: &'a [u8], ...) -> Result<(Message, &'a [u8]), _>`，否则 E0106 missing lifetime。
-- **apply_patch 路径相对 session 工作目录**：工作目录 /me/test 时，automate 内文件路径写 `automate/Cargo.toml`（直接写 `/me/test/automate/...` 或 `Cargo.toml` 会解析错/找不到）。
+- **apply_patch 路径相对 session 工作目录**：工作目录 <test> 时，automate 内文件路径写 `automate/Cargo.toml`（直接写 `<automate>/...` 或 `Cargo.toml` 会解析错/找不到）。
 - **宿主复现稳定**：es2gears 经 proxy seat 5 轮全段错误（SIGSEGV）；proxy 转发消息数恒定（136）= 确定性崩溃非 flake。
 
 ### 验收期新坑（2026-12-11 es2gears 跑通过程，全部已修）
@@ -57,9 +57,35 @@
 - **sendmsg 短写丢消息体（strace 实锤）**：`send_with_fds` 只检查 `n < 0` 没处理短写——非阻塞 socket + 对端不读时 sendmsg 可能只发部分字节。es2gears 收到 8 字节的 wl_callback.done **头**（serial body 丢失）→ libwayland 静默丢弃 → frame done 丢失 → 渲染卡住。**排查法**：strace es2gears 的 recvmsg，看读到的消息 length 字段和实际字节数是否吻合（wl_callback.done 应 12 字节，读到 8 字节 = 短写）。**修复**：循环重发剩余字节；SCM_RIGHTS 的 fd 控制消息只在第一次 sendmsg 发送（fd 不可重复送达）。
 - **delete_id(0) 不被 libwayland 接受**：libwayland 没有「全局 delete_id」语义，转发 delete_id(object_id=0) 会报 `received delete_id for unknown id (0)`。proxy 在 done 后 unlink_server 清了映射，KWin 随后自删 callback 发 delete_id → to_server=0 → 必须跳过（error 的 object_id=0 是合法全局错误，保留转发）。
 - **es2gears 动画依赖窗口聚焦（KWin 节流未聚焦窗口的 frame callback）**：es2gears 经 proxy 动画流畅不稳定（消息数 424=卡住 / 2万+=流畅）。KWin 直连时稳定激活 es2gears 窗口（keyboard.enter 0.42 秒到达），经 proxy 时不稳定激活 → 未聚焦 → KWin 节流 frame callback → 动画卡住。输入活动（ctrl+enter）能短暂恢复。**排查法**：对比直连 vs 经 proxy 的 `wl_keyboard.enter` 到达率 + 消息规模；strace es2gears 看 frame done 是否到达。KWin 为什么经 proxy 不稳定激活窗口待解（见 TODO.md 2.5）。
-- **bash `export X=... && cmd &` 的 & 陷阱**：`&` 会把整个 `export && cmd` 链拆进后台子 shell，前台后续命令**不继承 export 的 env**。验证脚本里 es2gears 没继承 XDG_RUNTIME_DIR → 用 /run/user/1000 拼 socket 路径 ENOENT。export 要独立成行（或用 env 前缀显式传参）。
-- **DSH 沙箱 /tmp 不跨 bash 调用持久**：每次 bash 调用是全新环境，/tmp 下建的目录/文件下次调用就没了。跨步骤的临时产物放工作区（/me/test/...）；验证用的可写 XDG_RUNTIME_DIR 也放工作区（/me/test/.dri_round_*）。
-- **es2gears 验收环境**：DSH 沙箱 /run/user/1000 只读 + 无 /dev/dri；es2gears 软件渲染可行（无 EGLUT 错误），proxy seat socket 建在可写目录 + symlink /run/user/1000/wayland-1 当 upstream 即可跑通全链路。
+- **bash `export X=... && cmd &` 的 & 陷阱**：`&` 会把整个 `export && cmd` 链拆进后台子 shell，前台后续命令**不继承 export 的 env**。验证脚本里 es2gears 没继承 XDG_RUNTIME_DIR → 用 <runtime> 拼 socket 路径 ENOENT。export 要独立成行（或用 env 前缀显式传参）。
+- **DSH 沙箱 /tmp 不跨 bash 调用持久**：每次 bash 调用是全新环境，/tmp 下建的目录/文件下次调用就没了。跨步骤的临时产物放工作区（<test>/...）；验证用的可写 XDG_RUNTIME_DIR 也放工作区（<test>/.dri_round_*）。
+- **es2gears 验收环境**：DSH 沙箱 <runtime> 只读 + 无 /dev/dri；es2gears 软件渲染可行（无 EGLUT 错误），proxy seat socket 建在可写目录 + symlink <runtime>/wayland-1 当 upstream 即可跑通全链路。
 - **clicker DSL 命令入队不执行 + 短连接 Session drop（rec-gui 发命令游戏没反应）**：clicker DSL 的 click/key/type 等命令只 push 入队 `Session.main`，要发 `c`/`C` 才 execute 执行（clicker 循环脚本语义）。rec-gui 是短连接模式（每条命令独立 TCP 连接），而 automate 的 Session 是 handle_client 的局部变量（每连接新建）→ 命令入队后连接一关 Session 就 drop、命令入队即丢；就算再发 `c` 也是新连接的空队列。**修复**：`push_and_run`（push + 立即执行单条），动作命令改用；c/C 保留循环语义。GUI 单条交互语义下命令必须立即生效，不能依赖「入队 + 触发执行」两段式。
 - **server 事件 new_id 必须透传不能替换（es2gears EGLUT 失败根因，对比 wl-proxy）**：KWin 分配的 server 侧 new_id 全在高位（>= `0xff000000`，wl-proxy 的 `MIN_SERVER_ID`），client（es2gears/libwayland）自己分配的 client id 从 1 递增在低位——两个 id 空间天然分离。proxy 转发 KWin 事件的 new_id（dmabuf created 的 wl_buffer 等）时**直接透传**（恒等映射 `link(id, id)`），**不能 `alloc_server_id` 替换成自己分配的 id**。替换成「中间值」（如 `0x80000000`）会让 client 的 libwayland 语义混乱（既非 client 低位、也非 server 高位），mesa 的 dmabuf buffer 状态机错乱 → `eglCreateWindowSurface` 收到 created 事件仍判 EGLUT 失败。**排查法**：strace client 的 recvmsg 看是否收到事件但处理失败（收到 created 仍写 EGLUT 错误 = 内容/语义问题不是事件丢失）；对比 wl-proxy 的 id 分配（`MIN_SERVER_ID` 分离 client/server 空间，KWin 事件 new_id 直接透传）。**教训：proxy 是透明转发器，server 分配的 new_id 原样透传，别替 client「重新分配」——client 的 id 语义由 client 的 libwayland 解释，替换会破坏它的状态机**。
 - **clicker execute 循环语义卡死 handle_client**：clicker 的 execute 是循环（表跑完从头再来，直到 CapsLock 变化 / stop），且 `click_key` 内有 `sleep(half_interval)`。用户发 `C` 执行非空队列时 execute 无限循环 → handle_client 卡在 execute（for line 循环阻塞），**读不了后续 stop 命令** → 死循环停不下来（除非 CapsLock）。线程表现为 S 状态 + CPU 0.0%（大部分时间在 sleep）。需给 execute 加最大次数/超时，或 handle_client 并发读 stop。
+
+## 2026-12-15 会话踩坑（wayland-proxy 分支，键盘注入 + capture + control plane 重构）
+
+### 键盘注入 / 修饰键
+
+- **KWin 拦截 alt+tab 的 Tab key 事件**：unfocus release 修复不能发 Tab release。KWin 窗口切换器拦截 Tab key 事件，app 侧 Tab 无 press（只发 AltLeft press，keycode=56），发 Tab release 会造成按键状态不平衡（bevy client 实测：Tab 0 press + N release）。只 release Alt 左（56）/ 右（100）即可。
+- **rec-core KEYCODE_TO_KEY 表不含修饰键**：keycode 29/42/54/56/97/100/125/126（ctrl/shift/alt/super 等修饰键）在 modifier_bit 单独处理，不在 KEYCODE_TO_KEY 表 → keycode_to_key(56) 返回 "keycode:56" fallback → press/release 命令的 expand FAILED bug（key="keycode:56"）。修复：keycode_for_key 加修饰键名映射（alt=56 / alt_r=100 / altgr=108 / shift=42 / shift_r=54 / ctrl=29 / ctrl_r=97 / super=125 / super_r=126）。
+- **多 app 连接 keyboard_obj 绑错（PvZ 按键注入 regression 根因）**：wine/Proton 启动建立多条 wayland 连接（zenity 启动对话框 + 游戏主连接），automate 的 auto-rule rebinding 到游戏连接时，keyboard_obj/pointer_obj 可能绑到 zenity 的 wl_keyboard/wl_pointer 而非游戏的 → 注入按键到达不了游戏。**修复**（主人方案）：代理转发 KWin 的键盘/鼠标事件时分别记录最近活动 object（last_keyboard_object / last_pointer_object），注入往最近活动的 object 发（而不是固定的 keyboard_obj/pointer_obj）。
+- **wine Alt 键 stuck（VK_MENU 持续翻译）**：unfocus 时 Alt release 事件丢失，wine 内部 VK_MENU 标记持续翻译（NtUserTranslateMessage Translating VK_MENU 1098 次还在增长）。修复：unfocus 被过滤时发送 Alt 左/右的 release 事件清除 stuck 状态（release_unfocus_modifiers）。
+
+### capture / 截图
+
+- **bevy 不发 set_app_id（capture 自动锁定失败根因）**：bevy_winit 0.20.1 只在 window.name（bevy 0.20 的 Option 字段）为 Some 时才经 winit 0.30.13 发 set_app_id；bevy-input-client 源码只设置 title、没设置 name → conn.xdg_app_id = None → capture_frame_locked 的 xdg_app_id.and_then(...) 直接短路 → 锁定失败。**实测 bevy 只发 xdg_toplevel op=2（set_title）+ op=7/8（set_max/min_size），没有 op=3（set_app_id）**。**修复**：conn.rs 加 window_title 旁路记录（set_title opcode 2），capture_frame_locked 锁定输入 = xdg_app_id.or(window_title)（xdg_app_id 优先，缺失时 window_title 兜底做 caption 匹配）。
+- **KRunner uuid 带 0_ 前缀（CaptureWindow 报 InvalidWindow）**：KRunner Match 返回的窗口 UUID 格式是 0_{uuid}（KRunner 内部 ID），但 KWin ScreenShot2 CaptureWindow 需要不带前缀的格式（实测 0_{...} 报 InvalidWindow，{...} 或裸 uuid 成功）。**修复**：screenshot_dbus::capture_window 入口统一 strip_prefix("0_")（capture / capture_select 两条路径都受益）；window_tracker 记录保持 KRunner 原始格式（cleanup 逻辑不受影响）。
+- **KRunner WM_CLASS 和 xdg_app_id 不匹配**：window_tracker 的 app_id 来自 KRunner Match 的 WM_CLASS（bevy = "wayland"），capture 自动锁定用 xdg_app_id（bevy = "bevy-input-client"），两者不匹配 → capture 锁定失败。**修复**：caption 匹配（bevy caption = set_title 值 "bevy-input-client"，KRunner 的 caption 字段同款值）+ window_title 兜底。
+- **loc 只在 move_abs 注入时更新（l 命令恒为 (0,0)）**：AutoDevice 的 loc 只在 move_abs 注入 Motion 时更新，真实移动鼠标不更新 → loc 恒为初始 (0,0)。**修复**：新增 LocTrackerTap（TapSink 实现），proxy 转发 KWin 的 wl_pointer.motion 时回调 on_input，更新 loc 为真实指针位置（surface-local）。注意：bevy 失焦时 KWin 不转发 motion（环境限制），需窗口聚焦时才有真实指针更新。
+- **parse_color 六位颜色 alpha=0（准星不可见）**：之前 parse_color 没处理六位/八位区别，六位颜色（FF0000）→ from_str_radix 返回 0xFF0000（没有 alpha 位）→ draw_crosshair 的 alpha = color & 0xFF = 0（完全透明）→ 准星不可见。**修复**（主人裁定）：六位颜色（RRGGBB）解析成 RGB，alpha 默认为 0x80（RRGGBB80）；八位颜色（RRGGBBAA）使用 RGBA（低 8 位 alpha）。
+- **ppm 格式截图尺寸过大**：capture 之前用 ppm 格式（P6 二进制），可能导致图形尺寸过大。**修复**：改用 png 格式（capture::save_png，png crate 0.18）。
+
+### control plane / clicker DSL
+
+- **clicker DSL 的分号黏在 token 上（run_command 解析）**：run_line 用 split_whitespace 分词，分号会黏在前一个 token 上（比如 "k 3;" 分词成 ["k", "3;"]）。**修复**：run_command 用 rest.join(" ") 还原完整 dsl 再按分号切分（split(';') + trim + 过滤空行）。
+- **TCP 行协议的换行限制（run 命令用文件传指令）**：TCP 行协议逐行处理（reader.lines()），多行 clicker dsl 无法一次送。**修复**（主人裁定）：run 命令用文件传指令（run <文件路径>，文件以 \n 隔开各指令，# 开头行为注释，trim 每行）——确保传输正确，不出现换行，方便 debug。
+- **execute 循环 + label/goto 跳转的循环模拟**：execute 循环用 states.curr 作循环变量，goto 跳转 states.curr = label 下标，下一轮循环条件仍满足 → 继续执行 → 循环效果成立（不需要主动循环，goto 跳转模拟循环）。无限循环用 Timer 模拟：label start 31536000s（1 年）+ 末行 goto start。
+- **指令结束清空 Vec<Command>（防污染）**：主人裁定「拿到新指令时丢弃全部旧指令，防止新旧指令重合污染执行」。实现：run/run_command 命令先 stop 清除旧命令（device.stop + worker.request_stop + 清空 main），execute 执行完（正常完成 + stop/play_stop 中断）统一清空 main + 重置 curr/labels。
+- **删除 clicker C/c/pop 命令 + run/run_command 替代**：主人裁定删除 clicker 的 C/c/pop 命令，改成 run（文件）+ run_command（短指令，分号分隔）。抽取 parse_line_to_command（从 run_line 抽取 parse 逻辑，run_line / run_file / run_command_cmd 三处复用）。push_and_run 删除改 run_cmd（直接执行单条，不 push；TCP 逐行协议每条命令独立）。

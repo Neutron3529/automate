@@ -1,7 +1,7 @@
 # TEST — automate 按键注入验收流程
 
 > lead（猫娘）喵 🐾 2026-12-15 整理。防止后续忘记验收顺序与流程。
-> 验收结果参考 [acceptance-report.md](/me/test/acceptance-report.md)；踩坑记录见 [PITFALLS.md](PITFALLS.md)。
+> 验收结果参考 [acceptance-report.md](<test>/acceptance-report.md)；踩坑记录见 [PITFALLS.md](PITFALLS.md)。
 
 ## 验收顺序（主人裁定 2026-12-15，必须按此顺序）
 
@@ -19,17 +19,17 @@
 
 ### 二进制
 
-- `/me/test/bin/bevy-input-client`（bevy 0.20.1，DefaultPlugins + Vulkan，
+- `<test>/bin/bevy-input-client`（bevy 0.20.1，DefaultPlugins + Vulkan，
   ELF 64-bit linux 原生 wayland 客户端）
 
 ### 启动
 
 ```bash
-cd /me/test/automate
+cd <test>/automate
 AUTOMATE_PROXY_DEBUG=1 \
-AUTOMATE_LOG_FILE=/me/test/debug-wayland-bevy.log \
+AUTOMATE_LOG_FILE=<test>/debug-wayland-bevy.log \
 RUST_LOG=info,automate=debug \
-./target/release/automate /me/test/bin/bevy-input-client \
+./target/release/automate <test>/bin/bevy-input-client \
 > /tmp/debug-wayland-bevy-stdout.log 2>&1 &
 ```
 
@@ -93,7 +93,7 @@ bevy client 收到 Alt 左/右 + Tab 的 release 事件：
 
 ### 二进制
 
-- `/me/test/bevy-input-client-win/bevy-input-client-test.exe`
+- `<test>/bevy-input-client-win/bevy-input-client-test.exe`
   （x86_64-pc-windows-gnu 交叉编译，wine/proton 下 Vulkan + RTX 5090 渲染正常）
 
 ### proton 环境（关键！automate 的 env.rs 不设置这些）
@@ -117,16 +117,16 @@ STEAM_COMPAT_CLIENT_INSTALL_PATH=/usr/share/steam        # Steam 安装路径
 ### 启动
 
 ```bash
-cd /me/test/automate
+cd <test>/automate
 mkdir -p /tmp/bevy-compatdata/3590
 AUTOMATE_PROXY_DEBUG=1 \
-AUTOMATE_LOG_FILE=/me/test/debug-proton-bevy.log \
+AUTOMATE_LOG_FILE=<test>/debug-proton-bevy.log \
 RUST_LOG=info,automate=debug \
 STEAM_COMPAT_DATA_PATH=/tmp/bevy-compatdata/3590 \
 STEAM_COMPAT_CLIENT_INSTALL_PATH=/usr/share/steam \
 ./target/release/automate \
   /usr/share/steam/compatibilitytools.d/proton-ge-custom/proton \
-  waitforexitandrun /me/test/bevy-input-client-win/bevy-input-client-test.exe \
+  waitforexitandrun <test>/bevy-input-client-win/bevy-input-client-test.exe \
 > /tmp/debug-proton-bevy-stdout.log 2>&1 &
 ```
 
@@ -181,5 +181,5 @@ Alt/Tab 的 release 事件丢失，wine 认为 Alt/Tab 一直按下，导致后�
 
 ## 验收脚本参考
 
-- `/me/test/verify_host.sh`（key name 已修正为 evdev 风格）
-- 验收报告：`/me/test/acceptance-report.md`
+- `<test>/verify_host.sh`（key name 已修正为 evdev 风格）
+- 验收报告：`<test>/acceptance-report.md`
