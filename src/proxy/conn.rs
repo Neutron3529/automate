@@ -133,6 +133,12 @@ pub struct Conn {
     /// 照常转发给 KWin（KWin 需要该 app_id 做窗口管理，见 forward_app_request
     /// 的记录点）。覆盖式：后设置的**非空**值生效。
     xdg_app_id: Option<String>,
+    /// 该连接 xdg_toplevel.set_title 旁路记录的窗口标题（元信息 + capture
+    /// 自动锁定 caption 匹配输入：bevy 不发 set_app_id（winit 只在
+    /// window.name 设置时才发），用 set_title 值做 caption 匹配；KRunner 的
+    /// caption 字段同款值）。只记录不拦截：set_title 照常转发给 KWin。
+    /// 覆盖式：后设置的**非空**值生效。
+    window_title: Option<String>,
 
     /// 任一侧挂断时置 true，转发线程退出。
     dead: bool,
@@ -294,6 +300,7 @@ pub(crate) fn setup(
         focus_recorder: None,
         policy,
         xdg_app_id: None,
+        window_title: None,
         dead: false,
     }));
 
@@ -672,12 +679,17 @@ fn drain_app_messages(conn: &mut Conn, fdq: &mut VecDeque<OwnedFd>) -> Result<()
     }
 }
 
-/// xdg_toplevel.set_app_id 旁路记录（阶段 A：bind_app_conn 按 app_id 识别主游戏连接）。
+/// xdg_toplevel 窗口元信息旁路记录（set_app_id + set_title，只记录不拦截）。
 ///
-/// set_app_id 是 client → server request（app 设置窗口 app_id 字符串，如
-/// "ProtonFixes" / "PlantsVsZombies"）。wine/Proton 启动会建立多条 wayland 连接
-/// （ProtonFixes 修复工具 + wine server + 游戏主连接），辅助连接的 app_id 是
-/// 辅助工具名（黑名单见 seat.rs 的 AUXILIARY_APP_IDS）。
+/// - set_app_id（opcode 3）→ Conn.xdg_app_id：app 设置的窗口 app_id 字符串
+///   （如 "ProtonFixes" / "PlantsVsZombies"）。wine/Proton 启动会建立多条
+///   wayland 连接（ProtonFixes 修复工具 + wine server + 游戏主连接），辅助
+///   连接的 app_id 是辅助工具名（黑名单见 seat.rs 的 AUXILIARY_APP_IDS）。
+/// - set_title（opcode 2）→ Conn.window_title：窗口标题字符串（如
+///   "bevy-input-client"）。用途（主人裁定 2026-12-15）：bevy 不发
+///   set_app_id（winit 只在 window.name 设置时才发），capture 自动锁定
+///   需要窗口标题做 caption 匹配（bevy caption = set_title 值，KRunner 的
+///   caption 字段同款）。
 ///
 /// 这里在转发**前**旁路记录 app_id 字符串到 `Conn.xdg_app_id` —— **只记录不拦截**，
 /// set_app_id 照常转发给 KWin（KWin 需要该 app_id 做窗口管理）。记录策略：
@@ -686,13 +698,20 @@ fn drain_app_messages(conn: &mut Conn, fdq: &mut VecDeque<OwnedFd>) -> Result<()
 /// xdg_toplevel request opcode（xdg-shell v7，build.rs 按 xml 声明顺序赋值）：
 /// destroy=0 / set_parent=1 / set_title=2 / set_app_id=3。
 fn record_xdg_app_id(conn: &mut Conn, iface: &InterfaceDef, msg: &Message) {
-    if iface.name != "xdg_toplevel" || msg.opcode != 3 {
+    if iface.name != "xdg_toplevel" || (msg.opcode != 2 && msg.opcode != 3) {
         return;
     }
     if let Some(Argument::Str(Some(s))) = msg.args.first() {
-        let id = s.to_string_lossy().into_owned();
-        if !id.is_empty() {
-            conn.xdg_app_id = Some(id);
+        let value = s.to_string_lossy().into_owned();
+        if value.is_empty() {
+            return;
+        }
+        if msg.opcode == 3 {
+            // set_app_id（opcode 3）：app_id 字符串。
+            conn.xdg_app_id = Some(value);
+        } else {
+            // set_title（opcode 2）：窗口标题（capture 自动锁定的 caption 匹配输入）。
+            conn.window_title = Some(value);
         }
     }
 }
@@ -710,8 +729,8 @@ fn forward_app_request(conn: &mut Conn, role: Role, iface: &'static InterfaceDef
         );
     }
 
-    // ---- xdg_toplevel.set_app_id 旁路记录（阶段 A：bind_app_conn 按 app_id
-    // 识别主游戏连接；只记录不拦截，set_app_id 照常转发给 KWin）----
+    // ---- xdg_toplevel 窗口元信息旁路记录（set_app_id + set_title；只记录
+    // 不拦截，照常转发给 KWin；set_title 供 capture 自动锁定 caption 匹配）----
     record_xdg_app_id(conn, iface, &msg);
 
     // ---- wl_display 特殊请求 ----
@@ -1751,6 +1770,12 @@ impl AppConn {
     pub fn xdg_app_id(&self) -> Option<String> {
         self.inner.lock().unwrap().xdg_app_id.clone()
     }
+    /// 该连接 xdg_toplevel.set_title 旁路记录的窗口标题（None = 未记录/未设置）。
+    /// capture 自动锁定用（主人裁定 2026-12-15）：xdg_app_id 缺失（bevy 不发
+    /// set_app_id）时用窗口标题做 caption 匹配（KRunner 的 caption 字段同款值）。
+    pub fn window_title(&self) -> Option<String> {
+        self.inner.lock().unwrap().window_title.clone()
+    }
     /// 对端真实 pid（SO_PEERCRED）。
     pub fn pid(&self) -> u32 {
         self.pid
@@ -1985,6 +2010,7 @@ pub(crate) fn test_conn() -> Conn {
         focus_recorder: None,
         policy: super::interfaces::InterfacePolicy::default_policy(),
         xdg_app_id: None,
+        window_title: None,
         dead: false,
     }
 }
@@ -2420,7 +2446,7 @@ mod tests {
 
     /// xdg_toplevel.set_app_id 旁路记录：opcode=3 request 记录 app_id 字符串到
     /// Conn.xdg_app_id；覆盖式（后设置的**非空**值生效）；不拦截转发（调用方
-    /// 照常转发给 KWin）。
+    /// 照常转发给 KWin）。set_app_id 不污染 window_title（两种元信息分开记录）。
     #[test]
     fn record_xdg_app_id_records_app_id() {
         let mut conn = test_conn();
@@ -2433,6 +2459,7 @@ mod tests {
         );
         record_xdg_app_id(&mut conn, toplevel, &msg);
         assert_eq!(conn.xdg_app_id.as_deref(), Some("ProtonFixes"));
+        assert_eq!(conn.window_title, None);
 
         // 覆盖式：后设置的值生效（wine 场景：主连接后续改 app_id）。
         let msg2 = Message::new(
@@ -2444,20 +2471,13 @@ mod tests {
         assert_eq!(conn.xdg_app_id.as_deref(), Some("PlantsVsZombies"));
     }
 
-    /// set_app_id 之外的 request 不记录：set_title（opcode 2）/ 非 xdg_toplevel
-    /// 接口 / 空字符串 / NULL 参数都跳过（防御性；空与 NULL 视为未识别）。
+    /// xdg_app_id 之外的 request 不记录 xdg_app_id：非 xdg_toplevel 接口 /
+    /// 空字符串 / NULL 参数都跳过（防御性；空与 NULL 视为未识别）。
+    /// set_title（opcode 2）记录到 window_title（见 record_xdg_window_title）。
     #[test]
     fn record_xdg_app_id_ignores_other_requests() {
         let mut conn = test_conn();
         let toplevel = interface::by_name("xdg_toplevel").unwrap();
-        // set_title（opcode 2）：不是 set_app_id，不记录。
-        let msg = Message::new(
-            1,
-            2,
-            vec![Argument::Str(Some(std::ffi::CString::new("title").unwrap()))],
-        );
-        record_xdg_app_id(&mut conn, toplevel, &msg);
-        assert_eq!(conn.xdg_app_id, None);
         // 非 xdg_toplevel 接口（wl_surface）不记录。
         let surf = interface::by_name("wl_surface").unwrap();
         let msg2 = Message::new(
@@ -2467,6 +2487,7 @@ mod tests {
         );
         record_xdg_app_id(&mut conn, surf, &msg2);
         assert_eq!(conn.xdg_app_id, None);
+        assert_eq!(conn.window_title, None);
         // 空字符串不记录（无信息量，视为未识别）。
         let msg3 = Message::new(
             1,
@@ -2479,6 +2500,48 @@ mod tests {
         let msg4 = Message::new(1, 3, vec![Argument::Str(None)]);
         record_xdg_app_id(&mut conn, toplevel, &msg4);
         assert_eq!(conn.xdg_app_id, None);
+    }
+
+    /// set_title（opcode 2）旁路记录窗口标题到 Conn.window_title（capture
+    /// 自动锁定的 caption 匹配输入；bevy 不发 set_app_id 时用标题匹配 caption，
+    /// 主人裁定 2026-12-15）。覆盖式（后设置的**非空**值生效）；空字符串 /
+    /// NULL 参数跳过；不污染 xdg_app_id。
+    #[test]
+    fn record_xdg_window_title_records_title() {
+        let mut conn = test_conn();
+        let toplevel = interface::by_name("xdg_toplevel").unwrap();
+        // set_title（opcode 2）：窗口标题字符串。
+        let msg = Message::new(
+            1,
+            2,
+            vec![Argument::Str(Some(std::ffi::CString::new("bevy-input-client").unwrap()))],
+        );
+        record_xdg_app_id(&mut conn, toplevel, &msg);
+        assert_eq!(conn.window_title.as_deref(), Some("bevy-input-client"));
+        assert_eq!(conn.xdg_app_id, None);
+
+        // 覆盖式：后设置的值生效。
+        let msg2 = Message::new(
+            1,
+            2,
+            vec![Argument::Str(Some(std::ffi::CString::new("other-title").unwrap()))],
+        );
+        record_xdg_app_id(&mut conn, toplevel, &msg2);
+        assert_eq!(conn.window_title.as_deref(), Some("other-title"));
+
+        // 空字符串不记录（保留上一个值）。
+        let msg3 = Message::new(
+            1,
+            2,
+            vec![Argument::Str(Some(std::ffi::CString::new("").unwrap()))],
+        );
+        record_xdg_app_id(&mut conn, toplevel, &msg3);
+        assert_eq!(conn.window_title.as_deref(), Some("other-title"));
+
+        // NULL 参数不记录（协议错误防御）。
+        let msg4 = Message::new(1, 2, vec![Argument::Str(None)]);
+        record_xdg_app_id(&mut conn, toplevel, &msg4);
+        assert_eq!(conn.window_title.as_deref(), Some("other-title"));
     }
 
     /// 生成表确认：xdg_toplevel request 顺序 destroy=0 / set_parent=1 /

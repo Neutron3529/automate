@@ -1001,16 +1001,30 @@ fn capture_frame_locked(
                 }
             }
         }
-        // 自动锁定 uuid（主人裁定 2026-12-15）：xdg_app_id → window_tracker
-        // 的 uuids_for_app 查窗口 UUID，对自动锁定的 uuid 用 CaptureWindow
-        // 截图（不必激活窗口）。
+        // 自动锁定 uuid（主人裁定 2026-12-15）：window_tracker 查窗口 UUID，
+        // 对自动锁定的 uuid 用 CaptureWindow 截图（不必激活窗口）。
+        // 锁定输入 = xdg_app_id 优先，缺失时用 set_title 旁路记录的窗口标题
+        // 兜底（bevy 不发 set_app_id——winit 只在 window.name 设置时才发；
+        // bevy caption = set_title 值 "bevy-input-client"，KRunner 的 caption
+        // 字段同款，caption 匹配输入）。
+        // 两级匹配（主人裁定 2026-12-15：bevy caption == xdg_app_id 场景）：
+        // ① 先按 app_id 查（xdg_app_id == WM_CLASS 的情况）；② 查不到再按
+        // caption 匹配（bevy：WM_CLASS = "wayland" 与 xdg_app_id 不匹配，
+        // caption 相同）。
         #[cfg(feature = "kwin")]
         let locked_uuid = {
             let xdg_app_id = device.app.conn().xdg_app_id();
+            let window_title = device.app.conn().window_title();
             let windows = device.windows.clone();
-            xdg_app_id.and_then(|id| {
+            let id = xdg_app_id.or(window_title);
+            id.and_then(|id| {
                 let tracker = windows.lock().unwrap();
-                tracker.uuids_for_app(&id).into_iter().next()
+                let uuids = tracker.uuids_for_app(&id);
+                if !uuids.is_empty() {
+                    return uuids.into_iter().next();
+                }
+                // app_id 查不到（xdg_app_id 与 WM_CLASS 不匹配），用 caption 匹配。
+                tracker.uuids_for_caption(&id).into_iter().next()
             })
         };
         // 有锁定 uuid → capture_window(uuid) 截图；无 uuid → 报错提示。

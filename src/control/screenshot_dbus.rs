@@ -79,8 +79,13 @@ pub(crate) fn capture_active_window() -> Result<(Vec<u8>, u32, u32), String> {
 /// 返回 (RGB 像素, width, height)。同步阻塞：调用方负责放到自动化子线程。
 /// name 参数：KWin 窗口标识（UUID 或名字，具体格式待确认）。
 /// 备用接口（日后再用；es2gears 窗口 UUID 每次变，获取方式待解）。
-#[allow(dead_code)]
+///
+/// UUID 格式：KRunner 窗口 UUID 带 `0_` 前缀（KRunner 内部 ID 格式），KWin
+/// ScreenShot2 CaptureWindow 需要不带前缀的窗口 UUID（实测 0_{...} 报
+/// InvalidWindow，{...} 成功）；统一在这里去掉前缀（capture / capture_select
+/// 两条路径都受益；window_tracker 记录保持 KRunner 原始格式不变）。
 pub(crate) fn capture_window(name: &str) -> Result<(Vec<u8>, u32, u32), String> {
+    let name = name.strip_prefix("0_").unwrap_or(name);
     let frame = capture_with_window(name).map_err(|e| e.to_string())?;
     Ok((bgra_to_rgb(&frame), frame.width, frame.height))
 }

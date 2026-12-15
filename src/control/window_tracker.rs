@@ -27,13 +27,17 @@ const KWIN_SERVICE: &str = "org.kde.KWin";
 const WINDOWS_RUNNER_PATH: &str = "/WindowsRunner";
 const KRUNNER1_IFACE: &str = "org.kde.krunner1";
 
-/// 窗口记录：app_id + 窗口 UUID + 创建时间戳（Unix 秒）。
+/// 窗口记录：app_id + caption + 窗口 UUID + 创建时间戳（Unix 秒）。
 ///
 /// automate 记录每一个打开的窗口（可能不止一个）；确认窗口关闭后删掉记录。
 #[derive(Debug, Clone)]
 pub struct WindowRecord {
     /// proxied app 的 app_id（xdg_toplevel.set_app_id 旁路记录，或 WM_CLASS）。
     pub app_id: String,
+    /// 窗口标题（KRunner Match 返回的 caption，第二个字段）。
+    /// 用途（主人裁定 2026-12-15）：xdg_app_id 与 WM_CLASS 不匹配时按
+    /// caption 匹配锁定窗口（bevy：caption == xdg_app_id）。
+    pub caption: String,
     /// KWin 窗口 UUID（KRunner Match 返回的内部 ID，格式 0_{uuid}）。
     pub window_uuid: String,
     /// 窗口创建时间戳（Unix 秒；AI 策略二：只回报创建时间在代理启动之后的窗口）。
@@ -61,10 +65,11 @@ impl WindowTracker {
         }
     }
 
-    /// 记录一个打开的窗口（app_id + 窗口 UUID）。
-    pub fn record_window(&mut self, app_id: &str, window_uuid: String) {
+    /// 记录一个打开的窗口（app_id + caption + 窗口 UUID）。
+    pub fn record_window(&mut self, app_id: &str, caption: &str, window_uuid: String) {
         let record = WindowRecord {
             app_id: app_id.to_string(),
+            caption: caption.to_string(),
             window_uuid,
             created_unix: now_unix(),
         };
@@ -77,6 +82,22 @@ impl WindowTracker {
             .get(app_id)
             .map(|rs| rs.iter().map(|r| r.window_uuid.clone()).collect())
             .unwrap_or_default()
+    }
+
+    /// 按 caption 查窗口 UUID 列表（caption 匹配，xdg_app_id 不匹配 WM_CLASS 时用）。
+    ///
+    /// 用途（主人裁定 2026-12-15）：capture 自动锁定 uuid 时，xdg_app_id 与
+    /// window_tracker 记录的 WM_CLASS 可能不一致（bevy：xdg_app_id =
+    /// "bevy-input-client" vs WM_CLASS = "wayland"），但 caption（窗口标题）
+    /// 与 xdg_app_id 相同（bevy caption = "bevy-input-client"），按 caption
+    /// 匹配可锁定窗口。遍历所有 app_id 的记录（不限 app_id）。
+    pub fn uuids_for_caption(&self, caption: &str) -> Vec<String> {
+        self.records
+            .values()
+            .flatten()
+            .filter(|r| r.caption == caption)
+            .map(|r| r.window_uuid.clone())
+            .collect()
     }
 
     /// 确认窗口关闭后删掉相关记录（截图时 / 新窗口打开时检查）。
@@ -133,9 +154,9 @@ impl WindowTracker {
             .map(|r| r.window_uuid.clone())
             .collect();
         let mut added = vec![];
-        for (uuid, _caption, app_id) in current {
+        for (uuid, caption, app_id) in current {
             if !recorded.contains(&uuid) {
-                self.record_window(&app_id, uuid.clone());
+                self.record_window(&app_id, &caption, uuid.clone());
                 added.push(uuid);
             }
         }
