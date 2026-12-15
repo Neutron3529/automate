@@ -41,21 +41,26 @@
   未确认（capture 截图错乱看不到画面 + DirectInput 可能不读 wine 转发的消息队列）。
   主人拿按键问题简述去咨询 AI（多 fd 路由 + 注入无响应疑点），**嵌套合成器方向
   重点解决此问题**。
-- [ ] **删除 Clicker 命令（C 命令）的相关操作**（主人裁定 2026-12-15）：当前 C
-  命令（CLICKER）触发 execute 循环执行指令表，主人裁定 Clicker 命令应当删除，
-  要直接执行每一个发过去的命令（push_and_run 的 execute 语义）。**先写 TODO
-  记录，等修完键盘注入 BUG 再删**（避免同时改两处引入新问题）。删除范围：
-  - 命令分发的 `"C" | "CLICKER" | "clicker"` 分支（mod.rs:489）
-  - execute 循环（mod.rs:522，C/c 命令触发的指令表执行）
-  - Command 枚举的指令表相关（main: Vec<Command> / States.curr / labels）
-  - 文档注释的 clicker DSL 指令集说明
-- [ ] **键盘注入没执行 BUG**（主人 2026-12-15 发现）：k 命令返回 ok（push_and_run
-  执行了 Command::Key 的 execute），但 injection consumer 线程没处理注入
-  （automate-pvz.log 无 inj-diag / inject_key 日志）。injection consumer 线程
-  State=S（阻塞 wait_wake 的 poll），push 写 wake pipe 后线程没被唤醒。疑点：
-  push 的 write wake_write 返回值没检查（可能 EAGAIN/EBADF 失败），或者
-  wake_read/wake_write 的 pipe fd 问题。**需加调试日志定位**（push 的 write
-  返回值 + injection consumer 的 wake 日志 + take_all 的 items 数量）。
+- [x] **删除 Clicker 命令（C 命令）的相关操作**（主人裁定 2026-12-15，**已完成**）：
+  C/c/pop 命令已删除，execute 循环改造（删除 reset_labels + clicker_flag，指令结束
+  清空 main），新增 run（文件，\n 分隔，# 注释）+ run_command（分号分隔）命令，
+  parse_line_to_command 抽取复用，push_and_run 删除改 run_cmd（直接执行单条）。
+  bevy client 验收 PASS（run / run_command / label/goto 循环 + stop 中断）。
+- [x] **键盘注入没执行 BUG**（主人 2026-12-15 发现，**已修复**）：根因是多 app 连接
+  （zenity + 游戏）场景下 keyboard_obj/pointer_obj 绑错（绑到 zenity 的 wl_keyboard
+  而非游戏的）。修复：last_keyboard_object / last_pointer_object（代理转发键盘/鼠标
+  事件时记录最近活动 object，注入往那里发）。commit 4e2d1c5。
+- [ ] **loc 获取有误（surface 只能获取到 (0,0)）**（主人 2026-12-15 发现）：`l` /
+  `location` 命令返回 loc: (0, 0)，原因不明。**短期目标**：debug loc 获取（可能在
+  转发鼠标事件 wl_pointer.motion 的时候更新 loc）。loc 获取可能关系到回放是否准确。
+- [ ] **capture 带鼠标位置与颜色修改（capture_with_pointing）**（主人 2026-12-15
+  指示）：**短期目标**：新增 capture_with_pointing 命令，参数 x y [color]，color
+  默认 0xFF000080（RGBA，alpha=0x80，支持 0xABCDEF80 或不带 0x 的十六进制）。
+  截图完成后以传参 x,y 为中心画准星，允许模型检查某个点击坐标是否的确是自己希望
+  的坐标。
+- [ ] **png 格式截图（替代 ppm）**（主人 2026-12-15 指示）：**短期目标**：capture /
+  capture_select / capture_with_pointing 改用 png 格式输出（ppm 格式可能导致图形
+  尺寸过大）。
 - [ ] **bevy BEVY_NO_RENDER 模式 init_asset panic**：无渲染模式缺 Shader asset
   初始化（RenderPlugin disable 后），手动 init_asset 时序不对仍 panic。不影响
   验收（验收用默认渲染模式），未深修。

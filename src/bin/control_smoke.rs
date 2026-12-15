@@ -179,7 +179,10 @@ fn main() {
         ("i 200ms", "ok interval"),
         ("l", "loc:"),
         ("label loop 5", "ok label"),
-        ("p 1", "popped"),
+        // pop 已删除（主人裁定 2026-12-15：run/run_command 取代）：run_command
+        // 分号分隔短指令，验证 parse + 分号切分 + 执行链路（响应为 execute 的
+        // 执行结果行 + exec done，无 ok 行）。
+        ("run_command k z; k x", "exec done"),
     ] {
         let resp = client.send(cmd);
         println!("[ok?] {:<16} -> {resp}", cmd);
@@ -374,7 +377,7 @@ impl ControlClient {
 
     /// 发一条指令，读一行响应（ok 行）。
     ///
-    /// 动作命令（click/cr/m/k/t/s）经 push_and_run 返回 **2 行**（ok + 执行
+    /// 动作命令（click/cr/m/k/t/s）经 run_cmd 返回 **2 行**（ok + 执行
     /// 结果，ee46c2c 语义）；长连接下只读 1 行会残留执行结果行，下一条命令
     /// 读到残留串台（实测 cr 100 100 读到上条 click 的 "click 240,160" panic）。
     /// 修复：读 ok 行后带 50ms 读超时续读残留行（TCP 包可能分次到达，超时

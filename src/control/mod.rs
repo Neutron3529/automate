@@ -11,15 +11,17 @@
 //!   l|location                                          回当前指针位置
 //!   label <name> <data> / g|goto <name> <flag>          控制流（Timer/Counter）
 //!                                                       见下「指令重复语义」
-//!   p|pop [n] / c|continue / C|CLICKER|clicker          指令表操作/执行
+//!   run <path> / run_command <dsl>                      文件/短指令执行（主人裁定
+//!                                                       2026-12-15：c/c/pop 已删除）
 //!   rec <arm|mark start|mark end|stop [path]|replay <path> [speed]|export>
 //!                                                       结构化录制（recording.rs）
 //!   play <json>                                         批量指令回放（阶段 2，
 //!                                                       子线程异步执行，见 batch.rs）
 //!   stop                                                停止 clicker 循环 + 批量回放
 //!
-//! 执行模型与 clicker 一致：clicker/continue 触发 execute 循环；CapsLock 变化
-//! 即停止（clicker_flag）；goto 跳指令表下标。
+//! 执行模型：run/run_command 触发 execute 循环；stop/play_stop 中断；
+//! goto 跳指令表下标。clicker_flag（CapsLock）检查已删除（主人裁定
+//! 2026-12-15 方案 A）。
 //!
 //! ## 指令重复语义（主人裁定 2026-12-14）
 //!
@@ -45,7 +47,6 @@
 //!   inject_* 注入事件），避免真人同时动鼠标干扰自动化指令。
 //! - **所有中断统一恢复键盘鼠标**：execute 结束时 `set_input_gate(true)`（正常
 //!   转发真实输入）。所有中断路径都走到这里：
-//!   - CapsLock 变化（clicker_flag，clicker 原设计）
 //!   - 表跑完「执行完成」（curr >= main.len()，默认不重复）
 //!   - stop 中断（device.stop）
 //!   - play_stop 中断（device.play_stop，批量回放全局停止）
@@ -125,7 +126,7 @@ use tracing::{info, warn};
 
 use crate::{
     debug,
-    proxy::{AppConn, KeyCombo, ModMask, focus::FocusFilterPolicy},
+    proxy::{KeyCombo, ModMask, focus::FocusFilterPolicy},
     recording::{self, BatchPlan, LoopCount, Recorder, RecCommand, Recording},
     seat::ControlledApp,
 };
@@ -268,7 +269,7 @@ fn handle_client(
     writeln!(writer, "automate control plane ready")?;
     writeln!(
         writer,
-        "commands: click [x y] | cr [x y] | m [x y] | k <name> | t <text> | s <dur> | i <dur> | l | label <n> <data> | g <n> <flag> | p [n] | c | C | rec arm|mark start|mark end|stop [path]|replay <path> [speed]|export | play <json> | focus on|off [surface]|filter <default|none|all|focus|unfocus>|show | capture [path] | capture_10 [path] | capture_all [path] | capture_select <pid>.<fd> | stop"
+        "commands: click [x y] | cr [x y] | m [x y] | k <name> | press <name> | release <name> | t <text> | s <dur> | i <dur> | l | label <n> <data> | g <n> <flag> | run <path> | run_command <dsl> | rec arm|mark start|mark end|stop [path]|replay <path> [speed]|export | play <json> | focus on|off [surface]|filter <default|none|all|focus|unfocus>|show | capture [path] | capture_select <uuid> [path] | stop"
     )?;
     let stop = Arc::new(AtomicBool::new(false));
     let mut device = AutoDevice::new(queue, loc, recorder, stop, app, worker, play_stop, windows);
@@ -370,7 +371,116 @@ enum LabelVar {
 struct States {
     curr: usize,
     labels: HashMap<String, LabelVar>,
-    clicker_flag: bool,
+}
+
+/// parse 一行 DSL → Command（不含执行，供 run_line / run / run_command 复用）。
+/// 主人裁定 2026-12-15：抽取 parse 函数，run/run_command 复用。
+///
+/// 只管「动作命令 → Command」；i|interval / l|location 这类副作用命令
+/// （不产生 Command，直接执行副作用）不入本函数，保留在 run_line 里。
+fn parse_line_to_command(line: &str, device: &AutoDevice) -> Result<Command, String> {
+    let mut tokens = line.split_whitespace();
+    let head = tokens.next().unwrap_or("");
+    let rest: Vec<&str> = tokens.collect();
+    let xy = || -> Result<(f64, f64), String> {
+        match (rest.first(), rest.get(1)) {
+            (Some(x), Some(y)) => Ok((
+                x.parse::<f64>().map_err(|e| format!("bad coord {x}: {e}"))?,
+                y.parse::<f64>().map_err(|e| format!("bad coord {y}: {e}"))?,
+            )),
+            _ => {
+                let (x, y) = device.loc();
+                Ok((x, y))
+            }
+        }
+    };
+    match head {
+        "" | "click" => {
+            let (x, y) = xy()?;
+            Ok(Command::Click(x, y))
+        }
+        "cr" | "clickright" => {
+            let (x, y) = xy()?;
+            Ok(Command::ClickRight(x, y))
+        }
+        "m" | "move" => {
+            let (x, y) = xy()?;
+            Ok(Command::Move(x, y))
+        }
+        "k" | "key" => match rest.first() {
+            Some(name) => match parse_key(name) {
+                Some(code) => Ok(Command::Key(code)),
+                None => Err(format!("unknown key name: {name}")),
+            },
+            None => Err("key needs <name>".into()),
+        },
+        // 临时 press/release（temp-key-inject feature，主人裁定 2026-12-15）：
+        // 单独发送 press 或 release 事件，用于 Alt stuck 排查。
+        #[cfg(feature = "temp-key-inject")]
+        "press" => match rest.first() {
+            Some(name) => match parse_key(name) {
+                Some(code) => Ok(Command::PressKey(code)),
+                None => Err(format!("unknown key name: {name}")),
+            },
+            None => Err("press needs <name>".into()),
+        },
+        #[cfg(feature = "temp-key-inject")]
+        "release" => match rest.first() {
+            Some(name) => match parse_key(name) {
+                Some(code) => Ok(Command::ReleaseKey(code)),
+                None => Err(format!("unknown key name: {name}")),
+            },
+            None => Err("release needs <name>".into()),
+        },
+        "t" | "type" => {
+            let text = rest.join(" ");
+            let codes: Vec<u32> = text.chars().filter_map(|c| parse_key(&c.to_string())).collect();
+            Ok(Command::Type(codes))
+        }
+        "s" | "sleep" => {
+            let dur =
+                parse_dur(rest.first().copied().unwrap_or(""), Duration::from_millis(device.interval as u64));
+            Ok(Command::Sleep(dur))
+        }
+        "label" => match (rest.first(), rest.get(1)) {
+            (Some(name), Some(data)) => Ok(Command::Label {
+                name: (*name).to_string(),
+                data: LabelData::from_str(data),
+            }),
+            (Some(name), None) => Ok(Command::Label {
+                name: (*name).to_string(),
+                data: LabelData::Counter(0),
+            }),
+            _ => Err("label needs <name> [data]".into()),
+        },
+        "g" | "goto" => match (rest.first(), rest.get(1)) {
+            (Some(name), Some(flag)) => Ok(Command::Goto {
+                name: (*name).to_string(),
+                flag: flag.parse().unwrap_or(false),
+            }),
+            _ => Err("goto needs <name> <flag>".into()),
+        },
+        _ => Err(format!("unknown command: {head}")),
+    }
+}
+
+/// 动作命令的 ok 响应消息（run_line 用；key 类命令 parse 后只剩 code，
+/// 原始键名不保留）。
+fn ok_msg(cmd: &Command) -> String {
+    match cmd {
+        Command::Click(x, y) => format!("ok click {x},{y}"),
+        Command::ClickRight(x, y) => format!("ok clickright {x},{y}"),
+        Command::Move(x, y) => format!("ok move {x},{y}"),
+        Command::Sleep(d) => format!("ok sleep {d:?}"),
+        Command::Key(k) => format!("ok key {k}"),
+        Command::Type(c) => format!("ok type {} chars", c.len()),
+        #[cfg(feature = "temp-key-inject")]
+        Command::PressKey(k) => format!("ok press {k}"),
+        #[cfg(feature = "temp-key-inject")]
+        Command::ReleaseKey(k) => format!("ok release {k}"),
+        Command::Label { name, .. } => format!("ok label {name}"),
+        Command::Goto { name, .. } => format!("ok goto {name}"),
+    }
 }
 
 #[derive(Default)]
@@ -380,92 +490,22 @@ struct Session {
 }
 
 impl Session {
-    /// push 命令到队列 + **立即执行该命令**（GUI 单条交互语义）。
+    /// 解析一行并执行；返回响应行。
     ///
-    /// rec-gui 短连接模式每条命令独立 TCP 连接、Session 每连接新建，命令只
-    /// push 入队不执行的话连接一关 Session 就 drop、命令入队即丢（实测 type
-    /// 命令游戏没反应）。动作命令（click/key/type/sleep 等）push 后立即执行
-    /// 单条；c/C 仍执行整个队列（clicker 循环语义保留）。
-    fn push_and_run(&mut self, device: &mut AutoDevice, cmd: Command, ok: String) -> Vec<String> {
-        self.main.push(cmd);
-        let idx = self.main.len() - 1;
-        let mut out = vec![ok];
-        out.append(&mut self.main[idx].execute(device, &mut self.states));
-        out
-    }
-
-    /// 解析一行并执行；返回响应行。clicker/continue/pop/interval/location
-    /// 的副作用与 clicker 一样发生在 parse 期。
+    /// 动作命令（click/cr/m/k/press/release/t/s/label/goto）统一走
+    /// [parse_line_to_command] 解析（主人裁定 2026-12-15：抽取 parse 函数，
+    /// run/run_command 复用）→ 直接执行单条；i|interval / l|location 是
+    /// 副作用命令（不产生 Command），保留在这里直接执行副作用。
+    ///
+    /// 设计决策（主人裁定「动作指令通过 run 直接运行（抛弃之前的 push 语义）」）：
+    /// run_line 是 TCP 行协议的逐行处理，每条命令独立，动作命令直接执行、不
+    /// push 入 main；main 仅作为 run/run_command 命令组的缓冲（push 一批 ->
+    /// execute 一批 -> 清空）。
     fn run_line(&mut self, device: &mut AutoDevice, line: &str) -> Vec<String> {
         let mut tokens = line.split_whitespace();
         let head = tokens.next().unwrap_or("");
         let rest: Vec<&str> = tokens.collect();
-        let xy = || -> Result<(f64, f64), String> {
-            match (rest.first(), rest.get(1)) {
-                (Some(x), Some(y)) => Ok((
-                    x.parse::<f64>().map_err(|e| format!("bad coord {x}: {e}"))?,
-                    y.parse::<f64>().map_err(|e| format!("bad coord {y}: {e}"))?,
-                )),
-                _ => {
-                    let (x, y) = device.loc();
-                    Ok((x, y))
-                }
-            }
-        };
         match head {
-            "" | "click" => match xy() {
-                Ok((x, y)) => self.push_and_run(device, Command::Click(x, y), format!("ok click {x},{y}")),
-                Err(e) => vec![format!("err {e}")],
-            },
-            "cr" | "clickright" => match xy() {
-                Ok((x, y)) => self.push_and_run(device, Command::ClickRight(x, y), format!("ok clickright {x},{y}")),
-                Err(e) => vec![format!("err {e}")],
-            },
-            "m" | "move" => match xy() {
-                Ok((x, y)) => self.push_and_run(device, Command::Move(x, y), format!("ok move {x},{y}")),
-                Err(e) => vec![format!("err {e}")],
-            },
-            "k" | "key" => match rest.first() {
-                Some(name) => match parse_key(name) {
-                    Some(code) => {
-                        self.push_and_run(device, Command::Key(code), format!("ok key {name} ({code})"))
-                    }
-                    None => vec![format!("err unknown key name: {name}")],
-                },
-                None => vec!["err key needs <name>".into()],
-            },
-            // 临时 press/release（temp-key-inject feature，主人裁定 2026-12-15）：
-            // 单独发送 press 或 release 事件，用于 Alt stuck 排查。
-            #[cfg(feature = "temp-key-inject")]
-            "press" => match rest.first() {
-                Some(name) => match parse_key(name) {
-                    Some(code) => {
-                        self.push_and_run(device, Command::PressKey(code), format!("ok press {name} ({code})"))
-                    }
-                    None => vec![format!("err unknown key name: {name}")],
-                },
-                None => vec!["err press needs <name>".into()],
-            },
-            #[cfg(feature = "temp-key-inject")]
-            "release" => match rest.first() {
-                Some(name) => match parse_key(name) {
-                    Some(code) => {
-                        self.push_and_run(device, Command::ReleaseKey(code), format!("ok release {name} ({code})"))
-                    }
-                    None => vec![format!("err unknown key name: {name}")],
-                },
-                None => vec!["err release needs <name>".into()],
-            },
-            "t" | "type" => {
-                let text = rest.join(" ");
-                let codes: Vec<u32> = text.chars().filter_map(|c| parse_key(&c.to_string())).collect();
-                let n = codes.len();
-                self.push_and_run(device, Command::Type(codes), format!("ok type {n} chars"))
-            }
-            "s" | "sleep" => {
-                let dur = parse_dur(rest.first().copied().unwrap_or(""), Duration::from_millis(device.interval as u64));
-                self.push_and_run(device, Command::Sleep(dur), format!("ok sleep {dur:?}"))
-            }
             "i" | "interval" => {
                 let dur = parse_dur(rest.first().copied().unwrap_or(""), Duration::from_millis(device.interval as u64));
                 device.set_interval(dur.as_millis() as i32);
@@ -475,46 +515,16 @@ impl Session {
                 let (x, y) = device.loc();
                 vec![format!("loc: ({x}, {y})")]
             }
-            "label" => match (rest.first(), rest.get(1)) {
-                (Some(name), Some(data)) => {
-                    self.main.push(Command::Label {
-                        name: (*name).to_string(),
-                        data: LabelData::from_str(data),
-                    });
-                    vec![format!("ok label {name}")]
-                }
-                (Some(name), None) => {
-                    self.main.push(Command::Label {
-                        name: (*name).to_string(),
-                        data: LabelData::Counter(0),
-                    });
-                    vec![format!("ok label {name}")]
-                }
-                _ => vec!["err label needs <name> [data]".into()],
+            // run <文件路径>：读取文件执行（主人裁定 2026-12-15：文件以 \n
+            // 隔开各指令，# 开头行为注释，trim 每行）。
+            "run" => match rest.first() {
+                Some(path) => self.run_file(device, path),
+                None => vec!["err run needs <path>".into()],
             },
-            "g" | "goto" => match (rest.first(), rest.get(1)) {
-                (Some(name), Some(flag)) => {
-                    self.main.push(Command::Goto {
-                        name: (*name).to_string(),
-                        flag: flag.parse().unwrap_or(false),
-                    });
-                    vec![format!("ok goto {name}")]
-                }
-                _ => vec!["err goto needs <name> <flag>".into()],
-            },
-            "p" | "pop" => {
-                let count = rest.first().and_then(|c| c.parse::<usize>().ok()).unwrap_or(1);
-                let mut popped = Vec::new();
-                for _ in 0..count {
-                    match self.main.pop() {
-                        Some(c) => popped.push(format!("{c:?}")),
-                        None => break,
-                    }
-                }
-                vec![format!("popped {}: {}", popped.len(), popped.join(" | "))]
-            }
-            "c" | "continue" => self.execute(device, false),
-            "C" | "CLICKER" | "clicker" => self.execute(device, true),
+            // run_command <dsl指令>：分号分隔短指令（主人裁定 2026-12-15）。
+            // run_line 用 split_whitespace 分词，分号会黏在前一个 token 上，
+            // join(" ") 还原完整 dsl 再交 run_command_cmd 按分号切分。
+            "run_command" => self.run_command_cmd(device, &rest.join(" ")),
             // 结构化录制（recording.rs RecCommand；DESIGN.md 3.11 / 7.4 / 7.5）。
             "rec" => run_rec(device, &rest),
             // 批量指令回放（rec 架构重构阶段 2：子线程异步执行，见 batch.rs）。
@@ -525,11 +535,9 @@ impl Session {
             // 读回 wl_shm/dmabuf 帧解码为 RGB，保存 PPM；主人「直接使用 capture
             // 功能截图」——不经外部工具，走 automate 自身的帧捕获）。
             "capture" => run_capture(device, &rest),
-            // 多连接截图（主人裁定 2026-12-12：分辨率自动连接规则 + 截图命令）。
-            // capture_10：截分辨率最大的 10 个连接；capture_all：截全部连接；
-            // capture_select：手工选定绑定连接（自动规则失效 + 清理旧截图）。
-            "capture_10" => run_capture_multi(device, &rest, 10),
-            "capture_all" => run_capture_multi(device, &rest, usize::MAX),
+            // capture_select：按 KWin 窗口 UUID 截图（CaptureWindow，不必激活窗口，
+            // 主人裁定 2026-12-15）。capture_10 / capture_all 已删除（主人裁定
+            // 2026-12-15：截图统一走 capture 自动锁定 uuid + capture_select 手工绑定）。
             "capture_select" => run_capture_select(device, &rest),
             // 窗口查询（kwin feature，主人裁定 2026-12-14）：用 KRunner Match
             // 查询窗口列表（UUID + caption + app_id），测试 app_id 自动获取窗口。
@@ -541,19 +549,98 @@ impl Session {
                 device.worker.request_stop();
                 vec!["stop requested".to_string()]
             }
-            other => vec![format!("err unknown command: {other}")],
+            // 动作命令（click/cr/m/k/press/release/t/s/label/goto）：统一走
+            // parse_line_to_command 解析 -> 直接执行单条（不 push，见 run_line
+            // 注释的设计决策）。未知命令同样由 parse 兜底（err unknown command）。
+            _ => match parse_line_to_command(line, device) {
+                Ok(cmd) => self.run_cmd(device, cmd),
+                Err(e) => vec![format!("err {e}")],
+            },
         }
     }
 
-    /// clicker Instructions::execute 同款循环：CapsLock 变化即停；
-    /// 表跑完从头再来（clicker 的 curr=1 + get(0) 语义）。
-    fn execute(&mut self, device: &mut AutoDevice, reset_labels: bool) -> Vec<String> {
+    /// 直接执行单条命令（不 push 入 main；主人裁定 2026-12-15：动作指令
+    /// 通过 run 直接运行，抛弃之前的 push 语义——TCP 逐行协议每条命令独立）。
+    fn run_cmd(&mut self, device: &mut AutoDevice, cmd: Command) -> Vec<String> {
+        let mut out = vec![ok_msg(&cmd)];
+        out.append(&mut cmd.execute(device, &mut self.states));
+        out
+    }
+
+    /// run <文件路径>：读取文件执行（主人裁定 2026-12-15）。
+    /// - 文件以 \n 隔开各指令
+    /// - 每个指令前可能包含若干空白字符（trim）
+    /// - 第一个非空白字符为 # 开头的行为注释（跳过）
+    /// - 流程：stop 清除旧命令 -> parse 每行 -> push 到 main -> execute -> 清空 main
+    fn run_file(&mut self, device: &mut AutoDevice, path: &str) -> Vec<String> {
+        // 1. stop 清除旧命令（同 stop 命令：置位 device.stop + 停批量回放；
+        //    execute 开头会清掉这两个标志再执行新命令）+ 清空 main 缓冲区。
+        device.stop.store(true, Ordering::SeqCst);
+        device.worker.request_stop();
+        self.main.clear();
+        self.states.curr = 0;
+        self.states.labels.clear();
+        // 2. 读取文件内容。
+        let content = match std::fs::read_to_string(path) {
+            Ok(c) => c,
+            Err(e) => return vec![format!("err run: read {path}: {e}")],
+        };
+        // 3. 逐行处理：trim -> 跳过空行 -> 跳过 # 注释 -> parse -> push 到 main。
         let mut out = vec![];
-        if reset_labels {
-            self.states.curr = 0;
-            self.states.labels.clear();
+        for raw in content.lines() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            match parse_line_to_command(trimmed, device) {
+                Ok(cmd) => self.main.push(cmd),
+                Err(e) => out.push(format!("err run: {e}")),
+            }
         }
-        self.states.clicker_flag = device.clicker_flag();
+        // 4. execute 执行整个 main（内部跑完清空 main，见 execute）。
+        out.append(&mut self.execute(device));
+        out
+    }
+
+    /// run_command <dsl指令>：执行短指令（主人裁定 2026-12-15）。
+    /// - 短指令以分号分隔（可以多条）
+    /// - 例：run_command click 100 100; k 3; label start; goto start
+    /// - 过滤空行（如果最后一句以分号结尾，会多出来一个空行）
+    /// - 流程：stop 清除旧命令 -> parse 每条 -> push 到 main -> execute -> 清空 main
+    fn run_command_cmd(&mut self, device: &mut AutoDevice, dsl: &str) -> Vec<String> {
+        // 1. stop 清除旧命令（同 run_file）。
+        device.stop.store(true, Ordering::SeqCst);
+        device.worker.request_stop();
+        self.main.clear();
+        self.states.curr = 0;
+        self.states.labels.clear();
+        // 2. 分号分隔多条短指令，逐条 trim + 过滤空行 + parse -> push 到 main。
+        let mut out = vec![];
+        for part in dsl.split(';') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match parse_line_to_command(trimmed, device) {
+                Ok(cmd) => self.main.push(cmd),
+                Err(e) => out.push(format!("err run_command: {e}")),
+            }
+        }
+        // 3. execute 执行整个 main（内部跑完清空 main，见 execute）。
+        out.append(&mut self.execute(device));
+        out
+    }
+
+    /// clicker Instructions::execute 同款循环（主人裁定 2026-12-15 改造）：
+    /// - 表跑完（curr >= main.len()）即停（goto+label 模拟循环保留）
+    /// - 指令结束（正常完成 / stop / play_stop 中断）统一清空 main + 重置
+    ///   states（curr/labels）——main 是 run/run_command 命令组的临时缓冲，
+    ///   跑完即清不残留
+    /// - clicker_flag（CapsLock）检查已删除（主人裁定方案 A）：中断条件
+    ///   只剩 stop / play_stop；sleep 分片与 type 循环里的 clicker_flag
+    ///   检查同步删除（见 Command::execute）
+    fn execute(&mut self, device: &mut AutoDevice) -> Vec<String> {
+        let mut out = vec![];
         // stop 指令也能中断 clicker 循环（clicker 原设计只认 CapsLock）。
         device.stop.store(false, Ordering::SeqCst);
         // 修复（TODO 2.1「C 命令卡死 handle_client」）：进入循环前清全局
@@ -566,10 +653,9 @@ impl Session {
         // 主人裁定 2026-12-14：开始执行指令时屏蔽键盘鼠标操作（input gate 关闭，
         // 只放行 inject_* 注入事件），避免真人同时动鼠标干扰自动化指令。
         device.app.set_input_gate(false);
-        while device.clicker_flag() == self.states.clicker_flag
-            && !device.stop.load(Ordering::SeqCst)
-            && !device.play_stop.load(Ordering::SeqCst)
-        {
+        // 主人裁定 2026-12-15（方案 A）：clicker_flag（CapsLock）检查已删除，
+        // 循环中断条件只剩 stop / play_stop。
+        while !device.stop.load(Ordering::SeqCst) && !device.play_stop.load(Ordering::SeqCst) {
             // 主人裁定 2026-12-14：所有指令默认不重复（表跑完停止），重复靠
             // goto+label。goto 跳回 label 下标后 curr < main.len()，循环继续执行
             // （label→goto 之间的段重复）；表跑完（curr >= main.len()）停止。
@@ -582,12 +668,17 @@ impl Session {
             self.states.curr += 1;
             out.append(&mut cmd.execute(device, &mut self.states));
         }
-        // 主人裁定 2026-12-14：所有中断（CapsLock 变化 / 表跑完「执行完成」/
-        // stop 中断 / play_stop 中断）都走到这里，统一恢复键盘鼠标响应
-        // （input gate 打开，正常转发真实输入）。
+        // 主人裁定 2026-12-14：所有中断（表跑完「执行完成」/ stop 中断 /
+        // play_stop 中断）都走到这里，统一恢复键盘鼠标响应（input gate 打开，
+        // 正常转发真实输入）。
         device.app.set_input_gate(true);
         device.reset_flag();
         out.push(format!("exec done (curr={})", self.states.curr));
+        // 主人裁定 2026-12-15：指令结束清空 Vec<Command>（正常完成 + stop/
+        // play_stop 中断都清空；run/run_command 的命令组缓冲不残留）。
+        self.main.clear();
+        self.states.curr = 0;
+        self.states.labels.clear();
         out
     }
 }
@@ -879,29 +970,88 @@ fn run_capture(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
                 }
             }
         }
-        let handle = std::thread::spawn(|| screenshot_dbus::capture_active_window());
-        return match handle.join() {
-            Ok(Ok((rgb, w, h))) => {
-                let frame = crate::proxy::types::CapturedFrame {
-                    width: w,
-                    height: h,
-                    rgb,
-                    stride: w.saturating_mul(3),
-                };
-                match save_ppm(&path, &frame) {
-                    Ok(()) => vec![format!(
-                        "capture saved (kwin ScreenShot2 dbus): {} ({}x{}, rgb={})",
-                        path.display(),
-                        w,
-                        h,
-                        frame.rgb.len()
-                    )],
-                    Err(e) => vec![format!("err capture save: {e}")],
-                }
-            }
-            Ok(Err(e)) => vec![format!("err capture: {e}")],
-            Err(_) => vec!["err capture: screenshot thread panicked".to_string()],
+        // 自动锁定 uuid（主人裁定 2026-12-15）：xdg_app_id → window_tracker
+        // 的 uuids_for_app 查窗口 UUID，对自动锁定的 uuid 用 CaptureWindow
+        // 截图（不必激活窗口）。复用 capture_select 的截图逻辑。
+        // 锁定出错（无 uuid）时日志报错，提示用 capture_select 手工绑定。
+        #[cfg(feature = "kwin")]
+        let locked_uuid = {
+            let xdg_app_id = device.app.conn().xdg_app_id();
+            let windows = device.windows.clone();
+            let result = xdg_app_id.and_then(|id| {
+                let tracker = windows.lock().unwrap();
+                tracker.uuids_for_app(&id).into_iter().next()
+            });
+            result
         };
+        // 有锁定 uuid → capture_window(uuid) 截图；无 uuid → 日志报错。
+        #[cfg(feature = "kwin")]
+        let uuid_opt = Some(locked_uuid);
+        #[cfg(not(feature = "kwin"))]
+        let uuid_opt: Option<Option<String>> = None;
+        match uuid_opt {
+            Some(Some(uuid)) => {
+                // clone 一份给 closure（move），format! 用原来的 uuid。
+                let uuid_for_thread = uuid.clone();
+                let handle = std::thread::spawn(move || screenshot_dbus::capture_window(&uuid_for_thread));
+                return match handle.join() {
+                    Ok(Ok((rgb, w, h))) => {
+                        let frame = crate::proxy::types::CapturedFrame {
+                            width: w,
+                            height: h,
+                            rgb,
+                            stride: w.saturating_mul(3),
+                        };
+                        match save_ppm(&path, &frame) {
+                            Ok(()) => vec![format!(
+                                "capture saved (kwin ScreenShot2 dbus, uuid={uuid}): {} ({}x{}, rgb={})",
+                                path.display(),
+                                w,
+                                h,
+                                frame.rgb.len()
+                            )],
+                            Err(e) => vec![format!("err capture save: {e}")],
+                        }
+                    }
+                    Ok(Err(e)) => vec![format!("err capture: {e}")],
+                    Err(_) => vec!["err capture: screenshot thread panicked".to_string()],
+                };
+            }
+            Some(None) => {
+                // 锁定出错：无窗口 uuid，日志报错提示用 capture_select。
+                return vec![
+                    "err capture: no window uuid locked (app has no recorded window; \
+                     use capture_select <uuid> to bind manually)"
+                        .to_string(),
+                ];
+            }
+            None => {
+                // 关 kwin feature：回退 capture_active_window（截当前活跃窗口）。
+                let handle = std::thread::spawn(|| screenshot_dbus::capture_active_window());
+                return match handle.join() {
+                    Ok(Ok((rgb, w, h))) => {
+                        let frame = crate::proxy::types::CapturedFrame {
+                            width: w,
+                            height: h,
+                            rgb,
+                            stride: w.saturating_mul(3),
+                        };
+                        match save_ppm(&path, &frame) {
+                            Ok(()) => vec![format!(
+                                "capture saved (kwin ScreenShot2 dbus): {} ({}x{}, rgb={})",
+                                path.display(),
+                                w,
+                                h,
+                                frame.rgb.len()
+                            )],
+                            Err(e) => vec![format!("err capture save: {e}")],
+                        }
+                    }
+                    Ok(Err(e)) => vec![format!("err capture: {e}")],
+                    Err(_) => vec!["err capture: screenshot thread panicked".to_string()],
+                };
+            }
+        }
     }
     // 默认（关 screenshot-dbus feature）：dmabuf/shm 读回（NVIDIA tiled 会报错）。
     #[cfg(not(feature = "screenshot-dbus"))]
@@ -947,155 +1097,61 @@ fn run_windows(device: &mut AutoDevice, _rest: &[&str]) -> Vec<String> {
     }
 }
 
-/// capture_10 / capture_all：多连接截图（主人裁定 2026-12-12）。
+/// capture_select <uuid> [path]：按 KWin 窗口 UUID 截图（CaptureWindow，
+/// **不必激活窗口**）。参数从 `<pid>.<fd>` 改成 `<uuid>`（主人裁定 2026-12-15）。
 ///
-/// 遍历 connected_apps()，读各连接分辨率（AppConn::resolution），按 area
-/// 降序排序取前 limit 个（capture_10 = 10，capture_all = usize::MAX 全取），
-/// 逐个 capture_frame 读回帧 → pooling 决策（见 [crate::control::capture]
-/// 文档）→ 保存 `$pid.$fd.png`（运行文件夹，path 缺省 [port_dir]）；截图
-/// <= 屏幕（无压缩意义）直接保存原图 png（主人 2026-12-12 修正：旧行为写
-/// err 不生成 png，验收/日常需要看小截图内容）。
+/// 用 org.kde.KWin.ScreenShot2 的 CaptureWindow(handle=QUuid) 接口按窗口
+/// UUID 截图（KWin 缩略图同款能力，不受窗口激活状态影响）。锁定出错
+/// （截图失败）时日志报错；run_capture（capture 命令）自动锁定 uuid 后
+/// 复用本函数的截图逻辑。
 ///
-/// 错误处理：连接关闭 / 读不到帧（NoShmFrame / dmabuf 等）跳过该连接并
-/// 记录响应行（不中断其他连接）；保存失败同样跳过记录。
-fn run_capture_multi(device: &mut AutoDevice, rest: &[&str], limit: usize) -> Vec<String> {
-    let dir = rest
-        .first()
+/// path 缺省 /me/fakehome/automate/capture.ppm。
+fn run_capture_select(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
+    // capture_select 按 UUID 截图，不需要 device（不绑定连接）；保留参数
+    // 为了接口一致（run_capture 复用截图逻辑时传 device）。
+    let _ = &device;
+    let Some(uuid) = rest.first() else {
+        return vec!["err capture_select needs <uuid>".to_string()];
+    };
+    let path = rest
+        .get(1)
         .map(PathBuf::from)
-        .unwrap_or_else(port_dir);
-    let proxy = device.app.proxy();
-    // 收集连接 + 分辨率（area 排序依据；resolution None = 未渲染，视为 0 排最后）。
-    let mut entries: Vec<(i64, Arc<AppConn>)> = Vec::new();
-    for id in proxy.connected_apps() {
-        if let Some(conn) = proxy.app(id) {
-            entries.push((capture::resolution_area(conn.resolution()), conn));
-        }
-    }
-    let selected = capture::select_top_connections(entries, limit);
-    let screen = proxy.screen_size();
-    let mut out = Vec::new();
-    let mut saved = 0usize;
-    let mut skipped = 0usize;
-    for conn in &selected {
-        let pid = conn.pid();
-        let fd = conn.app_fd() as u32;
-        let png_path = dir.join(format!("{pid}.{fd}.png"));
-        match conn.capture_frame() {
-            Err(e) => {
-                // 连接关闭 / 无帧（NoShmFrame / dmabuf 布局不可读等）：跳过记录。
-                out.push(format!("skip {pid}.{fd}: {e}"));
-                skipped += 1;
-            }
-            Ok(frame) => {
-                // pooling 决策（capture.rs pooling_block_size 文档）：
-                // - screen 可用 + 截图 > 屏幕：average pooling 压缩后存 png；
-                // - screen 可用 + 截图 <= 屏幕（块 <= 1）：无法 pooling，存 err；
-                // - screen 不可用（probe 失败）：跳过 pooling 判断，直接存原图。
-                let block = capture::pooling_block_size(&frame, screen);
-                match (screen.is_some(), block) {
-                    (true, Some((bw, bh))) => {
-                        let pooled = capture::average_pool(&frame, bw, bh);
-                        match capture::save_png(&png_path, &pooled) {
-                            Ok(()) => {
-                                out.push(format!(
-                                    "ok capture saved: {} ({}x{} -> {}x{})",
-                                    png_path.display(),
-                                    frame.width,
-                                    frame.height,
-                                    pooled.width,
-                                    pooled.height
-                                ));
-                                saved += 1;
-                            }
-                            Err(e) => {
-                                out.push(format!("skip {pid}.{fd}: save failed: {e}"));
-                                skipped += 1;
-                            }
-                        }
-                    }
-                    (true, None) => {
-                        // 截图 <= 屏幕（块大小 <= 1，无压缩意义）：直接保存原图
-                        // png。旧行为（写 err 不生成 png）是 8.16 裁定，但验收/
-                        // 日常使用都需要看小截图内容确认窗口（主人 2026-12-12
-                        // 「仔细确认 capture 逻辑」），改为存原图。
-                        match capture::save_png(&png_path, &frame) {
-                            Ok(()) => {
-                                out.push(format!(
-                                    "ok capture saved: {} ({}x{}, no pooling)",
-                                    png_path.display(),
-                                    frame.width,
-                                    frame.height
-                                ));
-                                saved += 1;
-                            }
-                            Err(e) => {
-                                out.push(format!("skip {pid}.{fd}: save failed: {e}"));
-                                skipped += 1;
-                            }
-                        }
-                    }
-                    (false, _) => {
-                        // screen 不可用（probe 失败）：跳过 pooling 判断，直接保存原图。
-                        match capture::save_png(&png_path, &frame) {
-                            Ok(()) => {
-                                out.push(format!(
-                                    "ok capture saved: {} ({}x{})",
-                                    png_path.display(),
-                                    frame.width,
-                                    frame.height
-                                ));
-                                saved += 1;
-                            }
-                            Err(e) => {
-                                out.push(format!("skip {pid}.{fd}: save failed: {e}"));
-                                skipped += 1;
-                            }
-                        }
-                    }
+        .unwrap_or_else(|| PathBuf::from("/me/fakehome/automate/capture.ppm"));
+    // screenshot-dbus feature：用 CaptureWindow 按 UUID 截图。
+    #[cfg(feature = "screenshot-dbus")]
+    {
+        let uuid_owned = uuid.to_string();
+        // D-Bus 调用放到子线程，防止阻塞主线程（同 run_capture 约定）。
+        let handle = std::thread::spawn(move || screenshot_dbus::capture_window(&uuid_owned));
+        return match handle.join() {
+            Ok(Ok((rgb, w, h))) => {
+                let frame = crate::proxy::types::CapturedFrame {
+                    width: w,
+                    height: h,
+                    rgb,
+                    stride: w.saturating_mul(3),
+                };
+                match save_ppm(&path, &frame) {
+                    Ok(()) => vec![format!(
+                        "ok capture_select {uuid} saved: {} ({}x{}, rgb={})",
+                        path.display(),
+                        w,
+                        h,
+                        frame.rgb.len()
+                    )],
+                    Err(e) => vec![format!("err capture_select save: {e}")],
                 }
             }
-        }
+            Ok(Err(e)) => vec![format!("err capture_select: {e}")],
+            Err(_) => vec!["err capture_select: screenshot thread panicked".to_string()],
+        };
     }
-    out.push(format!(
-        "capture done: {saved} saved, {skipped} skipped (limit={limit})"
-    ));
-    out
-}
-
-/// capture_select <pid>.<fd>：设置绑定的连接为 `<pid>.<fd>`，删除运行文件夹
-/// 的 `$pid.*.png` + `$pid.*.err`（清理截图），设置失效标志（手工选定，
-/// 分辨率自动规则失效）。
-///
-/// `<pid>.<fd>` 中的 pid = AppConn::pid()（SO_PEERCRED 对端真实 pid），
-/// fd = AppConn::app_fd()（proxy 进程 accept 的 app stream 原始 fd）——
-/// 外部用户从截图文件名 `$pid.$fd.png` 反查连接。
-fn run_capture_select(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
-    let Some(arg) = rest.first() else {
-        return vec!["err capture_select needs <pid>.<fd>".to_string()];
-    };
-    let Some((pid_s, fd_s)) = arg.split_once('.') else {
-        return vec![format!("err capture_select bad arg: {arg} (need <pid>.<fd>)")];
-    };
-    let (Ok(pid), Ok(fd)) = (pid_s.parse::<u32>(), fd_s.parse::<u32>()) else {
-        return vec![format!("err capture_select bad pid/fd: {arg}")];
-    };
-    let proxy = device.app.proxy();
-    for id in proxy.connected_apps() {
-        let Some(conn) = proxy.app(id) else { continue };
-        if conn.pid() == pid && conn.app_fd() as u32 == fd {
-            // 找到连接：更新绑定 + 手工选定失效（自动规则不再跑）+ 清理旧截图。
-            device.app.set_conn(conn.clone());
-            device.app.disable_auto_rule();
-            let dir = port_dir();
-            if let Err(e) = capture::cleanup_captures(&dir, pid) {
-                return vec![format!("err capture_select cleanup: {e}")];
-            }
-            return vec![format!(
-                "ok capture_select {pid}.{fd} bound (app_id={id}, auto rule disabled, screenshots cleaned)"
-            )];
-        }
+    // 默认（关 screenshot-dbus feature）：报错提示。
+    #[cfg(not(feature = "screenshot-dbus"))]
+    {
+        let _ = (device, path);
+        vec!["err capture_select needs screenshot-dbus feature".to_string()]
     }
-    vec![format!("err capture_select: no connection with pid={pid} fd={fd}")]
 }
 
 /// CapturedFrame 保存为 PPM（P6 二进制格式，rgb 直接写；PPM 无需编码库，
@@ -1149,9 +1205,11 @@ impl Command {
                 vec![format!("move {x},{y}")]
             }
             Command::Sleep(dur) => {
-                // clicker SLP_CHK_DUR 语义：长睡眠分片睡，期间 CapsLock 变化即中断。
+                // clicker SLP_CHK_DUR 语义：长睡眠分片睡，期间可被 stop 中断。
                 // 修复（TODO 2.1）：分片同时检查全局 play_stop（stop 命令经其他
                 // 连接置位），长睡眠期间也能被 stop 中断（最多 1 秒延迟）。
+                // 主人裁定 2026-12-15（方案 A）：clicker_flag（CapsLock）检查
+                // 已删除，只保留 play_stop 检查。
                 const SLP_CHK_DUR: Duration = Duration::from_secs(1);
                 if *dur < SLP_CHK_DUR {
                     std::thread::sleep(*dur);
@@ -1159,9 +1217,6 @@ impl Command {
                     let target = Instant::now() + *dur;
                     while let Some(rem) = target.checked_duration_since(Instant::now()) {
                         std::thread::sleep(SLP_CHK_DUR.min(rem));
-                        if device.clicker_flag() != states.clicker_flag {
-                            break;
-                        }
                         if device.play_stop.load(Ordering::SeqCst) {
                             break;
                         }
@@ -1186,12 +1241,12 @@ impl Command {
                 vec![format!("release {code}")]
             }
             Command::Type(codes) => {
+                // 主人裁定 2026-12-15（方案 A）：clicker_flag（CapsLock）检查
+                // 已删除，逐键循环不再检查中断标志。
                 let mut n = 0;
                 for code in codes.iter().copied() {
-                    if device.clicker_flag() == states.clicker_flag {
-                        device.click_key(code);
-                        n += 1;
-                    }
+                    device.click_key(code);
+                    n += 1;
                 }
                 vec![format!("typed {n} chars")]
             }
