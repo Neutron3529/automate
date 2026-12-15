@@ -63,6 +63,13 @@ use crate::{
     seat::ControlledApp,
 };
 
+/// worker 线程名（spawn 批量指令处理子线程的线程标识，控制平面/日志识别用）。
+const WORKER_THREAD_NAME: &str = "automate-play";
+/// pacing 间隔倍率上限（clamp 上限，防畸形值——inf / 超大数——导致
+/// Duration::from_secs_f64 溢出 panic；1000 倍放慢已是极端，再大无意义，
+/// 见 [PlayScheduler::target_time]）。
+const MAX_PACING_SCALE: f32 = 1000.0;
+
 // ---------------------------------------------------------------- job 类型与句柄
 
 /// 指令处理子线程 job（控制平面 -> worker）。
@@ -246,7 +253,7 @@ impl PlayScheduler {
     pub fn target_time(&self, start: Instant, pacing: f32) -> Instant {
         let t_ms = self.current().map(|p| p.t_ms).unwrap_or(0.0);
         let offset_ms = self.round as f64 * self.round_span_ms + t_ms;
-        let scaled_ms = offset_ms * pacing.clamp(0.0, 1000.0) as f64;
+        let scaled_ms = offset_ms * pacing.clamp(0.0, MAX_PACING_SCALE) as f64;
         start + Duration::from_secs_f64(scaled_ms / 1000.0)
     }
 
@@ -291,7 +298,7 @@ pub fn spawn_batch_worker(app: ControlledApp, play_stop: Arc<AtomicBool>) -> Bat
         play_stop: play_stop.clone(),
     };
     std::thread::Builder::new()
-        .name("automate-play".into())
+        .name(WORKER_THREAD_NAME.into())
         .spawn(move || {
             info!("batch worker started");
             worker_main(rx, app, play_stop);
@@ -622,14 +629,18 @@ fn inject_event(app: &ControlledApp, ev: &RecordEvent, cursor: &mut (f64, f64)) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::device::BTN_LEFT;
     use crate::recording::{LoopCount, RECORDING_VERSION};
+
+    /// 永不写入的占位路径（submit_save 通道关闭测试用；仅构造 PathBuf，不落盘）。
+    const NEVER_WRITE_PATH: &str = "/tmp/never.json";
 
     /// 最小事件样本。
     fn motion(ts: u64) -> RecordEvent {
         RecordEvent::Motion { x: 1.0, y: 2.0, ts_ms: ts, interp: false }
     }
     fn button(ts: u64) -> RecordEvent {
-        RecordEvent::Button { btn: 0x110, pressed: true, ts_ms: ts }
+        RecordEvent::Button { btn: BTN_LEFT, pressed: true, ts_ms: ts }
     }
     /// 构造 BatchPlan（n = 0 即无限循环）。
     fn plan(events: Vec<RecordEvent>, n: usize) -> BatchPlan {
@@ -734,7 +745,7 @@ mod tests {
         drop(rx);
         let handle = BatchWorkerHandle { tx, play_stop: Arc::new(AtomicBool::new(false)) };
         assert!(handle.submit_play(plan(vec![motion(0)], 1)).is_err());
-        assert!(handle.submit_save(vec![], PathBuf::from("/tmp/never.json")).is_err());
+        assert!(handle.submit_save(vec![], PathBuf::from(NEVER_WRITE_PATH)).is_err());
     }
 
     /// request_stop 置位全局标志；submit_play 清标志（新回放不受旧 stop 影响）。

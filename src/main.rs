@@ -23,6 +23,7 @@ use std::{
         atomic::AtomicBool,
         Arc, Mutex,
     },
+    time::Duration,
 };
 
 use calloop::EventLoop;
@@ -38,9 +39,15 @@ use automate::{
     seat::{AutomateSeat, LaunchCmd, LaunchOpts, SeatConfig},
 };
 
+/// RUST_LOG 未设置时的默认日志级别（warn,automate=info）。
+const DEFAULT_LOG_FILTER: &str = "warn,automate=info";
+
+/// 信号轮询线程的轮询间隔（信号 flag 轻查询，50ms 足够跟手）。
+const SIGNAL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("warn,automate=info"));
+        .unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
     // 调试开关：AUTOMATE_LOG_FILE=<path> 把日志落到文件（Steam 启动场景下
     // stderr 被 Steam 吞掉，主人/人家都要能读日志）。feature gate 隔离：
     // --features debug 时生效，默认（release）恒 None 走 stderr（debug.rs）。
@@ -111,7 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ls = loop_signal.clone();
         std::thread::spawn(move || {
             while !flag.load(std::sync::atomic::Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(SIGNAL_POLL_INTERVAL);
             }
             info!("received signal, stopping main loop for cleanup");
             // stop() 只设 stop 标志，不唤醒 epoll_wait；必须 wakeup() 发 dummy

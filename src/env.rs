@@ -15,6 +15,12 @@ use std::ffi::OsString;
 
 use crate::consts::FAKEHOME;
 
+/// wine/proton 程序名匹配串（DOTNET_ROOT 强制路由触发条件，gaming 同款）。
+const WINE_PROTON_MARKERS: [&str; 2] = ["wine", "proton"];
+
+/// Windows dotnet 安装路径（DOTNET_ROOT 强制覆盖值，gaming 同款条件路由）。
+const DOTNET_ROOT_WINDOWS: &str = "C:\\Program Files\\dotnet";
+
 /// A 类 gaming 默认清单（参考 gaming/src/main.rs 清单）。
 const GAMING_DEFAULTS: &[(&str, &str)] = &[
     // GPU 决策 = NVIDIA（M0 实锤 EGL 落 RTX 5090）：PRIME offload 三件套。
@@ -70,13 +76,13 @@ pub fn child_env(
     ));
     map.push((OsString::from("HOME"), OsString::from(FAKEHOME)));
     // DOTNET_ROOT：gaming 同款条件（仅当 args 命中 wine/proton），B 类强制。
-    if args
-        .iter()
-        .any(|a| a.to_string_lossy().contains("wine") || a.to_string_lossy().contains("proton"))
-    {
+    if args.iter().any(|a| {
+        let name = a.to_string_lossy();
+        WINE_PROTON_MARKERS.iter().any(|m| name.contains(m))
+    }) {
         map.push((
             OsString::from("DOTNET_ROOT"),
-            OsString::from("C:\\Program Files\\dotnet"),
+            OsString::from(DOTNET_ROOT_WINDOWS),
         ));
     }
     map

@@ -20,6 +20,23 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------------------
+// 常量
+// ---------------------------------------------------------------------------
+
+/// 生成的 wayland 接口定义表文件名（src/proxy/interface.rs include! 同名文件）。
+const GENERATED_INTERFACE_TABLE_FILE: &str = "wayland_interfaces.rs";
+/// interface 缺省版本号（xml 未写 version 属性时采用）。
+const DEFAULT_INTERFACE_VERSION: u32 = 1;
+/// request/event 缺省起始版本（xml 未写 since 属性时采用）。
+const DEFAULT_MEMBER_SINCE: u32 = 1;
+/// 一天秒数（60 * 60 * 24，构建时间戳用）。
+const SECS_PER_DAY: i64 = 86_400;
+/// 一小时秒数（60 * 60，构建时间戳用）。
+const SECS_PER_HOUR: i64 = 3_600;
+/// 一分钟秒数（构建时间戳用）。
+const SECS_PER_MINUTE: i64 = 60;
+
+// ---------------------------------------------------------------------------
 // 构建时间戳（原有功能）
 // ---------------------------------------------------------------------------
 
@@ -46,14 +63,14 @@ fn emit_build_time() {
         .duration_since(UNIX_EPOCH)
         .expect("system time before epoch")
         .as_secs() as i64;
-    let days = secs.div_euclid(86_400);
-    let tod = secs.rem_euclid(86_400);
+    let days = secs.div_euclid(SECS_PER_DAY);
+    let tod = secs.rem_euclid(SECS_PER_DAY);
     let (y, m, d) = civil_from_days(days);
     let stamp = format!(
         "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        tod / 3600,
-        (tod % 3600) / 60,
-        tod % 60
+        tod / SECS_PER_HOUR,
+        (tod % SECS_PER_HOUR) / SECS_PER_MINUTE,
+        tod % SECS_PER_MINUTE
     );
     println!("cargo:rustc-env=AUTOMATE_BUILD_TIME={stamp}");
 }
@@ -313,7 +330,7 @@ fn fix_registry_bind_wire(interfaces: &mut [ParsedInterface]) {
 /// 解析一个 <interface> 元素（scanner 当前在 interface 开始标签之后）。
 fn parse_interface(scanner: &mut Scanner<'_>, open: &Tag<'_>) -> Option<ParsedInterface> {
     let name = attr(open.attrs, "name")?.to_string();
-    let version = attr(open.attrs, "version").and_then(|v| v.parse().ok()).unwrap_or(1);
+    let version = attr(open.attrs, "version").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_INTERFACE_VERSION);
     let mut requests: Vec<ParsedMember> = Vec::new();
     let mut events: Vec<ParsedMember> = Vec::new();
 
@@ -328,7 +345,7 @@ fn parse_interface(scanner: &mut Scanner<'_>, open: &Tag<'_>) -> Option<ParsedIn
         match tag.name {
             "request" | "event" => {
                 let member_name = attr(tag.attrs, "name").unwrap_or("").to_string();
-                let since = attr(tag.attrs, "since").and_then(|s| s.parse().ok()).unwrap_or(1);
+                let since = attr(tag.attrs, "since").and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_MEMBER_SINCE);
                 let args = parse_args(scanner, tag.self_closing);
                 let member = ParsedMember { name: member_name, since, args };
                 if tag.name == "request" {
@@ -563,7 +580,7 @@ fn generate_interface_table() {
     interfaces.retain(|i| seen.insert(i.name.clone()));
 
     let code = gen_code(&interfaces);
-    let out_path = Path::new(&out_dir).join("wayland_interfaces.rs");
+    let out_path = Path::new(&out_dir).join(GENERATED_INTERFACE_TABLE_FILE);
     std::fs::write(&out_path, code).expect("write wayland_interfaces.rs");
     eprintln!(
         "automate build.rs: generated {} interface definitions from {} xml sources",

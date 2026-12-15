@@ -16,6 +16,8 @@
 //! - AUTOMATE_PROXY_DEBUG：proxy 内部自含（proxy/mod.rs 的 proxy_debug_enabled，
 //!   不破坏 proxy 复用边界，见 DESIGN.md 2）。
 
+use crate::consts::EXIT_GRACE_DEFAULT_SECS;
+
 /// 构建时间戳：debug 构建时 build.rs 注入真实 UTC 时间；feature 关时 "unknown"
 /// （build.rs 读 CARGO_FEATURE_DEBUG 决定是否注入，见 build.rs）。
 #[cfg(feature = "debug")]
@@ -23,11 +25,21 @@ pub const BUILD_TIME: &str = env!("AUTOMATE_BUILD_TIME");
 #[cfg(not(feature = "debug"))]
 pub const BUILD_TIME: &str = "unknown";
 
+/// debug env 名常量（feature 开时才编译进二进制，release 不含这些字符串）。
+#[cfg(feature = "debug")]
+const ENV_LOG_FILE: &str = "AUTOMATE_LOG_FILE";
+#[cfg(feature = "debug")]
+const ENV_NO_BWRAP: &str = "AUTOMATE_NO_BWRAP";
+#[cfg(feature = "debug")]
+const ENV_EXIT_GRACE: &str = "AUTOMATE_EXIT_GRACE";
+#[cfg(feature = "debug")]
+const ENV_PORT_DIR: &str = "AUTOMATE_PORT_DIR";
+
 /// 打开日志文件（AUTOMATE_LOG_FILE，Steam 启动场景下 stderr 被吞，日志落盘）。
 /// feature 关（默认）恒 None（调用方走 stderr 路径），env 读取与失败提示不编译。
 #[cfg(feature = "debug")]
 pub fn open_log_file() -> Option<std::fs::File> {
-    std::env::var("AUTOMATE_LOG_FILE").ok().and_then(|p| {
+    std::env::var(ENV_LOG_FILE).ok().and_then(|p| {
         match std::fs::OpenOptions::new().create(true).append(true).open(&p) {
             Ok(f) => Some(f),
             Err(e) => {
@@ -46,7 +58,7 @@ pub fn open_log_file() -> Option<std::fs::File> {
 /// 搞坏」这类问题）。feature 关（默认）恒 false：永远走 bwrap 沙箱。
 #[cfg(feature = "debug")]
 pub fn no_bwrap() -> bool {
-    std::env::var_os("AUTOMATE_NO_BWRAP").is_some()
+    std::env::var_os(ENV_NO_BWRAP).is_some()
 }
 #[cfg(not(feature = "debug"))]
 pub fn no_bwrap() -> bool {
@@ -57,21 +69,21 @@ pub fn no_bwrap() -> bool {
 /// 兜住 srt supervisor/wineserver 这类不死 daemon）。feature 关（默认）恒 3。
 #[cfg(feature = "debug")]
 pub fn exit_grace() -> u64 {
-    std::env::var("AUTOMATE_EXIT_GRACE")
+    std::env::var(ENV_EXIT_GRACE)
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(3)
+        .unwrap_or(EXIT_GRACE_DEFAULT_SECS)
 }
 #[cfg(not(feature = "debug"))]
 pub fn exit_grace() -> u64 {
-    3
+    EXIT_GRACE_DEFAULT_SECS
 }
 
 /// AUTOMATE_PORT_DIR：控制平面端口/pid/info.json 落盘目录覆盖。feature 关
 /// （默认）恒 None（control::port_dir 落默认目录 PORT_FILE_DIR）。
 #[cfg(feature = "debug")]
 pub fn port_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("AUTOMATE_PORT_DIR").map(std::path::PathBuf::from)
+    std::env::var_os(ENV_PORT_DIR).map(std::path::PathBuf::from)
 }
 #[cfg(not(feature = "debug"))]
 pub fn port_dir() -> Option<std::path::PathBuf> {

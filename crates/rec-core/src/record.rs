@@ -8,7 +8,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::keycode::{keycode_to_key, modifier_bit};
-use crate::types::{KeyCombo, ModMask, RecordEvent, Recording, RECORDING_VERSION, TappedEvent};
+use crate::types::{KeyCombo, ModMask, RecordEvent, Recording, DEFAULT_PACING, RECORDING_VERSION, TappedEvent};
 
 /// 录制状态机（Idle / Arming / Recording）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -88,7 +88,7 @@ impl Recorder {
 
     /// 当前 pacing（查询用；录制端固定 1.0，编辑后可改）。
     pub fn pacing(&self) -> f32 {
-        1.0
+        DEFAULT_PACING
     }
 
     /// tap 回调（宿主把自己的输入事件转换后转调）：
@@ -258,7 +258,7 @@ impl Recorder {
         Recording {
             version: RECORDING_VERSION,
             events: self.events.clone(),
-            pacing: 1.0,
+            pacing: DEFAULT_PACING,
         }
     }
 }
@@ -278,7 +278,7 @@ pub fn save_recording(path: &std::path::Path, events: &[RecordEvent]) -> std::io
     let rec = Recording {
         version: RECORDING_VERSION,
         events: events.to_vec(),
-        pacing: 1.0,
+        pacing: DEFAULT_PACING,
     };
     let json = serde_json::to_string_pretty(&rec)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;

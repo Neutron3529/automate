@@ -141,6 +141,19 @@ pub const DEFAULT_REC_PATH: &str = "/me/fakehome/automate/recording.json";
 /// 旧版「port 单文件写端口号」已废弃（主人裁定 2026-12-11）。
 pub const PORTS_DIR_NAME: &str = "ports";
 
+/// capture 命令缺省输出路径（run_capture / capture_with_pointing / capture_select 共用）。
+pub const DEFAULT_CAPTURE_PATH: &str = "/me/fakehome/automate/capture.png";
+/// 运行时信息文件名（与 ports/ 同级的 info.json，记录 port/pid/build_time/wayland_display）。
+const INFO_JSON_FILE_NAME: &str = "info.json";
+/// 旧版废弃的 port 单文件名（已迁移到 ports/<port>；仅 remove_port_files 清理残留用）。
+const LEGACY_PORT_FILE_NAME: &str = "port";
+/// 旧版废弃的 pid 单文件名（已迁移到 ports/<port> 内容；仅清理残留用）。
+const LEGACY_PID_FILE_NAME: &str = "pid";
+/// windows 查询响应最多列出的窗口 UUID 数。
+const WINDOWS_QUERY_DISPLAY_LIMIT: usize = 20;
+/// 注入消费线程名（spawn 注入循环的线程标识）。
+const INJECT_THREAD_NAME: &str = "automate-inject";
+
 /// 起 TCP 控制平面；返回绑定端口。每连接一个线程、独立指令表会话。
 ///
 /// app：注入目标（ControlledApp；clicker DSL 注入 + rec arm/replay 直接操作）。
@@ -221,7 +234,7 @@ fn write_port_files_in(dir: &std::path::Path, port: u16) -> std::io::Result<()> 
     std::fs::write(ports_dir.join(port.to_string()).display().to_string(), format!("{}\n", std::process::id()))?;
     // info.json：运行时信息（port/pid/build_time/wayland_display；非端口发现核心）。
     std::fs::write(
-        dir.join("info.json").display().to_string(),
+        dir.join(INFO_JSON_FILE_NAME).display().to_string(),
         format!(
             "{{\"port\": {port}, \"pid\": {}, \"build_time\": \"{}\", \"wayland_display\": \"{}\"}}\n",
             std::process::id(),
@@ -250,8 +263,8 @@ fn remove_port_files_in(dir: &std::path::Path, port: u16) {
     let _ = std::fs::remove_file(dir.join(PORTS_DIR_NAME).join(port.to_string()));
     // 旧版残留清理：port/pid 文件（已废弃的旧存储，存在才删——避免旧 port
     // 文件内容（端口号）误导仍按旧格式读取的外部程序）。
-    let _ = std::fs::remove_file(dir.join("port"));
-    let _ = std::fs::remove_file(dir.join("pid"));
+    let _ = std::fs::remove_file(dir.join(LEGACY_PORT_FILE_NAME));
+    let _ = std::fs::remove_file(dir.join(LEGACY_PID_FILE_NAME));
 }
 
 fn handle_client(
@@ -954,7 +967,7 @@ fn run_capture(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
     let path = rest
         .first()
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/me/fakehome/automate/capture.png"));
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CAPTURE_PATH));
     match capture_frame_locked(device) {
         Ok((frame, source)) => match capture::save_png(&path, &frame) {
             Ok(()) => vec![format!(
@@ -1113,7 +1126,7 @@ fn run_capture_with_pointing(device: &mut AutoDevice, rest: &[&str]) -> Vec<Stri
         },
         None => DEFAULT_POINTING_COLOR,
     };
-    let path = PathBuf::from("/me/fakehome/automate/capture.png");
+    let path = PathBuf::from(DEFAULT_CAPTURE_PATH);
     match capture_frame_locked(device) {
         Ok((mut frame, source)) => {
             draw_crosshair(
@@ -1260,7 +1273,7 @@ fn run_windows(device: &mut AutoDevice, _rest: &[&str]) -> Vec<String> {
                 vec!["windows: (no windows found)".to_string()]
             } else {
                 let mut out = vec![format!("windows: {} found", uuids.len())];
-                for uuid in uuids.iter().take(20) {
+                for uuid in uuids.iter().take(WINDOWS_QUERY_DISPLAY_LIMIT) {
                     out.push(format!("  {uuid}"));
                 }
                 out
@@ -1290,7 +1303,7 @@ fn run_capture_select(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
     let path = rest
         .get(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/me/fakehome/automate/capture.png"));
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CAPTURE_PATH));
     // screenshot-dbus feature：用 CaptureWindow 按 UUID 截图。
     #[cfg(feature = "screenshot-dbus")]
     {
@@ -1489,7 +1502,7 @@ pub fn spawn_injection_consumer(
     loc: Arc<Mutex<(f64, f64)>>,
 ) {
     std::thread::Builder::new()
-        .name("automate-inject".into())
+        .name(INJECT_THREAD_NAME.into())
         .spawn(move || {
             info!("injection consumer started");
             loop {
@@ -1675,7 +1688,7 @@ mod tests {
             version: crate::recording::RECORDING_VERSION,
             events: vec![
                 crate::recording::RecordEvent::Motion { x: 1.0, y: 2.0, ts_ms: 0, interp: false },
-                crate::recording::RecordEvent::Button { btn: 0x110, pressed: true, ts_ms: 100 },
+                crate::recording::RecordEvent::Button { btn: device::BTN_LEFT, pressed: true, ts_ms: 100 },
             ],
             pacing: 2.0,
         };

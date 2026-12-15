@@ -35,6 +35,7 @@ use std::{
 };
 
 use automate::{
+    consts::{FAKEHOME, GAME_DIR},
     proxy::{CapturedFrame, SeatConfig as ProxySeatConfig, Transport},
     seat::{AutomateSeat, LaunchCmd, LaunchOpts, SeatConfig},
 };
@@ -109,8 +110,8 @@ fn stage1_wayland(loop_signal: calloop::LoopSignal) {
     let cmdline_args: Vec<&str> = cmdline.split('\0').filter(|s| !s.is_empty()).collect();
     let has_bwrap = cmdline_args.first().map(|s| s.contains("bwrap")).unwrap_or(false);
     let has_dev_bind = cmdline_args.windows(2).any(|w| w[0] == "--dev-bind" && w[1] == "/");
-    let has_game = cmdline_args.iter().any(|s| *s == "/game");
-    let has_fakehome_bind = cmdline_args.windows(2).any(|w| w[0] == "--bind" && w[1] == "/me/fakehome");
+    let has_game = cmdline_args.iter().any(|s| *s == GAME_DIR);
+    let has_fakehome_bind = cmdline_args.windows(2).any(|w| w[0] == "--bind" && w[1] == FAKEHOME);
     println!("[bwrap] cmdline={:?}", &cmdline_args[..cmdline_args.len().min(9)]);
     println!("[ok?] bwrap 参数生效: bwrap={has_bwrap} --dev-bind //=/{has_dev_bind} --bind FAKEHOME={has_fakehome_bind} /game={has_game}");
     assert!(has_bwrap && has_dev_bind && has_game && has_fakehome_bind, "bwrap 参数未生效");

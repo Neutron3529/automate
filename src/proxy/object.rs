@@ -112,7 +112,7 @@ impl ObjectTable {
             // id，es2gears 的 libwayland 对替换后的「中间值」语义混乱 → mesa buffer
             // 状态机错乱 → EGLUT 失败（strace 实锤：es2gears 收到 created 仍失败）。
             // display 对象 id = 1 的约定不变（setup 时 add_server(1, wl_display)）。
-            next_server_id: 0xff00_0000,
+            next_server_id: super::MIN_SERVER_ID,
             upstream_objects: HashMap::new(),
             // upstream 面同理：display id = 1（KWin 侧约定），proxy 作为 KWin
             // client 分配的 new_id 从 2 起。

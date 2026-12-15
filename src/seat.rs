@@ -56,6 +56,27 @@ use crate::proxy::X11Bridge;
 pub type PointerButton = u32;
 
 // ------------------------------------------------------------------
+// 常量（magic numbers 提取，值与原实现一致）
+// ------------------------------------------------------------------
+
+/// press/release 事件间隔：避免 app 把两次事件当同一次抖动合并。
+const PRESS_RELEASE_GAP: Duration = Duration::from_millis(10);
+
+/// bridge Xwayland 连入 proxy seat 的等待超时（wait_for_bridge_conn 轮询上限）。
+#[cfg(feature = "x11")]
+const BRIDGE_CONN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 分辨率自动连接规则的延迟比较间隔（on_new_connection 后 spawn 延迟线程的
+/// 等待时长；与 detect::DEFAULT_RECHECK_DELAY 语义不同，勿混用）。
+const AUTO_RULE_COMPARE_DELAY: Duration = Duration::from_secs(5);
+
+/// 观测/轮询间隔（wait_for_bridge_conn、wayland-only 观察的轮询间隔）。
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// launch 期间 B 类路由 env：DOTNET_ROOT（EnvRestoreGuard 成对 save/restore）。
+const ENV_DOTNET_ROOT: &str = "DOTNET_ROOT";
+
+// ------------------------------------------------------------------
 // 配置与指令类型（DESIGN.md 3.6）
 // ------------------------------------------------------------------
 
@@ -158,7 +179,7 @@ impl ControlledApp {
         let conn = self.inner.conn();
         conn.inject_key(&kc, true)?;
         // press/release 之间留一点间隔，避免 app 把两次事件当同一次抖动合并。
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(PRESS_RELEASE_GAP);
         let r = conn.inject_key(&kc, false);
         if r.is_ok() {
             self.mark_binding_confirmed();
@@ -424,7 +445,7 @@ impl AutomateSeat {
         // 快照」包含 bridge 连接，差分干净（不会把 bridge 连接误当目标应用的新增连接）。
         #[cfg(feature = "x11")]
         if let Some(b) = &bridge {
-            wait_for_bridge_conn(&proxy, b.pid(), Duration::from_secs(3));
+            wait_for_bridge_conn(&proxy, b.pid(), BRIDGE_CONN_TIMEOUT);
         }
 
         // 分辨率自动连接规则（主人裁定 2026-12-12，替代阶段 A 辅助工具黑名单）：
@@ -447,7 +468,7 @@ impl AutomateSeat {
                 let spawned = std::thread::Builder::new()
                     .name(format!("automate-auto-rule-{app_id}"))
                     .spawn(move || {
-                        std::thread::sleep(Duration::from_secs(5));
+                        std::thread::sleep(AUTO_RULE_COMPARE_DELAY);
                         auto_rule_compare(&bound, &proxy, app_id);
                     });
                 // spawn 失败（资源耗尽等）忽略：自动规则失效，capture 命令兜底。
@@ -606,11 +627,11 @@ impl AutomateSeat {
             // 立即返回会让 launch 的 after 快照为空，bind_app_conn 拿不到直连
             // → ConnectionClosed → launch 失败（实测 es2gears wayland-only 起不来）。
             // 轮询等待 connected_apps 出现新连接（相对调用时快照）即 Wayland 命中；
-            // 超时（10s，对齐 x11 路的 OBSERVE_TIMEOUT）仍无命中返回 Unknown。
+            // 超时（detect::OBSERVE_TIMEOUT，对齐 x11 路）仍无命中返回 Unknown。
             let _ = bwrap_pid;
             let baseline: std::collections::HashSet<_> =
                 self.proxy.connected_apps().into_iter().collect();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + detect::OBSERVE_TIMEOUT;
             while std::time::Instant::now() < deadline {
                 let has_new = self
                     .proxy
@@ -621,7 +642,7 @@ impl AutomateSeat {
                     info!("observe_transport: wayland-only, new connection observed");
                     return ObservedTransport::Wayland;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(POLL_INTERVAL);
             }
             warn!("observe_transport: wayland-only, no new connection within 10s timeout");
             ObservedTransport::Unknown
@@ -794,7 +815,7 @@ fn wait_for_bridge_conn(proxy: &ProxySeat, bridge_pid: u32, timeout: Duration) {
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(POLL_INTERVAL);
     }
     warn!("bridge Xwayland did not connect to proxy seat within {timeout:?}");
 }
@@ -835,7 +856,7 @@ impl EnvRestoreGuard {
             wayland: std::env::var("WAYLAND_DISPLAY").ok(),
             display: std::env::var("DISPLAY").ok(),
             home: std::env::var("HOME").ok(),
-            dotnet: std::env::var("DOTNET_ROOT").ok(),
+            dotnet: std::env::var(ENV_DOTNET_ROOT).ok(),
         }
     }
 }
@@ -845,7 +866,7 @@ impl Drop for EnvRestoreGuard {
         restore_var("WAYLAND_DISPLAY", self.wayland.take());
         restore_var("DISPLAY", self.display.take());
         restore_var("HOME", self.home.take());
-        restore_var("DOTNET_ROOT", self.dotnet.take());
+        restore_var(ENV_DOTNET_ROOT, self.dotnet.take());
     }
 }
 

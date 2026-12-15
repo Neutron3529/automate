@@ -8,6 +8,12 @@ use std::time::Duration;
 
 use crate::types::{KeyCombo, RecordEvent, Recording, RECORDING_VERSION};
 
+/// Motion 插值每步毫秒数（60fps 帧率）。
+const INTERP_STEP_MS: f64 = 16.0;
+
+/// 插值步数上限（clamp 上界）。
+const MAX_INTERP_STEPS: usize = 64;
+
 /// 回放错误类型。
 #[derive(Debug, thiserror::Error)]
 pub enum ReplayError {
@@ -212,7 +218,7 @@ fn interp_expand(out: &[PlannedEvent]) -> Vec<PlannedEvent> {
         if span <= 0.0 {
             continue;
         }
-        let steps = ((span / 16.0).ceil() as usize).clamp(1, 64);
+        let steps = ((span / INTERP_STEP_MS).ceil() as usize).clamp(1, MAX_INTERP_STEPS);
         for k in 1..steps {
             let f = k as f64 / steps as f64;
             result.push(PlannedEvent {

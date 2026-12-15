@@ -52,6 +52,10 @@ pub const BTN_RIGHT: u32 = 0x111;
 #[allow(dead_code)]
 pub const BTN_MIDDLE: u32 = 0x112;
 
+// Linux input-event 键码（input-event-codes.h 权威值）。
+const KEY_LEFTALT: u32 = 56;
+const KEY_RIGHTALT: u32 = 100;
+
 // wl_keyboard 键状态。
 const KEY_RELEASED: u32 = 0;
 const KEY_PRESSED: u32 = 1;
@@ -61,6 +65,9 @@ const CLICK_HOLD_MS: u64 = 45;
 const CLICK_GAP_MS: u64 = 30;
 const TEXT_KEY_GAP_MS: u64 = 20;
 const TEXT_CHAR_GAP_MS: u64 = 25;
+
+// 滚动步长（wl_pointer axis 单位：一格 = 10.0）。
+const SCROLL_AXIS_STEP: f64 = 10.0;
 
 /// 逻辑坐标 -> wl 定点数（24.8）。
 fn to_fixed(v: f64) -> i32 {
@@ -134,7 +141,7 @@ pub(crate) fn release_unfocus_modifiers(conn: &mut Conn) {
     // Alt 左（56）/ Alt 右（100）的 release 事件（KEY_RELEASED=0）。
     // 不含 Tab：KWin 窗口切换器拦截 Tab key 事件，app 侧 Tab 无 press，
     // 发 Tab release 会造成按键状态不平衡（主人裁定 2026-12-15）。
-    for keycode in [56u32, 100] {
+    for keycode in [KEY_LEFTALT, KEY_RIGHTALT] {
         let mut args = Vec::new();
         args.push(Argument::Uint(next_serial(conn)));
         args.push(Argument::Uint(now_ms()));
@@ -331,9 +338,9 @@ pub fn keycode_for_key(name: &str) -> Option<u32> {
         "enter" | "return" => Some(28),
         "space" => Some(57),
         // 修饰键（主人裁定 2026-12-15：Alt stuck 排查需要直接发送 Alt 键）。
-        "alt" | "alt_l" | "alt_left" => Some(56),   // KEY_LEFTALT
-        "alt_r" | "alt_right" => Some(100),          // KEY_RIGHTALT
-        "altgr" | "alt_gr" => Some(108),             // KEY_RIGHTALT（ISO 布局）
+        "alt" | "alt_l" | "alt_left" => Some(KEY_LEFTALT), // KEY_LEFTALT
+        "alt_r" | "alt_right" => Some(KEY_RIGHTALT),       // KEY_RIGHTALT
+        "altgr" | "alt_gr" => Some(KEY_RIGHTALT),          // KEY_RIGHTALT（ISO 布局；108 是 KEY_DOWN，此前误写）
         "shift" | "shift_l" | "shift_left" => Some(42),  // KEY_LEFTSHIFT
         "shift_r" | "shift_right" => Some(54),            // KEY_RIGHTSHIFT
         "ctrl" | "ctrl_l" | "ctrl_left" => Some(29),     // KEY_LEFTCTRL
@@ -373,7 +380,7 @@ fn modifier_bit_keycode(bit: ModMask) -> Option<u32> {
     } else if bit == ModMask::CTRL {
         Some(29)
     } else if bit == ModMask::ALT {
-        Some(56)
+        Some(KEY_LEFTALT)
     } else if bit == ModMask::SUPER {
         Some(125)
     } else {
@@ -566,7 +573,7 @@ fn execute_step(conn: &mut Conn, step: InjectStep) -> Result<(), String> {
                 let mut axis = Vec::new();
                 axis.push(Argument::Uint(t));
                 axis.push(Argument::Uint(0)); // 0 = vertical
-                axis.push(Argument::Fixed(to_fixed(f64::from(dy) * 10.0)));
+                axis.push(Argument::Fixed(to_fixed(f64::from(dy) * SCROLL_AXIS_STEP)));
                 out = send(conn, pointer, PTR_AXIS, axis);
                 let mut disc = Vec::new();
                 disc.push(Argument::Uint(0)); // vertical
@@ -577,7 +584,7 @@ fn execute_step(conn: &mut Conn, step: InjectStep) -> Result<(), String> {
                 let mut axis = Vec::new();
                 axis.push(Argument::Uint(t));
                 axis.push(Argument::Uint(1)); // 1 = horizontal
-                axis.push(Argument::Fixed(to_fixed(f64::from(dx) * 10.0)));
+                axis.push(Argument::Fixed(to_fixed(f64::from(dx) * SCROLL_AXIS_STEP)));
                 out = out.and_then(|_| send(conn, pointer, PTR_AXIS, axis));
                 let mut disc = Vec::new();
                 disc.push(Argument::Uint(1)); // horizontal

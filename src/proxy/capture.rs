@@ -22,6 +22,10 @@ use super::bookkeeping::AttachedFrame;
 use super::conn::Conn;
 use super::types::{CapturedFrame, ProxyError};
 
+/// 原始字节 dump 路径 env 名（feature gate 隔离：release 不编译此常量与读取代码）。
+#[cfg(feature = "debug")]
+const DUMP_RAW_ENV: &str = "AUTOMATE_DUMP_RAW";
+
 /// wl_shm 可解码格式（小端，所以 ARGB8888 是 B-G-R-A 字节序）。
 const WL_SHM_FORMAT_ARGB8888: u32 = 0;
 const WL_SHM_FORMAT_XRGB8888: u32 = 1;
@@ -120,7 +124,7 @@ fn nvidia_layout_error(modifier: u64, layout: &NvidiaLayout) -> Option<ProxyErro
 /// debug 才编译）。用于反推 tiled 布局（GOB size / 排列）与验证解码。
 #[cfg(feature = "debug")]
 fn maybe_dump_raw(frame: &OwnedDmaBufFrame, mapped: *const u8) {
-    let Ok(path) = std::env::var("AUTOMATE_DUMP_RAW") else {
+    let Ok(path) = std::env::var(DUMP_RAW_ENV) else {
         return;
     };
     let len = frame.offset as usize + (frame.stride as usize) * (frame.height as usize);

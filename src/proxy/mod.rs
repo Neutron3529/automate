@@ -45,6 +45,27 @@ pub mod x11_bridge;
 /// es2gears 的 id 语义 → EGLUT 失败（P0 根因修复，见 conn.rs forward_kwin_event）。
 pub const MIN_SERVER_ID: u32 = 0xff00_0000;
 
+/// XDG_RUNTIME_DIR 未设置时的 fallback 目录（沙箱约定）。proxy 模块复用边界
+/// （只依赖 wire/interface/libc，不引用 automate 专属类型）内不引用 consts，
+/// 故本地定义；值与 consts::FAKEHOME 一致，改动须同步。
+const FALLBACK_RUNTIME_DIR: &str = "/me/fakehome";
+
+/// seat socket 名称前缀（automate-seat-<pid>-<rand>，含 pid+随机后缀防冲突）。
+const SOCKET_NAME_PREFIX: &str = "automate-seat-";
+/// seat socket 文件权限（仅本用户可连）。
+const SOCKET_MODE: u32 = 0o600;
+/// app id 分配起点（0 隐含无效值语义，从 1 起递增）。
+const INITIAL_APP_ID: u64 = 1;
+/// accept 线程名。
+const ACCEPT_THREAD_NAME: &str = "automate-seat-accept";
+/// 非阻塞 accept WouldBlock 轮询间隔。
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// accept 出错退避时长。
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+/// proxy debug 开关 env 名（feature gate 隔离：release 不编译此常量与读取代码）。
+#[cfg(feature = "debug")]
+const PROXY_DEBUG_ENV: &str = "AUTOMATE_PROXY_DEBUG";
+
 pub use conn::AppConn;
 pub use input::keycode_for_key;
 pub use interfaces::InterfacePolicy;
@@ -158,7 +179,7 @@ impl ProxySeat {
             std::env::var_os("XDG_RUNTIME_DIR")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
-                .or_else(|| Some(PathBuf::from("/me/fakehome")))
+                .or_else(|| Some(PathBuf::from(FALLBACK_RUNTIME_DIR)))
         });
         let runtime_dir = runtime_dir.ok_or_else(|| {
             ProxyError::Socket("no runtime dir (XDG_RUNTIME_DIR unset and no fallback)".into())
@@ -196,7 +217,7 @@ impl ProxySeat {
                     .unwrap_or(0);
                 nanos ^ (std::process::id() << 8)
             };
-            format!("automate-seat-{}-{:x}", std::process::id(), rand)
+            format!("{SOCKET_NAME_PREFIX}{}-{:x}", std::process::id(), rand)
         });
         let socket_path = runtime_dir.join(&socket_name);
         let _ = std::fs::remove_file(&socket_path);
@@ -206,7 +227,7 @@ impl ProxySeat {
             ProxyError::Socket(format!("could not bind the seat socket: {e}"))
         })?;
         // SAFETY: set_permissions 只改本 socket 文件权限；失败则清理并报错。
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).map_err(
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(SOCKET_MODE)).map_err(
             |e| {
                 let _ = std::fs::remove_file(&socket_path);
                 ProxyError::Socket(format!("could not restrict socket permissions: {e}"))
@@ -228,7 +249,7 @@ impl ProxySeat {
                 callbacks: Arc::new(Mutex::new(Vec::new())),
                 stopping: Arc::new(AtomicBool::new(false)),
                 accept_thread: Mutex::new(None),
-                next_app_id: Arc::new(AtomicU64::new(1)),
+                next_app_id: Arc::new(AtomicU64::new(INITIAL_APP_ID)),
                 policy: cfg.interface_policy,
                 focus_recorder: Arc::new(Mutex::new(None)),
                 screen_size: Mutex::new(None),
@@ -375,7 +396,7 @@ impl ProxySeat {
         });
         let seat_ref = seat.clone();
         let handle = std::thread::Builder::new()
-            .name("automate-seat-accept".into())
+            .name(ACCEPT_THREAD_NAME.into())
             .spawn(move || {
                 listener_loop(&listener, &seat_ref);
             })
@@ -467,11 +488,11 @@ fn listener_loop(listener: &std::os::unix::net::UnixListener, seat: &SeatHandle)
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(ACCEPT_POLL_INTERVAL);
             }
             Err(e) => {
                 eprintln!("automate seat: accept failed: {e}");
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(ACCEPT_ERROR_BACKOFF);
             }
         }
     }
@@ -522,7 +543,7 @@ fn join_thread(handle: JoinHandle<()>, kind: &str) {
 pub(crate) fn proxy_debug_enabled() -> bool {
     #[cfg(feature = "debug")]
     {
-        std::env::var_os("AUTOMATE_PROXY_DEBUG").is_some()
+        std::env::var_os(PROXY_DEBUG_ENV).is_some()
     }
     #[cfg(not(feature = "debug"))]
     {

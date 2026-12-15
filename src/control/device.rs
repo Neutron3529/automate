@@ -25,6 +25,13 @@ use crate::proxy::types::{TapSink, TappedEvent};
 pub const BTN_LEFT: u32 = 0x110;
 pub const BTN_RIGHT: u32 = 0x111;
 
+/// AutoDevice 默认事件间隔（ms；clicker 同款默认值，set_interval 可改）。
+const DEFAULT_INTERVAL_MS: i32 = 100;
+/// CapsLock LED sysfs 快路径（常见设备编号 input7 直开；节点名含内核枚举的
+/// 设备编号，内核枚举顺序变化即失效——fallback 见 [open_capslock] 的
+/// read_dir 动态扫描）。
+const CAPSLOCK_LED_FAST_PATH: &str = "/sys/class/leds/input7::capslock/brightness";
+
 /// 一条待主线程注入的输入事件。
 #[derive(Debug, Clone, Copy)]
 pub enum Injection {
@@ -151,8 +158,9 @@ impl AutoDevice {
             app,
             worker,
             play_stop,
-            interval: 100,
-            half_interval: Duration::from_millis(50),
+            interval: DEFAULT_INTERVAL_MS,
+            // 半间隔 = 间隔 / 2（与 [AutoDevice::set_interval] 同款派生语义）。
+            half_interval: Duration::from_millis(DEFAULT_INTERVAL_MS as u64 / 2),
             capslock: open_capslock(),
             prev_loc: (0.0, 0.0),
             #[cfg(feature = "kwin")]
@@ -235,7 +243,7 @@ impl AutoDevice {
 
 /// 打开 CapsLock LED sysfs 节点（clicker Device::new 同款扫描逻辑）。
 fn open_capslock() -> Option<File> {
-    if let Ok(f) = File::open("/sys/class/leds/input7::capslock/brightness") {
+    if let Ok(f) = File::open(CAPSLOCK_LED_FAST_PATH) {
         return Some(f);
     }
     for devices in read_dir("/sys/class/leds").ok()? {

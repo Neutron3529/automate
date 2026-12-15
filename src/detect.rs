@@ -53,12 +53,21 @@ pub enum ObservedTransport {
 }
 
 /// 观测总超时：未命中时轮询上限（DESIGN.md 3.9 流程第 4 步：超时 → Unknown）。
-#[cfg(feature = "x11")]
-const OBSERVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// pub：seat.rs wayland-only 路观测超时同款引用（原硬编码 10s 对齐此值）。
+pub const OBSERVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 轮询间隔（进程树/回调/bridge fd 都是轻查询，100ms 足够跟手）。
 #[cfg(feature = "x11")]
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// WM 替身就绪等待上限（bridge 基线采集前等 x11_bridge.rs 的 WM 替身连接
+/// 就绪；超时照采基线，不阻塞观测）。
+#[cfg(feature = "x11")]
+const WM_READY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// WM 替身就绪轮询间隔（wm_ready 轻查询，50ms 足够跟手）。
+#[cfg(feature = "x11")]
+const WM_READY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// X11 路第二条件的连续确认轮询次数：tree connected socket 且 Wayland 未命中
 /// 需连续这么多轮才判 X11 路，避开 on_new_connection 回调延迟窗口（Wayland
@@ -103,9 +112,9 @@ pub fn observe_transport(
     //    Both）。等待上限 5s（WM 替身就绪通常远快于此；超时则照采基线，
     //    退化为可能误报，不阻塞观测）。
     let bridge_pid = bridge.pid();
-    let wm_deadline = Instant::now() + Duration::from_secs(5);
+    let wm_deadline = Instant::now() + WM_READY_TIMEOUT;
     while !bridge.wm_ready() && Instant::now() < wm_deadline {
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(WM_READY_POLL_INTERVAL);
     }
     let baseline: HashSet<u64> = socket_inodes_of(bridge_pid);
 

@@ -18,6 +18,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+use crate::consts::{FAKEHOME, GAME_DIR, REAL_HOME};
+
 use tracing::{info, warn};
 
 use crate::{debug, env};
@@ -106,8 +108,8 @@ pub fn spawn_target(
         let mut c = Command::new(&wrapper_path);
         c.arg("bwrap");
         c.args(["--dev-bind", "/", "/"])
-            .args(["--bind", "/me/fakehome", "/home/neutron"])
-            .args(["--ro-bind", "/game", "/game"])
+            .args(["--bind", FAKEHOME, REAL_HOME])
+            .args(["--ro-bind", GAME_DIR, GAME_DIR])
             .args(args);
         // uid/gid 设置在 wrapper 上，wrapper exec bwrap 后继承（exec 保留 uid/gid）。
         c.uid(unsafe { libc::getuid() })

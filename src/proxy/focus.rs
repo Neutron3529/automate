@@ -48,6 +48,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::object::NULL_ID;
 use super::wire::Argument;
 
+/// wayland 标准协议接口名（classify_event 聚焦识别用）。
+const IFACE_WL_POINTER: &str = "wl_pointer";
+const IFACE_WL_KEYBOARD: &str = "wl_keyboard";
+
 // ------------------------------------------------------------------
 // 聚焦事件标识（阶段 1：识别结果）
 // ------------------------------------------------------------------
@@ -140,11 +144,11 @@ impl FocusEvent {
 pub fn classify_event(iface_name: &str, opcode: u16) -> Option<FocusEventKind> {
     match (iface_name, opcode) {
         // wl_pointer：enter=0 / leave=1。
-        ("wl_pointer", 0) => Some(FocusEventKind::PointerEnter),
-        ("wl_pointer", 1) => Some(FocusEventKind::PointerLeave),
+        (IFACE_WL_POINTER, 0) => Some(FocusEventKind::PointerEnter),
+        (IFACE_WL_POINTER, 1) => Some(FocusEventKind::PointerLeave),
         // wl_keyboard：enter=1 / leave=2。
-        ("wl_keyboard", 1) => Some(FocusEventKind::KeyboardEnter),
-        ("wl_keyboard", 2) => Some(FocusEventKind::KeyboardLeave),
+        (IFACE_WL_KEYBOARD, 1) => Some(FocusEventKind::KeyboardEnter),
+        (IFACE_WL_KEYBOARD, 2) => Some(FocusEventKind::KeyboardLeave),
         _ => None,
     }
 }

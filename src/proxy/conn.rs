@@ -34,6 +34,32 @@ use super::types::{AppId, KeyCombo, ProxyError, Result, SurfaceId, TapSink, Tran
 use super::wire::{self, Argument, Message};
 
 // ------------------------------------------------------------------
+// 常量（proxy 复用边界内本地定义：不引用 src/consts.rs，见 mod.rs 头注释）
+// ------------------------------------------------------------------
+
+/// registry 握手超时：轮询读 upstream 收齐 globals 的最长等待。
+const REGISTRY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 握手读缓冲：upstream socket 单次 recv_raw 的读入容量。
+const HANDSHAKE_READ_BUF_SIZE: usize = 8192;
+
+/// 握手轮询间隔：non-blocking 读 WouldBlock 时的 sleep 时长。
+const HANDSHAKE_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// 转发循环 poll 超时（ms）：无事件时定期唤醒，检查 stopping 标志。
+const POLL_TIMEOUT_MS: i32 = 200;
+
+/// notify pipe 读缓冲：注入唤醒时一次读空管道。
+const NOTIFY_READ_BUF_SIZE: usize = 64;
+
+/// app/upstream 转发读缓冲：drain 循环单次 recv_raw 的读入容量。
+const READ_BUF_SIZE: usize = 16384;
+
+/// 消息编码缓冲初始容量（Vec::with_capacity）：wayland 消息头 8B + 参数，
+/// 常规消息一次分配够。
+const ENC_BUF_SIZE: usize = 64;
+
+// ------------------------------------------------------------------
 // Conn：单连接共享状态
 // ------------------------------------------------------------------
 
@@ -207,7 +233,7 @@ impl Conn {
 
     /// 编码并写一条消息到 KWin socket（fds 经 SCM_RIGHTS）。
     fn write_upstream(&mut self, msg: &Message, fds: &[OwnedFd]) -> Result<()> {
-        let mut buf = Vec::with_capacity(64);
+        let mut buf = Vec::with_capacity(ENC_BUF_SIZE);
         let mut owned_fds: Vec<OwnedFd> = Vec::new();
         wire::write_message(msg, &mut buf, &mut owned_fds)
             .map_err(|e| ProxyError::Other(format!("encode upstream msg: {e}")))?;
@@ -220,7 +246,7 @@ impl Conn {
 
     /// 编码并写一条消息到 app socket。
     pub(crate) fn write_app(&mut self, msg: &Message, owned_fds: &[OwnedFd]) -> Result<()> {
-        let mut buf = Vec::with_capacity(64);
+        let mut buf = Vec::with_capacity(ENC_BUF_SIZE);
         let mut dup_fds: Vec<OwnedFd> = Vec::new();
         wire::write_message(msg, &mut buf, &mut dup_fds)
             .map_err(|e| ProxyError::Other(format!("encode app msg: {e}")))?;
@@ -342,8 +368,8 @@ fn upstream_handshake(conn: &mut Conn) -> Result<()> {
     conn.write_upstream(&msg, &[])?;
 
     // 轮询读 upstream，收 wl_registry.global 事件（最多 3s）。
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut buf = [0u8; 8192];
+    let deadline = Instant::now() + REGISTRY_HANDSHAKE_TIMEOUT;
+    let mut buf = [0u8; HANDSHAKE_READ_BUF_SIZE];
     loop {
         // 读 upstream socket（含 SCM_RIGHTS fd，这里 registry 握手无 fd）。
         let (n, fds) = match wire::recv_raw(conn.upstream_fd, &mut buf) {
@@ -354,7 +380,7 @@ fn upstream_handshake(conn: &mut Conn) -> Result<()> {
                         "compositor advertised no globals within 3s".into(),
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(HANDSHAKE_POLL_INTERVAL);
                 continue;
             }
             Err(e) => {
@@ -530,7 +556,7 @@ pub(crate) fn run_forward_loop(
                 break;
             }
         }
-        let ret = unsafe { libc::poll(pollfds.as_mut_ptr(), 3, 200) };
+        let ret = unsafe { libc::poll(pollfds.as_mut_ptr(), 3, POLL_TIMEOUT_MS) };
         // 空轮（200ms 超时无事件）不打日志，避免 debug 模式刷屏；有事件才打。
         if dbg && (pollfds[0].revents != 0 || pollfds[1].revents != 0 || pollfds[2].revents != 0) {
             eprintln!(
@@ -549,7 +575,7 @@ pub(crate) fn run_forward_loop(
 
         // 注入唤醒：读空 notify pipe。
         if pollfds[2].revents & libc::POLLIN != 0 {
-            let mut buf = [0u8; 64];
+            let mut buf = [0u8; NOTIFY_READ_BUF_SIZE];
             loop {
                 let n = unsafe { libc::read(notify_r, buf.as_mut_ptr().cast(), buf.len()) };
                 if n <= 0 {
@@ -611,7 +637,7 @@ pub(crate) fn run_forward_loop(
 
 /// 读 app socket，解析消息，逐条转发到 KWin。
 fn drain_app_to_upstream(conn: &mut Conn) -> Result<()> {
-    let mut buf = [0u8; 16384];
+    let mut buf = [0u8; READ_BUF_SIZE];
     loop {
         let (n, fds) = match wire::recv_raw(conn.app_fd, &mut buf) {
             Ok((n, f)) => (n, f),
@@ -993,7 +1019,7 @@ fn broadcast_globals(conn: &mut Conn) -> Result<()> {
 
 /// 读 KWin socket，解析消息，逐条转发到 app。
 fn drain_upstream_to_app(conn: &mut Conn) -> Result<()> {
-    let mut buf = [0u8; 16384];
+    let mut buf = [0u8; READ_BUF_SIZE];
     loop {
         let (n, fds) = match wire::recv_raw(conn.upstream_fd, &mut buf) {
             Ok((n, f)) => (n, f),
@@ -1481,8 +1507,11 @@ impl Conn {
                 _ => {}
             },
             Role::TextInput => match msg.opcode {
+                // zwp_text_input_v3.enable：opcode 1。
                 1 => self.text_input_pending_enabled = true,
+                // zwp_text_input_v3.disable：opcode 2。
                 2 => self.text_input_pending_enabled = false,
+                // zwp_text_input_v3.commit：opcode 7。
                 7 => {
                     self.text_input_commit_serial = self.text_input_commit_serial.wrapping_add(1);
                     self.text_input_enabled = self.text_input_pending_enabled;
@@ -1621,7 +1650,7 @@ fn emit_taps(conn: &mut Conn, role: Role, msg: &Message) {
     let events: Vec<super::types::TappedEvent> = match role {
         Role::Pointer => match msg.opcode {
             2 => {
-                // wl_pointer.motion(time, x, y)
+                // wl_pointer.motion(time, x, y)；wl_fixed 24.8 → f64：÷256.0（2^8）。
                 if let (Some(Argument::Fixed(x)), Some(Argument::Fixed(y))) =
                     (msg.args.get(1), msg.args.get(2))
                 {
@@ -1634,7 +1663,7 @@ fn emit_taps(conn: &mut Conn, role: Role, msg: &Message) {
                 }
             }
             3 => {
-                // wl_pointer.button(serial, time, button, state)
+                // wl_pointer.button(serial, time, button, state)；state=1：pressed。
                 if let (Some(Argument::Uint(btn)), Some(Argument::Uint(state))) =
                     (msg.args.get(2), msg.args.get(3))
                 {
@@ -1647,7 +1676,7 @@ fn emit_taps(conn: &mut Conn, role: Role, msg: &Message) {
         },
         Role::Keyboard => match msg.opcode {
             3 => {
-                // wl_keyboard.key(serial, time, key, state)
+                // wl_keyboard.key(serial, time, key, state)；state=1：pressed。
                 if let (Some(Argument::Uint(key)), Some(Argument::Uint(state))) =
                     (msg.args.get(2), msg.args.get(3))
                 {

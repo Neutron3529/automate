@@ -4,6 +4,10 @@
 //! keycode_for_key 同思路；proxy 负责 keysym -> keycode 注入方向，本表负责
 //! keycode -> keysym 录制方向）。
 
+/// Linux input 按钮码（input-event-codes.h 权威值）：BTN_LEFT = 0x110
+/// （录制/回放样本与 GUI 演示按钮用）。
+pub const BTN_LEFT: u32 = 0x110;
+
 /// 修饰键 keycode -> 修饰位（Linux evdev；左右同义）。
 pub fn modifier_bit(keycode: u32) -> Option<crate::types::ModMask> {
     use crate::types::ModMask;

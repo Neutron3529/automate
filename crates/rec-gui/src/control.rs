@@ -22,6 +22,12 @@ pub const DEFAULT_PORT_DIR: &str = "/me/fakehome/automate";
 /// 端口占用标记文件夹名（与 automate control::PORTS_DIR_NAME 一致）。
 const PORTS_DIR_NAME: &str = "ports";
 
+/// 控制平面读/写超时（读 banner/响应 + 写命令共用；避免 GUI 卡死在不可达端口）。
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// banner 行数（协议规定：ready + commands 共 2 行，见模块头注释）。
+const BANNER_LINE_COUNT: usize = 2;
+
 /// 检查 pid 是否存活（Linux /proc/<pid> 存在 = 存活；不存在 = 进程已退出）。
 ///
 /// 用途：端口文件（ports/<port>）内容 = automate 进程 pid，读取方据此判断
@@ -75,7 +81,7 @@ pub fn test_connect(host: &str, port: &str) -> Result<Vec<String>, String> {
     let stream = connect(host, port)?;
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut banner = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..BANNER_LINE_COUNT {
         let mut line = String::new();
         match reader.read_line(&mut line) {
             Ok(0) => break,
@@ -92,7 +98,7 @@ pub fn send_cmd(host: &str, port: &str, cmd: &str) -> Result<String, String> {
     let stream = connect(host, port)?;
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     // 读 banner（2 行）。
-    for _ in 0..2 {
+    for _ in 0..BANNER_LINE_COUNT {
         let mut line = String::new();
         let _ = reader.read_line(&mut line);
     }
@@ -114,10 +120,10 @@ fn connect(host: &str, port: &str) -> Result<TcpStream, String> {
     let stream = TcpStream::connect(&addr)
         .map_err(|e| format!("connect {addr}: {e}"))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(IO_TIMEOUT))
         .map_err(|e| e.to_string())?;
     stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
+        .set_write_timeout(Some(IO_TIMEOUT))
         .map_err(|e| e.to_string())?;
     Ok(stream)
 }

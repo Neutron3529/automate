@@ -36,6 +36,21 @@ use std::thread;
 mod x11_proto;
 use x11_proto::{event_len, get_image_reply_payload, parse_reply, parse_request, GET_IMAGE_REQUEST};
 
+use automate::consts::X11_UNIX_DIR;
+
+/// listen backlog（抽象 socket 监听队列上限）。
+const LISTEN_BACKLOG: libc::c_int = 8;
+/// X11 MIT-MAGIC-COOKIE-1 认证名（含结尾 \0，X 协议 auth-name 格式）。
+const MIT_MAGIC_COOKIE_NAME: &[u8] = b"MIT-MAGIC-COOKIE-1\0";
+/// 缺省 listen display 号（无命令行参数时）。
+const DEFAULT_LISTEN_DISPLAY: &str = "91";
+/// 缺省 upstream display 号（KWin Xwayland，无命令行参数时）。
+const DEFAULT_UPSTREAM_DISPLAY: &str = "0";
+/// Xauthority 文件名（HOME 下的 .Xauthority）。
+const XAUTHORITY_FILE_NAME: &str = ".Xauthority";
+/// capture PPM 输出目录（原型工作目录约定；日后可改动态获取）。
+const CAPTURE_OUTPUT_DIR: &str = "/me/test";
+
 /// capture 状态（GetImage 请求记录 + 像素收集）。
 struct CaptureState {
     width: u16,
@@ -52,7 +67,7 @@ fn bind_abstract(display: &str) -> std::io::Result<UnixListener> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let name = format!("/tmp/.X11-unix/X{display}");
+    let name = format!("{}/X{display}", X11_UNIX_DIR);
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
     // abstract namespace：sun_path[0] = 0，名字从 sun_path[1] 开始（无结尾 \0）。
@@ -73,7 +88,7 @@ fn bind_abstract(display: &str) -> std::io::Result<UnixListener> {
         unsafe { libc::close(fd) };
         return Err(e);
     }
-    if unsafe { libc::listen(fd, 8) } < 0 {
+    if unsafe { libc::listen(fd, LISTEN_BACKLOG) } < 0 {
         let e = std::io::Error::last_os_error();
         unsafe { libc::close(fd) };
         return Err(e);
@@ -89,7 +104,7 @@ fn connect_abstract(display: &str) -> std::io::Result<UnixStream> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let name = format!("/tmp/.X11-unix/X{display}");
+    let name = format!("{}/X{display}", X11_UNIX_DIR);
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
     for (i, &b) in name.as_bytes().iter().enumerate() {
@@ -181,7 +196,7 @@ fn build_xconnect(cookie: &[u8]) -> Vec<u8> {
     // nbytesAuthString*4 bytes；CheckAuthorization name_length = nbytesAuthProto 原值
     // （os/auth.c protocols[0].name_length = 18）。故 units 设 18/16，字段填
     // name+\0+pad 到 72 / cookie+pad 到 64。
-    let auth_name = b"MIT-MAGIC-COOKIE-1\0";
+    let auth_name = MIT_MAGIC_COOKIE_NAME;
     let mut out = Vec::with_capacity(160);
     out.push(b'l'); // byte-order: little-endian
     out.push(0); // pad
@@ -274,14 +289,14 @@ fn relay_setup(r: &mut impl Read, w: &mut impl Write) -> std::io::Result<()> {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let listen = args.next().unwrap_or_else(|| "91".to_string());
-    let upstream = args.next().unwrap_or_else(|| "0".to_string());
+    let listen = args.next().unwrap_or_else(|| DEFAULT_LISTEN_DISPLAY.to_string());
+    let upstream = args.next().unwrap_or_else(|| DEFAULT_UPSTREAM_DISPLAY.to_string());
     let cookie_hex = args.next();
 
     // cookie：优先命令行 hex 参数（原型验证用，XAUTHORITY 格式非标准解析困难）；
     // 缺省读 XAUTHORITY（缺省 ~/.Xauthority）解析 upstream display 的 cookie。
     let xauth = std::env::var("XAUTHORITY")
-        .unwrap_or_else(|_| format!("{}/.Xauthority", std::env::var("HOME").unwrap_or_default()));
+        .unwrap_or_else(|_| format!("{}/{}", std::env::var("HOME").unwrap_or_default(), XAUTHORITY_FILE_NAME));
     let up_num: u32 = upstream.parse().unwrap_or(0);
     let cookie = match cookie_hex {
         Some(hex) => match hex_decode(&hex) {
@@ -434,7 +449,7 @@ fn relay_one(app_stream: UnixStream, upstream: &str, cookie: &[u8]) -> std::io::
 
 /// capture 像素存 PPM（depth 32 RGBA -> RGB；非 32 存 raw + 警告）。
 fn save_capture_ppm(cap: &CaptureState) {
-    let path = format!("/me/test/x11_relay_capture_{}x{}.ppm", cap.width, cap.height);
+    let path = format!("{}/x11_relay_capture_{}x{}.ppm", CAPTURE_OUTPUT_DIR, cap.width, cap.height);
     if cap.depth != 32 {
         eprintln!(
             "x11_relay: capture depth={} (expect 32), raw pixels {} bytes -> {} (no ppm)",

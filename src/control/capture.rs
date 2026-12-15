@@ -19,6 +19,9 @@ use std::path::Path;
 
 use crate::proxy::types::CapturedFrame;
 
+/// RGB 每像素字节数（行主序紧凑布局；见模块注释「RGB 行主序 width*height*3」）。
+const BYTES_PER_PIXEL: usize = 3;
+
 /// 分辨率 area（i64 防溢出；None = 未渲染/无 attached buffer，视为 0）。
 ///
 /// capture_10/capture_all 排序依据 + 分辨率自动规则比较依据。
@@ -68,7 +71,7 @@ pub fn average_pool(frame: &CapturedFrame, m: usize, n: usize) -> CapturedFrame 
     let n = n.max(1);
     let ow = w.div_ceil(m);
     let oh = h.div_ceil(n);
-    let mut rgb = vec![0u8; ow * oh * 3];
+    let mut rgb = vec![0u8; ow * oh * BYTES_PER_PIXEL];
     for oy in 0..oh {
         let y0 = oy * n;
         let y1 = (y0 + n).min(h);
@@ -81,14 +84,14 @@ pub fn average_pool(frame: &CapturedFrame, m: usize, n: usize) -> CapturedFrame 
             let mut cnt = 0u64;
             for y in y0..y1 {
                 for x in x0..x1 {
-                    let p = (y * w + x) * 3;
+                    let p = (y * w + x) * BYTES_PER_PIXEL;
                     sr += frame.rgb[p] as u64;
                     sg += frame.rgb[p + 1] as u64;
                     sb += frame.rgb[p + 2] as u64;
                     cnt += 1;
                 }
             }
-            let q = (oy * ow + ox) * 3;
+            let q = (oy * ow + ox) * BYTES_PER_PIXEL;
             if cnt > 0 {
                 rgb[q] = (sr / cnt) as u8;
                 rgb[q + 1] = (sg / cnt) as u8;
@@ -101,7 +104,7 @@ pub fn average_pool(frame: &CapturedFrame, m: usize, n: usize) -> CapturedFrame 
         height: oh as u32,
         rgb,
         // pooling 后无 shm padding：stride = 宽 * 3（行主序紧凑）。
-        stride: (ow * 3) as u32,
+        stride: (ow * BYTES_PER_PIXEL) as u32,
     }
 }
 

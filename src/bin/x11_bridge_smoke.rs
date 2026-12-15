@@ -33,6 +33,8 @@ use automate::proxy::{KeyCombo, ModMask, ProxySeat, SeatConfig, X11Bridge};
 const XMESSAGE: &str = "/usr/bin/xmessage";
 /// Wayland 测试 app：test-client 二进制（workspace target 目录）。
 const TEST_CLIENT: &str = "/me/test/automate/target/debug/automate-test-client";
+/// upstream probe 失败时的 fallback 几何（640x480 @ 96dpi，Xwayland 缺省）。
+const FALLBACK_GEOMETRY: ((u32, u32), u32) = ((640, 480), 96);
 
 fn main() {
     println!("== automate x11_bridge_smoke（Phase 4：X11 bridge + transport 观测）==");
@@ -76,7 +78,7 @@ fn main() {
         Ok(info) => ((info.phys_width, info.phys_height), info.dpi),
         Err(e) => {
             eprintln!("WARN: upstream probe failed, fallback 640x480 @ 96dpi: {e}");
-            ((640, 480), 96)
+            FALLBACK_GEOMETRY
         }
     };
     println!("[bridge] geometry={}x{} dpi={}", geom.0, geom.1, dpi);
@@ -92,7 +94,9 @@ fn main() {
 
     // ---- 阶段 2：验证 socket 方案 B（fakehome socket + symlink）----
     let n = bridge.display_number();
-    let symlink_path = format!("/tmp/.X11-unix/X{n}");
+    let symlink_path = format!("{}/X{n}", consts::X11_UNIX_DIR);
+    // X11 协议标准 lock 路径（与 x11_bridge.rs 的 X_LOCK_FILE_PATTERN 同模式；
+    // format! 首参须字面量、proxy 私有模板不可引用，故此处保留字面量）。
     let lock_path = format!("/tmp/.X{n}-lock");
     let socket_path = bridge.socket_path().to_path_buf();
 

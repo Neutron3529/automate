@@ -35,11 +35,35 @@ use super::ProxySeat;
 /// X11 标准 socket 目录（X 协议约定，非 automate 专属常量，故不引用 consts）。
 const X11_UNIX_DIR: &str = "/tmp/.X11-unix";
 
+/// X socket 权限模式（socket_dir 与 socket 实体均 0700 归 neutron，DESIGN.md 8.8）。
+const SOCKET_DIR_MODE: u32 = 0o700;
+
 /// Xwayland 启动等待超时（-displayfd 回写 + 初始化；实测 2s 内，留足余量）。
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// display 号探测上限（0/1 通常被 KWin XWayland 占用，从 2 开始扫）。
 const MAX_DISPLAY: u32 = 32;
+
+/// bridge Xwayland 二进制路径的环境变量名（调试开关，覆盖默认值）。
+const ENV_XWAYLAND_BIN: &str = "AUTOMATE_XWAYLAND_BIN";
+
+/// 默认 bridge Xwayland 二进制名（走 PATH）。
+const DEFAULT_XWAYLAND_BIN: &str = "Xwayland";
+
+/// 软件渲染回退开关的环境变量名（=1 强制软件渲染）。
+const ENV_X11_NO_GLAMOR: &str = "AUTOMATE_X11_NO_GLAMOR";
+
+/// -displayfd 回写缓冲大小（轮询 read；内容 = display 号文本）。
+const DISPLAYFD_BUF_SIZE: usize = 32;
+
+/// 轮询间隔（displayfd 回写等待 / SIGTERM 退出等待共用）。
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// X lock 文件路径模板（/tmp/.X<N>-lock；{} 为 display 号）。
+const X_LOCK_FILE_PATTERN: &str = "/tmp/.X{}-lock";
+
+/// SIGTERM 后等待子进程优雅退出的时长（超时 SIGKILL 兜底）。
+const TERM_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 
 // ------------------------------------------------------------------
 // X 协议「WM 替身」（见 DESIGN.md 3.5 / 8.4；rootless 模式的窗口管理）
@@ -117,6 +141,22 @@ const FOCUS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 焦点管理线程 read 超时（轮询 stop 标志用，避免 read 阻塞无法退出）。
 const FOCUS_READ_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// WM 替身线程名（调试/排查用）。
+const WM_THREAD_NAME: &str = "automate-x11-wm";
+
+/// X 事件读取缓冲大小（事件头 ≥12 bytes 才有效）。
+const X_EVENT_BUF_SIZE: usize = 32;
+
+/// X_QueryExtension 响应读取缓冲大小（固定 32 bytes GenericReply 头）。
+const RESPONSE_BUF_SIZE: usize = 32;
+
+/// x_query_screen_info 读取 Setup 响应的超时。
+const SCREEN_INFO_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 放置 WM 的客户窗口坐标（root 左上角 0,0；XConfigureWindow 的 x/y 参数）。
+const WINDOW_PLACE_X: i32 = 0;
+const WINDOW_PLACE_Y: i32 = 0;
+
 /// 独立 Xwayland 进程管理（无认证 + socket 路径管理 + kill，DESIGN.md 3.5）。
 pub struct X11Bridge {
     /// bridge Xwayland 子进程（kill 后置 None，幂等）。
@@ -168,14 +208,13 @@ impl X11Bridge {
                 socket_dir.display()
             ))
         })?;
-        std::fs::set_permissions(socket_dir, std::fs::Permissions::from_mode(0o700)).map_err(
-            |e| {
+        std::fs::set_permissions(socket_dir, std::fs::Permissions::from_mode(SOCKET_DIR_MODE))
+            .map_err(|e| {
                 ProxyError::X11Bridge(format!(
                     "could not restrict socket dir {}: {e}",
                     socket_dir.display()
                 ))
-            },
-        )?;
+            })?;
 
         // 2. 探测空闲 display 号（Xwayland -displayfd 自动分配可能撞号，
         //    实测不传 :N 时回写 0 会撞 KWin XWayland，故显式探测 + 显式指定）。
@@ -191,14 +230,13 @@ impl X11Bridge {
             ))
         })?;
         // socket 权限 0700（DESIGN.md 8.8）。
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o700)).map_err(
-            |e| {
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(SOCKET_DIR_MODE))
+            .map_err(|e| {
                 let _ = std::fs::remove_file(&socket_path);
                 ProxyError::X11Bridge(format!(
                     "could not restrict X socket permissions: {e}"
                 ))
-            },
-        )?;
+            })?;
 
         // 4. displayfd pipe：Xwayland 把 display 号写入 w，我们从 r 读。
         let mut fds: [RawFd; 2] = [0; 2];
@@ -225,7 +263,7 @@ impl X11Bridge {
         let mut cmd = Command::new(
             // 调试开关：AUTOMATE_XWAYLAND_BIN 覆盖 bridge Xwayland 二进制路径
             // （默认 "Xwayland" 走 PATH；调试期可指向带符号编译版，gdb 分析用）。
-            std::env::var("AUTOMATE_XWAYLAND_BIN").unwrap_or_else(|_| "Xwayland".to_string()),
+            std::env::var(ENV_XWAYLAND_BIN).unwrap_or_else(|_| DEFAULT_XWAYLAND_BIN.to_string()),
         );
         // rootful 模式（主人裁定，见 DESIGN.md 3.5 / 8.8）：不带 -rootless，Xwayland
         // 自身创建 root window 的全屏 Wayland surface（xdg_toplevel），X 窗口在 root
@@ -288,7 +326,7 @@ impl X11Bridge {
         //
         // 回退开关：AUTOMATE_X11_NO_GLAMOR=1 时强制软件渲染（保留原行为，供
         // 排查/回退用；默认不设 = glamor 渲染）。
-        if std::env::var("AUTOMATE_X11_NO_GLAMOR").ok().as_deref() == Some("1") {
+        if std::env::var(ENV_X11_NO_GLAMOR).ok().as_deref() == Some("1") {
             cmd.env("XWAYLAND_NO_GLAMOR", "1");
         }
         // -fullscreen（无条件，见上方注释）：rootful surface 全屏化（盖住任务栏 +
@@ -332,7 +370,7 @@ impl X11Bridge {
         let mut display: Option<u32> = None;
         let deadline = Instant::now() + SPAWN_TIMEOUT;
         while Instant::now() < deadline {
-            let mut buf = [0u8; 32];
+            let mut buf = [0u8; DISPLAYFD_BUF_SIZE];
             // SAFETY: buf 合法，read 写入 buf；O_NONBLOCK 下未就绪返回 EAGAIN。
             let n = unsafe { libc::read(read_fd.as_fd().as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
             if n > 0 {
@@ -350,7 +388,7 @@ impl X11Bridge {
                     "Xwayland exited before writing displayfd (status {status})"
                 )));
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(POLL_INTERVAL);
         }
         let Some(display) = display else {
             let _ = std::fs::remove_file(&socket_path);
@@ -392,7 +430,7 @@ impl X11Bridge {
         //    取决于版本，实测 rootless -listenfd 模式不创建，我们创建防冲突）。
         //    注意：必须在 Xwayland 启动成功后创建——启动前创建会被 Xwayland
         //    的 lock 冲突检查拒绝。
-        let lock_path = PathBuf::from(format!("/tmp/.X{display}-lock"));
+        let lock_path = x_lock_path(display);
         let _ = std::fs::write(&lock_path, format!("{}", child.id()));
 
         // 9. symlink（/tmp/.X11-unix/X<N> -> socket 实体）。
@@ -478,11 +516,11 @@ impl X11Bridge {
         if let Some(mut child) = self.child.take() {
             // SAFETY: child.id() 是本 bridge 启动的进程 pid，SIGTERM 合法。
             unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + TERM_GRACE_TIMEOUT;
             while Instant::now() < deadline {
                 match child.try_wait() {
                     Ok(Some(_)) => break,
-                    Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                    Ok(None) => std::thread::sleep(POLL_INTERVAL),
                     Err(_) => break,
                 }
             }
@@ -498,12 +536,18 @@ impl X11Bridge {
     }
 }
 
+/// X lock 文件路径（/tmp/.X<N>-lock）。`format!` 首参须为字面量（const 模板
+/// 不能直接作格式串），故经 replace 展开 X_LOCK_FILE_PATTERN 的 `{}` 占位。
+fn x_lock_path(display: u32) -> PathBuf {
+    PathBuf::from(X_LOCK_FILE_PATTERN.replace("{}", &display.to_string()))
+}
+
 /// 探测空闲 display 号：扫 /tmp/.X11-unix/X<N>（socket 实体）与 /tmp/.X<N>-lock
 /// （lock 文件），两者都不存在才算空闲。0/1 通常被 KWin XWayland 占用。
 fn find_free_display_number() -> Result<u32> {
     for n in 2..=MAX_DISPLAY {
         let socket = Path::new(X11_UNIX_DIR).join(format!("X{n}"));
-        let lock = PathBuf::from(format!("/tmp/.X{n}-lock"));
+        let lock = x_lock_path(n);
         if !socket.exists() && !lock.exists() {
             return Ok(n);
         }
@@ -533,7 +577,7 @@ fn spawn_focus_manager(
     let stop_clone = stop.clone();
     let wm_ready_clone = wm_ready.clone();
     let handle = std::thread::Builder::new()
-        .name("automate-x11-wm".into())
+        .name(WM_THREAD_NAME.into())
         .spawn(move || focus_manager_loop(&socket_path, stop_clone, wm_ready_clone))
         .expect("could not start the x11 wm替身 thread");
     (stop, handle)
@@ -590,7 +634,7 @@ fn focus_manager_loop(
     //     X11 路基线采集前等待此标志，确保该连接落入基线不被误判。
     wm_ready.store(true, Ordering::Release);
     // 6. 事件循环：CreateNotify -> redirect；MapNotify -> XSetInputFocus。
-    let mut buf = [0u8; 32];
+    let mut buf = [0u8; X_EVENT_BUF_SIZE];
     loop {
         if stop.load(Ordering::Acquire) {
             break;
@@ -744,7 +788,7 @@ pub struct XScreenInfo {
 /// 的 roots_offset）。
 pub fn x_query_screen_info(socket_path: &Path) -> Option<XScreenInfo> {
     let mut stream = UnixStream::connect(socket_path).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(SCREEN_INFO_READ_TIMEOUT));
     let info = x_connect_setup(&mut stream)?;
     if info.len() < 32 {
         return None;
@@ -852,7 +896,7 @@ fn x_query_extension(stream: &mut UnixStream, name: &str) -> Option<u8> {
     stream.write_all(&req).ok()?;
     stream.flush().ok()?;
 
-    let mut resp = [0u8; 32];
+    let mut resp = [0u8; RESPONSE_BUF_SIZE];
     read_exact(stream, &mut resp).ok()?;
     if resp[0] != 1 {
         return None; // type != X_Reply（错误响应等）。
@@ -921,7 +965,7 @@ fn spawn_placement_wm(
     let stop_clone = stop.clone();
     let wm_ready_clone = wm_ready.clone();
     let handle = std::thread::Builder::new()
-        .name("automate-x11-wm".into())
+        .name(WM_THREAD_NAME.into())
         .spawn(move || placement_wm_loop(&socket_path, geom, stop_clone, wm_ready_clone))
         .expect("could not start the x11 placement wm thread");
     (stop, handle)
@@ -983,12 +1027,19 @@ fn placement_wm_loop(
     //    map 时兜底处理）。
     if let Some(children) = x_query_tree(&mut stream, root) {
         for win in children {
-            let _ = x_configure_window(&mut stream, win, 0, 0, geom.0, geom.1);
+            let _ = x_configure_window(
+                &mut stream,
+                win,
+                WINDOW_PLACE_X,
+                WINDOW_PLACE_Y,
+                geom.0,
+                geom.1,
+            );
         }
     }
     // 6. 事件循环：MapRequest -> ConfigureWindow 全屏放置。其他事件忽略
     //    （MapNotify/ConfigureNotify/UnmapNotify 等放置 WM 不需要处理）。
-    let mut buf = [0u8; 32];
+    let mut buf = [0u8; X_EVENT_BUF_SIZE];
     loop {
         if stop.load(Ordering::Acquire) {
             break;
@@ -1002,7 +1053,14 @@ fn placement_wm_loop(
                 let event_type = buf[0];
                 let window = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
                 if event_type == MAP_REQUEST_EVENT && window != 0 {
-                    let _ = x_configure_window(&mut stream, window, 0, 0, geom.0, geom.1);
+                    let _ = x_configure_window(
+                        &mut stream,
+                        window,
+                        WINDOW_PLACE_X,
+                        WINDOW_PLACE_Y,
+                        geom.0,
+                        geom.1,
+                    );
                     // configure 后必须 XMapWindow 真正映射窗口（有 WM 接管时
                     // XMapWindow 只发 MapRequest，WM 不 map 则窗口停 IsUnmapped
                     // 黑屏，见函数头注释）。

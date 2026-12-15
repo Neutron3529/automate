@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use automate::recording::RecTappedEvent as TappedEvent;
 use automate::recording::{
     parse_recording, replay, RecCommand, RecKeyCombo, RecState, Recorder, Recording, RecordEvent,
-    ReplayError, ReplayTarget,
+    RECORDING_VERSION, ReplayError, ReplayTarget,
 };
 
 /// test-client / 真实注入用的按钮码（Linux input 码 BTN_LEFT）。
@@ -121,7 +121,7 @@ fn test_roundtrip() {
     rec.save(&path).expect("save 失败");
     let parsed = parse_recording(&path).expect("parse 失败");
     std::fs::remove_file(&path).ok();
-    assert_eq!(parsed.version, 1);
+    assert_eq!(parsed.version, RECORDING_VERSION);
     assert_eq!(parsed.pacing, 1.0);
     assert_eq!(parsed.events.len(), 4);
     assert_eq!(parsed.events, rec.events());
@@ -255,7 +255,7 @@ fn test_mark() {
 /// ts 加偏移保证单调；坐标不变）。
 fn test_loop() {
     let rec = Recording {
-        version: 1,
+        version: RECORDING_VERSION,
         events: vec![
             RecordEvent::Motion {
                 x: 0.0,
@@ -300,7 +300,7 @@ fn test_loop() {
 /// c3. scale_gap 间隔调整：后续事件间隔 × factor（10ms × 0.5 = 5ms）。
 fn test_scale_gap() {
     let rec = Recording {
-        version: 1,
+        version: RECORDING_VERSION,
         events: vec![
             RecordEvent::Motion {
                 x: 0.0,
@@ -339,7 +339,7 @@ fn test_scale_gap() {
 /// 细分多步（span=100ms → steps=ceil(100/16)=7 → 中间 6 点）。
 fn test_interp() {
     let rec = Recording {
-        version: 1,
+        version: RECORDING_VERSION,
         events: vec![
             RecordEvent::Motion {
                 x: 0.0,
@@ -383,7 +383,7 @@ fn test_interp() {
 /// d. 输入闸门：replay 前 set_input_gate(false)、毕 set_input_gate(true)。
 fn test_gate() {
     let rec = Recording {
-        version: 1,
+        version: RECORDING_VERSION,
         events: vec![],
         pacing: 1.0,
     };

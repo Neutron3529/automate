@@ -38,12 +38,18 @@ use std::{
 };
 
 use automate::{
-    control::{self, device::{Injection, InjectionQueue}},
-    proxy::{CapturedFrame, SeatConfig as ProxySeatConfig},
+    control::{self, device::{BTN_LEFT, Injection, InjectionQueue}},
+    proxy::{CapturedFrame, keycode_for_key, SeatConfig as ProxySeatConfig},
     recording::{Recorder, RECORDING_VERSION},
     seat::{AutomateSeat, LaunchCmd, LaunchOpts, SeatConfig},
 };
 use calloop::EventLoop;
+
+/// 端口落盘目录环境变量名（仅 --features debug 构建读取，见 tmp_port_dir）。
+const PORT_DIR_ENV: &str = "AUTOMATE_PORT_DIR";
+
+/// 端口目录下信息文件名（含构建时间戳等运行信息，read 方发现端口用）。
+const INFO_FILE_NAME: &str = "info.json";
 
 fn test_client_path() -> String {
     format!("{}/target/debug/automate-test-client", env!("CARGO_MANIFEST_DIR"))
@@ -97,7 +103,7 @@ fn main() {
     let port_dir = tmp_port_dir();
     #[cfg(feature = "debug")]
     // Safety: 单线程初始化阶段（spawn_server 之前）设环境变量。
-    unsafe { std::env::set_var("AUTOMATE_PORT_DIR", &port_dir) };
+    unsafe { std::env::set_var(PORT_DIR_ENV, &port_dir) };
     #[cfg(not(feature = "debug"))]
     let port_dir = control::PORT_FILE_DIR.to_string();
 
@@ -115,7 +121,7 @@ fn main() {
     // 验证端口占用标记落盘（ports/<port>，文件名 = 端口号，内容 = pid；
     // 旧 port/pid 文件已废弃——主人裁定 2026-12-11）。
     let port_file = Path::new(&port_dir).join(control::PORTS_DIR_NAME).join(port.to_string());
-    let info_file = Path::new(&port_dir).join("info.json");
+    let info_file = Path::new(&port_dir).join(INFO_FILE_NAME);
     let content = std::fs::read_to_string(&port_file).unwrap_or_default();
     println!(
         "[ok?] 端口落盘: ports/{port}={} 内容pid={} info.json={}",
@@ -154,16 +160,17 @@ fn main() {
     // capture 对比不适用；Button 注入链路由 rec replay 的 done 响应程序化验证（下方），
     // 此处 queue.push + test-client stdout 日志（CLICK）人工确认。
     println!("[inject] Button(0x110 press/release) -> 消费线程 -> inject_button（stdout 应打印 CLICK button=272）");
-    queue.push(Injection::Button { btn: 0x110, pressed: true });
-    queue.push(Injection::Button { btn: 0x110, pressed: false });
+    queue.push(Injection::Button { btn: BTN_LEFT, pressed: true });
+    queue.push(Injection::Button { btn: BTN_LEFT, pressed: false });
     std::thread::sleep(Duration::from_millis(400));
     println!("[ok] Button 注入后端（Injection -> ControlledApp.inject_button，消费线程 drain）");
 
     // 3c. Key 注入 -> test-client KEY press raw=44 utf8=Some("z")（日志 inherit stdout）。
     // keycode 44 = z（evdev 权威表；Injection::Key 经 recording::keycode_to_key -> KeyCombo）。
     println!("[inject] Key(44=z) -> inject_key（keycode -> KeyCombo 权威 evdev 表；stdout 应打印 utf8=Some(\"z\")）");
-    queue.push(Injection::Key { code: 44, pressed: true });
-    queue.push(Injection::Key { code: 44, pressed: false });
+    let key_z = keycode_for_key("z").expect("z keycode 权威映射（evdev 表）");
+    queue.push(Injection::Key { code: key_z, pressed: true });
+    queue.push(Injection::Key { code: key_z, pressed: false });
     std::thread::sleep(Duration::from_millis(300));
     println!("[ok] Key 注入后端（Injection -> keycode_to_key -> inject_key）");
 
@@ -234,11 +241,13 @@ fn main() {
     let replay_path = format!("{rec_dir}/replay.json");
     std::fs::write(
         &replay_path,
-        r#"{"version": 1, "events": [
-            {"Motion": {"x": 240.0, "y": 160.0, "ts_ms": 0, "interp": false}},
-            {"Button": {"btn": 272, "pressed": true, "ts_ms": 100}},
-            {"Button": {"btn": 272, "pressed": false, "ts_ms": 200}}
-        ], "pacing": 1.0}"#,
+        format!(
+            r#"{{"version": {RECORDING_VERSION}, "events": [
+                {{"Motion": {{"x": 240.0, "y": 160.0, "ts_ms": 0, "interp": false}}}},
+                {{"Button": {{"btn": {BTN_LEFT}, "pressed": true, "ts_ms": 100}}}},
+                {{"Button": {{"btn": {BTN_LEFT}, "pressed": false, "ts_ms": 200}}}}
+            ], "pacing": 1.0}}"#
+        ),
     )
     .expect("write replay json");
     let resp = client.send(&format!("rec replay {replay_path}"));
@@ -253,7 +262,9 @@ fn main() {
     // ---- 6. play 指令验证（阶段 2：批量指令 JSON -> 子线程异步回放）----
     println!("\n== play 指令（批量指令 JSON，子线程异步回放）==");
     // 有限循环（loop=1）：Motion + Button 点击（与 rec replay 同款事件）。
-    let play_json = r#"{"version":1,"loop":1,"events":[{"Motion":{"x":240.0,"y":160.0,"ts_ms":0,"interp":false}},{"Button":{"btn":272,"pressed":true,"ts_ms":100}},{"Button":{"btn":272,"pressed":false,"ts_ms":200}}],"pacing":1.0}"#;
+    let play_json = format!(
+        r#"{{"version":{RECORDING_VERSION},"loop":1,"events":[{{"Motion":{{"x":240.0,"y":160.0,"ts_ms":0,"interp":false}}}},{{"Button":{{"btn":{BTN_LEFT},"pressed":true,"ts_ms":100}}}},{{"Button":{{"btn":{BTN_LEFT},"pressed":false,"ts_ms":200}}}}],"pacing":1.0}}"#
+    );
     let resp = client.send(&format!("play {play_json}"));
     println!("[play] submit -> {resp}");
     assert!(resp.contains("play submitted"), "play 提交失败: {resp}");

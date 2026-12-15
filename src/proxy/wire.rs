@@ -21,6 +21,14 @@ use std::rc::Rc;
 
 use super::interface::ArgType;
 
+/// 编码后单条消息总长度上限（usize，含 8 字节头）。注：wire 头 length 字段
+/// 实为 16 位（`(length << 16) | opcode`），此上限只拦截编码总长溢出 u32
+/// ——语义存疑但保持既有值不变（行为不变原则）。
+const MAX_ENCODED_TOTAL: usize = 0xffff_ffff;
+
+/// recvmsg 控制消息（SCM_RIGHTS）缓冲区大小（字节）。
+const SCM_RIGHTS_CMSG_BUF_SIZE: usize = 256;
+
 /// 解析 / 编码错误。
 #[derive(Debug)]
 pub enum WireError {
@@ -254,7 +262,7 @@ pub fn write_message(
     }
 
     let total = buf.len() - header_start;
-    if total > 0xffff_ffff {
+    if total > MAX_ENCODED_TOTAL {
         return Err(WireError::BufferTooSmall);
     }
     // 回头填头：sender_id + (length << 16 | opcode)。
@@ -289,7 +297,7 @@ unsafe fn recv_with_fds(
     // cmsgbuf 是本函数栈上构造的合法 C 结构；recvmsg 的 fd 参数由调用方保证
     // 有效；控制消息解析按 libc SCM_RIGHTS 约定（cmsg 链格式正确）。
     unsafe {
-        let mut cmsgbuf = [0u8; 256];
+        let mut cmsgbuf = [0u8; SCM_RIGHTS_CMSG_BUF_SIZE];
         let mut iov = iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
         let mut msg: msghdr = std::mem::zeroed();
         msg.msg_iov = &mut iov;

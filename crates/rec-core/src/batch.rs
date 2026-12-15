@@ -28,7 +28,7 @@ use std::num::NonZeroUsize;
 
 use serde::{Deserialize, Serialize, de::Deserializer, ser::Serializer};
 
-use crate::types::{RecordEvent, Recording, RECORDING_VERSION};
+use crate::types::{RecordEvent, Recording, DEFAULT_PACING, RECORDING_VERSION};
 
 // ------------------------------------------------------------------
 // 循环次数（JSON u64，0 = 无限循环；Rust 侧 Option<NonZeroUsize>）
@@ -118,7 +118,7 @@ pub struct BatchPlan {
 }
 
 fn default_pacing() -> f32 {
-    1.0
+    DEFAULT_PACING
 }
 
 impl Default for LoopCount {
@@ -177,12 +177,13 @@ pub fn parse_batch_plan(json: &str) -> Result<BatchPlan, BatchPlanError> {
 mod tests {
     use super::*;
     use crate::types::{KeyCombo, ModMask};
+    use crate::keycode::BTN_LEFT;
 
     /// 最小事件样本（Motion + Button + Key，serde tag 默认形态）。
     fn sample_events() -> Vec<RecordEvent> {
         vec![
             RecordEvent::Motion { x: 10.0, y: 20.0, ts_ms: 0, interp: false },
-            RecordEvent::Button { btn: 0x110, pressed: true, ts_ms: 100 },
+            RecordEvent::Button { btn: BTN_LEFT, pressed: true, ts_ms: 100 },
             RecordEvent::Key {
                 combo: KeyCombo { modifiers: ModMask::CTRL, key: "a".to_string() },
                 pressed: true,

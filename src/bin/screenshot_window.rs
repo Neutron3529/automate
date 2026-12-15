@@ -11,6 +11,14 @@ use std::os::fd::{FromRawFd, OwnedFd as StdOwnedFd};
 use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::{OwnedFd, OwnedValue};
 
+/// KWin ScreenShot2 D-Bus 接口常量（与 src/control/screenshot_dbus.rs 的
+/// SCREENSHOT2_DEST / SCREENSHOT2_PATH / SCREENSHOT2_IFACE / METHOD_WINDOW
+/// 一致；screenshot_dbus 为私有模块（无 pub），bin 无法引用，故本地定义）。
+const SCREENSHOT2_DEST: &str = "org.kde.KWin.ScreenShot2";
+const SCREENSHOT2_PATH: &str = "/org/kde/KWin/ScreenShot2";
+const SCREENSHOT2_IFACE: &str = "org.kde.KWin.ScreenShot2";
+const METHOD_WINDOW: &str = "CaptureWindow";
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 2 {
@@ -41,9 +49,9 @@ fn capture_window(window_uuid: &str) -> Result<(Vec<u8>, u32, u32), String> {
     let conn = Connection::session().map_err(|e| e.to_string())?;
     let proxy = Proxy::new(
         &conn,
-        "org.kde.KWin.ScreenShot2",
-        "/org/kde/KWin/ScreenShot2",
-        "org.kde.KWin.ScreenShot2",
+        SCREENSHOT2_DEST,
+        SCREENSHOT2_PATH,
+        SCREENSHOT2_IFACE,
     )
     .map_err(|e| e.to_string())?;
 
@@ -61,7 +69,7 @@ fn capture_window(window_uuid: &str) -> Result<(Vec<u8>, u32, u32), String> {
         std::collections::HashMap::new();
     let fd_arg = OwnedFd::from(write_fd);
     let reply: std::collections::HashMap<String, OwnedValue> = proxy
-        .call("CaptureWindow", &(window_uuid, options, fd_arg))
+        .call(METHOD_WINDOW, &(window_uuid, options, fd_arg))
         .map_err(|e| format!("CaptureWindow call failed: {e}"))?;
 
     // 元数据解析（width/height）。

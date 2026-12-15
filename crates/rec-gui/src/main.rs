@@ -21,6 +21,78 @@ use iced::{Element, Task};
 
 use rec_core::{KeyCombo, ModMask, RecordEvent, Recording};
 
+// ------------------------------------------------------------------ 常量
+
+/// 控制平面默认主机（连接输入框默认值 / placeholder）。
+const DEFAULT_HOST: &str = "127.0.0.1";
+
+/// 默认录制文件路径（录制编辑区输入框默认值）。
+const DEFAULT_REC_PATH: &str = "/me/fakehome/automate/recording.json";
+
+/// 日志缓冲行数上限（超出时丢弃最旧行）。
+const MAX_LOG_LINES: usize = 500;
+
+/// 演示插入按钮的键码（Linux input 码 BTN_LEFT = 0x110）。
+const BTN_LEFT: u32 = 0x110;
+
+// 控制平面 rec 命令（与 automate src/control/mod.rs 协议契约一致）。
+/// rec arm：开始录制（进入待录）。
+const REC_ARM: &str = "rec arm";
+/// rec mark start：打起点标记。
+const REC_MARK_START: &str = "rec mark start";
+/// rec mark end：打终点标记。
+const REC_MARK_END: &str = "rec mark end";
+/// rec stop：结束录制。
+const REC_STOP: &str = "rec stop";
+/// rec export：导出录制。
+const REC_EXPORT: &str = "rec export";
+/// rec replay：重放录制（带 path [speed]）。
+const REC_REPLAY: &str = "rec replay";
+
+// UI 布局参数（字号）。
+/// 标题字号。
+const TITLE_FONT_SIZE: u32 = 18;
+/// 事件列表字号。
+const EVENT_FONT_SIZE: u32 = 13;
+/// 日志字号。
+const LOG_FONT_SIZE: u32 = 12;
+
+// UI 布局参数（固定高度）。
+/// 事件列表区高度。
+const EVENT_LIST_HEIGHT: f32 = 220.0;
+/// 日志区高度。
+const LOG_VIEW_HEIGHT: f32 = 160.0;
+
+// UI 布局参数（输入框宽度）。
+/// host 输入框宽度。
+const HOST_INPUT_WIDTH: u32 = 120;
+/// port 输入框宽度。
+const PORT_INPUT_WIDTH: u32 = 80;
+/// 端口目录输入框宽度。
+const PORT_DIR_INPUT_WIDTH: u32 = 200;
+/// 自定义命令输入框宽度。
+const CUSTOM_CMD_INPUT_WIDTH: u32 = 280;
+/// speed 输入框宽度。
+const SPEED_INPUT_WIDTH: u32 = 60;
+/// 录制文件路径输入框宽度。
+const REC_PATH_INPUT_WIDTH: u32 = 320;
+/// key 输入框宽度。
+const NEW_KEY_INPUT_WIDTH: u32 = 70;
+/// 参数输入框宽度（loop count / gap factor / pacing 共用）。
+const PARAM_INPUT_WIDTH: u32 = 60;
+
+// UI 布局参数（间距/内边距）。
+/// 行内元素间距（连接/命令/自定义/编辑/参数区共用）。
+const ROW_SPACING: u32 = 8;
+/// 事件列表行间距。
+const EVENT_LIST_SPACING: u32 = 2;
+/// 日志行间距。
+const LOG_SPACING: u32 = 1;
+/// 主列间距。
+const COL_SPACING: u32 = 10;
+/// 外边距。
+const PADDING: u16 = 12;
+
 fn main() -> iced::Result {
     iced::application(App::new, App::update, view).run()
 }
@@ -89,12 +161,12 @@ impl App {
         // 启动即发现端口（ports/ 文件夹有存活端口文件则填入；旧 port 文件已废弃）。
         let port = control::discover_port(&port_dir).unwrap_or_default();
         Self {
-            host: "127.0.0.1".to_string(),
+            host: DEFAULT_HOST.to_string(),
             port,
             port_dir,
             log: vec!["rec-gui 启动（连接控制平面 -> 录制命令 -> 编辑 -> 重放）".to_string()],
             connected: false,
-            rec_path: "/me/fakehome/automate/recording.json".to_string(),
+            rec_path: DEFAULT_REC_PATH.to_string(),
             recording: None,
             selected: None,
             custom_cmd: String::new(),
@@ -108,8 +180,8 @@ impl App {
 
     fn log(&mut self, line: impl Into<String>) {
         self.log.push(line.into());
-        if self.log.len() > 500 {
-            let drop = self.log.len() - 500;
+        if self.log.len() > MAX_LOG_LINES {
+            let drop = self.log.len() - MAX_LOG_LINES;
             self.log.drain(..drop);
         }
     }
@@ -152,11 +224,11 @@ impl App {
             },
             Message::SendRec(kind) => {
                 let cmd = match kind {
-                    "arm" => "rec arm",
-                    "mark start" => "rec mark start",
-                    "mark end" => "rec mark end",
-                    "stop" => "rec stop",
-                    "export" => "rec export",
+                    "arm" => REC_ARM,
+                    "mark start" => REC_MARK_START,
+                    "mark end" => REC_MARK_END,
+                    "stop" => REC_STOP,
+                    "export" => REC_EXPORT,
                     _ => return Task::none(),
                 };
                 return self.send(cmd);
@@ -173,9 +245,9 @@ impl App {
                 let path = self.rec_path.trim().to_string();
                 let speed = self.replay_speed.trim().to_string();
                 let cmd = if speed.is_empty() {
-                    format!("rec replay {path}")
+                    format!("{REC_REPLAY} {path}")
                 } else {
-                    format!("rec replay {path} {speed}")
+                    format!("{REC_REPLAY} {path} {speed}")
                 };
                 return self.send(&cmd);
             }
@@ -264,7 +336,7 @@ impl App {
                     rec_core::edit::insert_event(
                         rec,
                         idx,
-                        RecordEvent::Button { btn: 0x110, pressed: true, ts_ms: 0 },
+                        RecordEvent::Button { btn: BTN_LEFT, pressed: true, ts_ms: 0 },
                     );
                     self.selected = Some(idx);
                     self.log(format!("插入 Button(BTN_LEFT) @ {idx}"));
@@ -361,27 +433,27 @@ impl App {
 // ------------------------------------------------------------------ 视图
 
 fn view(app: &App) -> Element<'_, Message> {
-    let header = text("automate 录制 GUI（rec-gui）").size(18);
+    let header = text("automate 录制 GUI（rec-gui）").size(TITLE_FONT_SIZE);
 
     // 连接区
     let conn = row![
         text("host"),
-        text_input("127.0.0.1", &app.host)
+        text_input(DEFAULT_HOST, &app.host)
             .on_input(Message::HostChanged)
-            .width(120),
+            .width(HOST_INPUT_WIDTH),
         text("port"),
         text_input("端口", &app.port)
             .on_input(Message::PortChanged)
-            .width(80),
+            .width(PORT_INPUT_WIDTH),
         text("端口目录"),
         text_input("/me/fakehome/automate", &app.port_dir)
             .on_input(Message::PortDirChanged)
-            .width(200),
+            .width(PORT_DIR_INPUT_WIDTH),
         button("发现端口").on_press(Message::DiscoverPort),
         button("测试连接").on_press(Message::TestConnect),
         text(if app.connected { "[已连接]" } else { "[未连接]" }),
     ]
-    .spacing(8);
+    .spacing(ROW_SPACING);
 
     // 录制命令区
     let rec_cmds = row![
@@ -391,44 +463,44 @@ fn view(app: &App) -> Element<'_, Message> {
         button("stop").on_press(Message::SendRec("stop")),
         button("export").on_press(Message::SendRec("export")),
     ]
-    .spacing(8);
+    .spacing(ROW_SPACING);
 
     // 自定义命令 + 重放
     let custom = row![
         text_input("任意命令（clicker DSL）", &app.custom_cmd)
             .on_input(Message::CustomCmdChanged)
             .on_submit(Message::SendCustom)
-            .width(280),
+            .width(CUSTOM_CMD_INPUT_WIDTH),
         button("发送").on_press(Message::SendCustom),
         text("speed"),
         text_input("1", &app.replay_speed)
             .on_input(Message::ReplaySpeedChanged)
-            .width(60),
+            .width(SPEED_INPUT_WIDTH),
         button("重放").on_press(Message::SendReplay),
     ]
-    .spacing(8);
+    .spacing(ROW_SPACING);
 
     // 编辑区：路径 + 加载/保存
     let edit_path = row![
         text_input("录制文件路径", &app.rec_path)
             .on_input(Message::RecPathChanged)
-            .width(320),
+            .width(REC_PATH_INPUT_WIDTH),
         button("加载").on_press(Message::LoadRecording),
         button("保存").on_press(Message::SaveRecording),
     ]
-    .spacing(8);
+    .spacing(ROW_SPACING);
 
     // 事件列表（点击选中）
     let event_list: Element<'_, Message> = match &app.recording {
         Some(rec) => {
-            let mut col = column![].spacing(2);
+            let mut col = column![].spacing(EVENT_LIST_SPACING);
             for (idx, ev) in rec.events.iter().enumerate() {
                 let selected = app.selected == Some(idx);
                 let line = format!("{} {}", if selected { ">" } else { " " }, rec_core::edit::event_summary(ev));
-                let btn = button(text(line).size(13)).on_press(Message::SelectEvent(idx));
+                let btn = button(text(line).size(EVENT_FONT_SIZE)).on_press(Message::SelectEvent(idx));
                 col = col.push(btn);
             }
-            scrollable(col).height(iced::Length::Fixed(220.0)).into()
+            scrollable(col).height(iced::Length::Fixed(EVENT_LIST_HEIGHT)).into()
         }
         None => text("（未加载录制：输入路径后点「加载」）").into(),
     };
@@ -443,37 +515,37 @@ fn view(app: &App) -> Element<'_, Message> {
         button("插入 Button").on_press(Message::InsertButton),
         text_input("key", &app.new_key)
             .on_input(Message::NewKeyChanged)
-            .width(70),
+            .width(NEW_KEY_INPUT_WIDTH),
         button("插入 Key").on_press(Message::InsertKey),
         button("按 Mark 裁剪").on_press(Message::TrimToMarks),
     ]
-    .spacing(8);
+    .spacing(ROW_SPACING);
 
     // 参数编辑
     let params = row![
         text("loop"),
         text_input("count", &app.loop_count)
             .on_input(Message::LoopCountChanged)
-            .width(60),
+            .width(PARAM_INPUT_WIDTH),
         text("gap"),
         text_input("factor", &app.gap_factor)
             .on_input(Message::GapFactorChanged)
-            .width(60),
+            .width(PARAM_INPUT_WIDTH),
         text("pacing"),
         text_input("pacing", &app.pacing)
             .on_input(Message::PacingChanged)
-            .width(60),
+            .width(PARAM_INPUT_WIDTH),
         button("应用参数").on_press(Message::ApplyParams),
     ]
-    .spacing(8);
+    .spacing(ROW_SPACING);
 
     // 日志区
     let log: Element<'_, Message> = {
-        let mut col = column![].spacing(1);
+        let mut col = column![].spacing(LOG_SPACING);
         for line in app.log.iter().rev() {
-            col = col.push(text(line.clone()).size(12));
+            col = col.push(text(line.clone()).size(LOG_FONT_SIZE));
         }
-        scrollable(col).height(iced::Length::Fixed(160.0)).into()
+        scrollable(col).height(iced::Length::Fixed(LOG_VIEW_HEIGHT)).into()
     };
 
     container(
@@ -488,8 +560,8 @@ fn view(app: &App) -> Element<'_, Message> {
             params,
             log,
         ]
-        .spacing(10)
-        .padding(12),
+        .spacing(COL_SPACING)
+        .padding(PADDING),
     )
     .into()
 }

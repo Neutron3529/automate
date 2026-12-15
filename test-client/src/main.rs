@@ -45,6 +45,9 @@ use wayland_client::{Connection, QueueHandle};
 const FALLBACK_W: u32 = 480;
 const FALLBACK_H: u32 = 320;
 
+/// shm 缓冲池容量（2 MiB；SlotPool::new 的池大小参数）。
+const SHM_POOL_BYTES: usize = 2 * 1024 * 1024;
+
 /// 点击循环切换的背景调色板（RGB）。
 const PALETTES: [(u8, u8, u8); 8] = [
     (20, 24, 60),
@@ -74,7 +77,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let xdg_shell = XdgShell::bind(&globals, &qh)?;
     let shm = Shm::bind(&globals, &qh)?;
     let seat_state = SeatState::new(&globals, &qh);
-    let pool = SlotPool::new(2 * 1024 * 1024, &shm)?;
+    let pool = SlotPool::new(SHM_POOL_BYTES, &shm)?;
 
     let surface = compositor.create_surface(&qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);

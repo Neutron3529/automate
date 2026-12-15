@@ -43,6 +43,26 @@ use super::interface::{self, ArgType, InterfaceDef, MemberDef};
 use super::types::{ProxyError, Result};
 use super::wire::{self, Argument, Message};
 
+/// 编码消息缓冲初始容量（一条消息通常远小于 64 字节，不够再增长）。
+const ENCODE_BUF_INIT_CAPACITY: usize = 64;
+
+/// 接收缓冲区大小（单次 recv_raw 读入的字节数）。
+const RECV_BUF_SIZE: usize = 8192;
+
+/// 阶段 A 等待 wl_output / zxdg_output_manager_v1 globals 的超时（秒）。
+const PHASE_A_TIMEOUT_SECS: u64 = 2;
+
+/// 阶段 C 收输出事件（mode / logical_size / done）的兜底超时（毫秒）。
+const PHASE_C_TIMEOUT_MS: u64 = 500;
+
+/// 事件轮询间隔（毫秒，阶段 A / C 共用）。
+const POLL_INTERVAL_MS: u64 = 5;
+
+/// wayland 标准协议接口名（probe 探测/绑定用；错误消息文本另行书写）。
+const IFACE_WL_OUTPUT: &str = "wl_output";
+const IFACE_ZXDG_OUTPUT_MANAGER_V1: &str = "zxdg_output_manager_v1";
+const IFACE_ZXDG_OUTPUT_V1: &str = "zxdg_output_v1";
+
 /// 探测结果：物理分辨率 + 本机 DPI（bridge Xwayland `-geometry`/`-dpi` 参数）。
 #[derive(Debug, Clone, Copy)]
 pub struct ProbeInfo {
@@ -104,7 +124,7 @@ fn versioned_event(iface: &InterfaceDef, wire_opcode: u32, version: u32) -> Opti
 
 /// 编码并写一条消息到 upstream socket（无 fd，probe 请求不带 fd）。
 fn write_msg(fd: RawFd, msg: &Message) -> Result<()> {
-    let mut buf = Vec::with_capacity(64);
+    let mut buf = Vec::with_capacity(ENCODE_BUF_INIT_CAPACITY);
     let mut fds = Vec::new();
     wire::write_message(msg, &mut buf, &mut fds)
         .map_err(|e| ProxyError::Other(format!("probe encode: {e}")))?;
@@ -139,13 +159,13 @@ pub fn probe_upstream_output(socket: &Path) -> Result<ProbeInfo> {
 
     let ids = ProbeIds::new();
     let mut state = ProbeState { phys: None, logical: None, done: false };
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; RECV_BUF_SIZE];
     let mut read_buf: Vec<u8> = Vec::new();
 
     // ---- 阶段 A：get_registry + 收 wl_output / zxdg_output_manager_v1 globals ----
     let reg_msg = Message::new(ids.display, 1, vec![Argument::NewId(ids.registry)]);
     write_msg(fd, &reg_msg)?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(PHASE_A_TIMEOUT_SECS);
     let mut wl_output_global: Option<(u32, u32)> = None; // (global name, advertised version)
     let mut zxdg_mgr_global: Option<(u32, u32)> = None;
     while Instant::now() < deadline {
@@ -179,9 +199,9 @@ pub fn probe_upstream_output(socket: &Path) -> Result<ProbeInfo> {
                         ) = (msg.args.first(), msg.args.get(1), msg.args.get(2))
                         {
                             let iface_name = iface.to_string_lossy();
-                            if iface_name == "wl_output" {
+                            if iface_name == IFACE_WL_OUTPUT {
                                 wl_output_global = Some((*name, *ver));
-                            } else if iface_name == "zxdg_output_manager_v1" {
+                            } else if iface_name == IFACE_ZXDG_OUTPUT_MANAGER_V1 {
                                 zxdg_mgr_global = Some((*name, *ver));
                             }
                         }
@@ -196,7 +216,7 @@ pub fn probe_upstream_output(socket: &Path) -> Result<ProbeInfo> {
                 return Err(ProxyError::Socket(format!("probe upstream recv: {e}")));
             }
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
     }
 
     let (out_name, out_ver) = wl_output_global
@@ -206,11 +226,11 @@ pub fn probe_upstream_output(socket: &Path) -> Result<ProbeInfo> {
     })?;
 
     // ---- 阶段 B：bind wl_output + zxdg_output_manager_v1 + get_xdg_output ----
-    let iface_out = interface::by_name("wl_output")
+    let iface_out = interface::by_name(IFACE_WL_OUTPUT)
         .ok_or_else(|| ProxyError::Other("probe: no wl_output interface def".into()))?;
-    let iface_mgr = interface::by_name("zxdg_output_manager_v1")
+    let iface_mgr = interface::by_name(IFACE_ZXDG_OUTPUT_MANAGER_V1)
         .ok_or_else(|| ProxyError::Other("probe: no zxdg_output_manager_v1 interface def".into()))?;
-    let iface_zxdg = interface::by_name("zxdg_output_v1")
+    let iface_zxdg = interface::by_name(IFACE_ZXDG_OUTPUT_V1)
         .ok_or_else(|| ProxyError::Other("probe: no zxdg_output_v1 interface def".into()))?;
     // 版本协商：wl_output v4 起有 description（mode 从 v1 就有）；
     // zxdg_output_manager_v1 v3 起有 description（logical_size/done 从 v1）。
@@ -218,7 +238,7 @@ pub fn probe_upstream_output(socket: &Path) -> Result<ProbeInfo> {
     let mgr_ver = mgr_ver.min(iface_mgr.version).min(3);
     let zxdg_ver = mgr_ver; // zxdg_output_v1 版本 = manager 版本（v1..=3）
 
-    let iface_c = CString::new("wl_output").unwrap();
+    let iface_c = CString::new(IFACE_WL_OUTPUT).unwrap();
     write_msg(
         fd,
         &Message::new(
@@ -232,7 +252,7 @@ pub fn probe_upstream_output(socket: &Path) -> Result<ProbeInfo> {
             ],
         ),
     )?;
-    let iface_c = CString::new("zxdg_output_manager_v1").unwrap();
+    let iface_c = CString::new(IFACE_ZXDG_OUTPUT_MANAGER_V1).unwrap();
     write_msg(
         fd,
         &Message::new(
@@ -266,7 +286,7 @@ pub fn probe_upstream_output(socket: &Path) -> Result<ProbeInfo> {
     )?;
 
     // ---- 阶段 C：收事件直到 done + phys + logical（500ms 兜底轮询）----
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_millis(PHASE_C_TIMEOUT_MS);
     while Instant::now() < deadline {
         match wire::recv_raw(fd, &mut buf) {
             Ok((n, fds)) => {
@@ -333,7 +353,7 @@ pub fn probe_upstream_output(socket: &Path) -> Result<ProbeInfo> {
         if state.done && state.phys.is_some() && state.logical.is_some() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
     }
 
     let (phys_w, phys_h) = state

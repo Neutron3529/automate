@@ -13,9 +13,15 @@ use serde::{Deserialize, Serialize};
 /// 当前录制格式版本（Recording.version；不兼容旧 M/B-K 格式）。
 pub const RECORDING_VERSION: u32 = 1;
 
+/// 默认回放速度倍率（录制端固定 1.0 = 原速；编辑/图形界面可改）。
+pub(crate) const DEFAULT_PACING: f32 = 1.0;
+
 // ------------------------------------------------------------------
 // 修饰键 / 组合键（自含实现，不依赖外部 bitflags；与 proxy/types.rs 位定义一致）
 // ------------------------------------------------------------------
+
+/// 修饰键数量（SHIFT/CTRL/ALT/SUPER 共 4 个位；mods_str 容量预留）。
+const MOD_COUNT: usize = 4;
 
 /// 修饰键位掩码（供 KeyCombo 使用）。
 ///
@@ -79,7 +85,7 @@ mod mods_serde {
 
     /// ModMask -> "ctrl+shift" 形式（顺序：shift/ctrl/alt/super）。
     fn mods_to_str(m: ModMask) -> String {
-        let mut parts: Vec<&'static str> = Vec::with_capacity(4);
+        let mut parts: Vec<&'static str> = Vec::with_capacity(super::MOD_COUNT);
         if m.contains(ModMask::SHIFT) {
             parts.push("shift");
         }
