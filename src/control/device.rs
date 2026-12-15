@@ -116,6 +116,11 @@ pub struct AutoDevice {
     pub half_interval: Duration,
     capslock: Option<File>,
     prev_loc: (f64, f64),
+    /// 窗口记录表（kwin feature，主人裁定 2026-12-14）：记录每一个打开的窗口
+    /// （app_id + 窗口 UUID + 时间戳），确认窗口关闭后删记录。Arc<Mutex> 跨
+    /// control plane TCP 线程共享（run_capture / run_windows 可变访问）。
+    #[cfg(feature = "kwin")]
+    pub windows: Arc<Mutex<super::window_tracker::WindowTracker>>,
 }
 
 impl AutoDevice {
@@ -127,6 +132,7 @@ impl AutoDevice {
         app: crate::seat::ControlledApp,
         worker: super::batch::BatchWorkerHandle,
         play_stop: Arc<AtomicBool>,
+        #[cfg(feature = "kwin")] windows: Arc<Mutex<super::window_tracker::WindowTracker>>,
     ) -> Self {
         Self {
             queue,
@@ -140,6 +146,8 @@ impl AutoDevice {
             half_interval: Duration::from_millis(50),
             capslock: open_capslock(),
             prev_loc: (0.0, 0.0),
+            #[cfg(feature = "kwin")]
+            windows,
         }
     }
 

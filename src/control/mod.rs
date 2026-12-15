@@ -102,6 +102,10 @@ pub mod capture;
 /// 私有模块（主人裁定：除必须暴露的截图接口外不加 pub），feature gate 隔离。
 #[cfg(feature = "screenshot-dbus")]
 mod screenshot_dbus;
+/// 窗口记录 + KRunner Match 查询（kwin feature，主人裁定 2026-12-14）。
+/// 用 app_id 自动获取 proxied app 的窗口 UUID + 记录打开的窗口 + 确认关闭删记录。
+#[cfg(feature = "kwin")]
+mod window_tracker;
 
 use std::{
     collections::HashMap,
@@ -151,6 +155,14 @@ pub fn spawn_server(
 ) -> std::io::Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
+    // 窗口记录表（kwin feature，主人裁定 2026-12-14）：全局一个，所有 control
+    // plane TCP 连接共享（Arc<Mutex>）。根因修复：之前 WindowTracker 在
+    // handle_client 里每连接一个，不跨连接保持状态，每次 capture 命令都记录
+    // 全部窗口（记录表每次为空）。全局共享后增量逻辑生效（第二次 capture
+    // 对比记录表，只记录新窗口 / 删关闭的窗口）。
+    #[cfg(feature = "kwin")]
+    let windows: Arc<Mutex<window_tracker::WindowTracker>> =
+        Arc::new(Mutex::new(window_tracker::WindowTracker::new()));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
@@ -160,8 +172,10 @@ pub fn spawn_server(
             let app = app.clone();
             let worker = worker.clone();
             let play_stop = play_stop.clone();
+            #[cfg(feature = "kwin")]
+            let windows = windows.clone();
             std::thread::spawn(move || {
-                if let Err(e) = handle_client(stream, queue, loc, recorder, app, worker, play_stop) {
+                if let Err(e) = handle_client(stream, queue, loc, recorder, app, worker, play_stop, windows) {
                     warn!("control client error: {e}");
                 }
             });
@@ -247,6 +261,7 @@ fn handle_client(
     app: ControlledApp,
     worker: BatchWorkerHandle,
     play_stop: Arc<AtomicBool>,
+    #[cfg(feature = "kwin")] windows: Arc<Mutex<window_tracker::WindowTracker>>,
 ) -> std::io::Result<()> {
     let mut writer = stream.try_clone()?;
     let reader = BufReader::new(&stream);
@@ -256,7 +271,7 @@ fn handle_client(
         "commands: click [x y] | cr [x y] | m [x y] | k <name> | t <text> | s <dur> | i <dur> | l | label <n> <data> | g <n> <flag> | p [n] | c | C | rec arm|mark start|mark end|stop [path]|replay <path> [speed]|export | play <json> | focus on|off [surface]|filter <default|none|all|focus|unfocus>|show | capture [path] | capture_10 [path] | capture_all [path] | capture_select <pid>.<fd> | stop"
     )?;
     let stop = Arc::new(AtomicBool::new(false));
-    let mut device = AutoDevice::new(queue, loc, recorder, stop, app, worker, play_stop);
+    let mut device = AutoDevice::new(queue, loc, recorder, stop, app, worker, play_stop, windows);
     let mut session = Session::default();
     for line in reader.lines() {
         let line = match line {
@@ -488,6 +503,10 @@ impl Session {
             "capture_10" => run_capture_multi(device, &rest, 10),
             "capture_all" => run_capture_multi(device, &rest, usize::MAX),
             "capture_select" => run_capture_select(device, &rest),
+            // 窗口查询（kwin feature，主人裁定 2026-12-14）：用 KRunner Match
+            // 查询窗口列表（UUID + caption + app_id），测试 app_id 自动获取窗口。
+            #[cfg(feature = "kwin")]
+            "windows" => run_windows(device, &rest),
             "stop" => {
                 device.stop.store(true, Ordering::SeqCst);
                 // 无限循环保护：同时停批量指令回放（子线程 50ms 内响应，见 batch.rs）。
@@ -813,7 +832,25 @@ fn run_capture(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
     // dmabuf 限制）。D-Bus 调用放到子线程，防止阻塞主线程 calloop。
     #[cfg(feature = "screenshot-dbus")]
     {
-        let _ = device; // ScreenShot2 D-Bus 截图不需要 device（dmabuf 读回才用）。
+        // 窗口记录（kwin feature，主人裁定 2026-12-14）：截图时同步窗口记录表
+        // （删关闭的窗口 + 记录新打开的窗口）。KRunner Match 查询放到子线程
+        // 防止阻塞主线程。
+        #[cfg(feature = "kwin")]
+        {
+            let windows = device.windows.clone();
+            let handle = std::thread::spawn(move || {
+                let mut tracker = windows.lock().unwrap();
+                tracker.sync_windows()
+            });
+            if let Ok((removed, added)) = handle.join() {
+                if !removed.is_empty() {
+                    info!("capture: windows closed, removed {} record(s)", removed.len());
+                }
+                if !added.is_empty() {
+                    info!("capture: new windows recorded: {} window(s)", added.len());
+                }
+            }
+        }
         let handle = std::thread::spawn(|| screenshot_dbus::capture_active_window());
         return match handle.join() {
             Ok(Ok((rgb, w, h))) => {
@@ -854,6 +891,31 @@ fn run_capture(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
             },
             Err(e) => vec![format!("err capture: {e}")],
         }
+    }
+}
+
+/// windows 命令（kwin feature，主人裁定 2026-12-14）：用 KRunner Match 查询窗口列表。
+///
+/// 测试 app_id 自动获取窗口：查询当前所有窗口的 UUID + caption + app_id。
+/// KRunner Match 查询是 D-Bus 同步调用，放到子线程防止阻塞主线程 calloop。
+#[cfg(feature = "kwin")]
+fn run_windows(device: &mut AutoDevice, _rest: &[&str]) -> Vec<String> {
+    let _ = device;
+    let handle = std::thread::spawn(|| window_tracker::query_all_window_uuids());
+    match handle.join() {
+        Ok(Ok(uuids)) => {
+            if uuids.is_empty() {
+                vec!["windows: (no windows found)".to_string()]
+            } else {
+                let mut out = vec![format!("windows: {} found", uuids.len())];
+                for uuid in uuids.iter().take(20) {
+                    out.push(format!("  {uuid}"));
+                }
+                out
+            }
+        }
+        Ok(Err(e)) => vec![format!("err windows: {e}")],
+        Err(_) => vec!["err windows: query thread panicked".to_string()],
     }
 }
 
