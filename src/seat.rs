@@ -415,7 +415,7 @@ impl AutomateSeat {
         #[cfg(feature = "x11")]
         let socket_dir = cfg
             .bridge_socket_dir
-            .unwrap_or_else(|| PathBuf::from(crate::consts::X11_SOCKET_DIR));
+            .unwrap_or_else(|| PathBuf::from(crate::consts::x11::SOCKET_DIR));
         // bridge Xwayland 的 -geometry/-dpi 参数来源（2026-12-10 根因修复，见
         // probe.rs）：rootful Xwayland 的 screen 尺寸是 fixed output（缺省
         // 640x480，不受 wl_output 事件影响），X11 应用看到 640x480 屏幕分辨率

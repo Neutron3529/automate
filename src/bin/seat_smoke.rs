@@ -35,7 +35,7 @@ use std::{
 };
 
 use automate::{
-    consts::{FAKEHOME, GAME_DIR},
+    consts::{FAKEHOME, parse_read_only_dirs},
     proxy::{CapturedFrame, SeatConfig as ProxySeatConfig, Transport},
     seat::{AutomateSeat, LaunchCmd, LaunchOpts, SeatConfig},
 };
@@ -105,16 +105,17 @@ fn stage1_wayland(loop_signal: calloop::LoopSignal) {
     println!("[launch] bwrap_pid={bwrap_pid} real_pid(SO_PEERCRED)={real_pid} transport={:?}", app.transport());
 
     // -- bwrap 沙箱验证（任务 5）--
-    // 1. bwrap 参数生效：/proc/<bwrap_pid>/cmdline 含 bwrap + --dev-bind / / + /game。
+    // 1. bwrap 参数生效：/proc/<bwrap_pid>/cmdline 含 bwrap + --dev-bind / / + 只读挂载目录。
     let cmdline = std::fs::read_to_string(format!("/proc/{bwrap_pid}/cmdline")).unwrap_or_default();
     let cmdline_args: Vec<&str> = cmdline.split('\0').filter(|s| !s.is_empty()).collect();
     let has_bwrap = cmdline_args.first().map(|s| s.contains("bwrap")).unwrap_or(false);
     let has_dev_bind = cmdline_args.windows(2).any(|w| w[0] == "--dev-bind" && w[1] == "/");
-    let has_game = cmdline_args.iter().any(|s| *s == GAME_DIR);
+    let ro_dirs: Vec<&str> = parse_read_only_dirs().collect();
+    let has_ro_dir = cmdline_args.iter().any(|s| ro_dirs.contains(s));
     let has_fakehome_bind = cmdline_args.windows(2).any(|w| w[0] == "--bind" && w[1] == FAKEHOME);
     println!("[bwrap] cmdline={:?}", &cmdline_args[..cmdline_args.len().min(9)]);
-    println!("[ok?] bwrap 参数生效: bwrap={has_bwrap} --dev-bind //=/{has_dev_bind} --bind FAKEHOME={has_fakehome_bind} /game={has_game}");
-    assert!(has_bwrap && has_dev_bind && has_game && has_fakehome_bind, "bwrap 参数未生效");
+    println!("[ok?] bwrap 参数生效: bwrap={has_bwrap} --dev-bind //=/{has_dev_bind} --bind FAKEHOME={has_fakehome_bind} readonly={has_ro_dir}");
+    assert!(has_bwrap && has_dev_bind && has_ro_dir && has_fakehome_bind, "bwrap 参数未生效");
 
     // 2. SO_PEERCRED 真身 != bwrap pid（真身非 bwrap 主进程）。
     println!("[ok?] real_pid({real_pid}) != bwrap_pid({bwrap_pid}): {}", if real_pid != bwrap_pid { "OK" } else { "FAIL" });

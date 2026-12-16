@@ -125,24 +125,18 @@ use device::{AutoDevice, Injection, InjectionQueue, LocTrackerTap, parse_dur};
 use tracing::{info, warn};
 
 use crate::{
+    consts::{PORT_FILE_DIR, default_capture_path, default_rec_path},
     debug,
     proxy::{KeyCombo, ModMask, focus::FocusFilterPolicy},
     recording::{self, BatchPlan, LoopCount, Recorder, RecCommand, Recording},
     seat::ControlledApp,
 };
 
-/// 端口/信息落盘根目录（ports/<port> 端口占用标记 + info.json 运行时信息）。
-pub const PORT_FILE_DIR: &str = "/me/fakehome/automate";
-/// rec stop 无参 + launch 未指定 record_path 时的默认落盘路径（结构化 JSON）。
-pub const DEFAULT_REC_PATH: &str = "/me/fakehome/automate/recording.json";
 /// 端口占用标记文件夹名：PORT_DIR/ports/ 下以端口号命名的文件（如 ports/41419）。
 /// 文件存在 = 该端口正被 automate 占用；内容 = automate 进程 pid（读取方据此做
 /// crash 残留检测：/proc/<pid> 存在 = 存活，不存在 = crash 残留可跳过）。
 /// 旧版「port 单文件写端口号」已废弃（主人裁定 2026-12-11）。
 pub const PORTS_DIR_NAME: &str = "ports";
-
-/// capture 命令缺省输出路径（run_capture / capture_with_pointing / capture_select 共用）。
-pub const DEFAULT_CAPTURE_PATH: &str = "/me/fakehome/automate/capture.png";
 /// 运行时信息文件名（与 ports/ 同级的 info.json，记录 port/pid/build_time/wayland_display）。
 const INFO_JSON_FILE_NAME: &str = "info.json";
 /// 旧版废弃的 port 单文件名（已迁移到 ports/<port>；仅 remove_port_files 清理残留用）。
@@ -744,7 +738,7 @@ fn run_rec(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
                 .get(1)
                 .map(PathBuf::from)
                 .or_else(|| device.app.record_path())
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_REC_PATH));
+                .unwrap_or_else(|| PathBuf::from(default_rec_path()));
             let events = device.rec.lock().unwrap().events().to_vec();
             match device.worker.submit_save(events, path.clone()) {
                 Ok(()) => vec![format!("rec stopped, saved to {}", path.display())],
@@ -967,7 +961,7 @@ fn run_capture(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
     let path = rest
         .first()
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CAPTURE_PATH));
+        .unwrap_or_else(|| PathBuf::from(default_capture_path()));
     match capture_frame_locked(device) {
         Ok((frame, source)) => match capture::save_png(&path, &frame) {
             Ok(()) => vec![format!(
@@ -1126,7 +1120,7 @@ fn run_capture_with_pointing(device: &mut AutoDevice, rest: &[&str]) -> Vec<Stri
         },
         None => DEFAULT_POINTING_COLOR,
     };
-    let path = PathBuf::from(DEFAULT_CAPTURE_PATH);
+    let path = PathBuf::from(default_capture_path());
     match capture_frame_locked(device) {
         Ok((mut frame, source)) => {
             draw_crosshair(
@@ -1303,7 +1297,7 @@ fn run_capture_select(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
     let path = rest
         .get(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CAPTURE_PATH));
+        .unwrap_or_else(|| PathBuf::from(default_capture_path()));
     // screenshot-dbus feature：用 CaptureWindow 按 UUID 截图。
     #[cfg(feature = "screenshot-dbus")]
     {

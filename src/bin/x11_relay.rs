@@ -36,7 +36,7 @@ use std::thread;
 mod x11_proto;
 use x11_proto::{event_len, get_image_reply_payload, parse_reply, parse_request, GET_IMAGE_REQUEST};
 
-use automate::consts::X11_UNIX_DIR;
+use automate::consts::x11::UNIX_DIR;
 
 /// listen backlog（抽象 socket 监听队列上限）。
 const LISTEN_BACKLOG: libc::c_int = 8;
@@ -67,7 +67,7 @@ fn bind_abstract(display: &str) -> std::io::Result<UnixListener> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let name = format!("{}/X{display}", X11_UNIX_DIR);
+    let name = format!("{}/X{display}", UNIX_DIR);
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
     // abstract namespace：sun_path[0] = 0，名字从 sun_path[1] 开始（无结尾 \0）。
@@ -104,7 +104,7 @@ fn connect_abstract(display: &str) -> std::io::Result<UnixStream> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let name = format!("{}/X{display}", X11_UNIX_DIR);
+    let name = format!("{}/X{display}", UNIX_DIR);
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
     for (i, &b) in name.as_bytes().iter().enumerate() {

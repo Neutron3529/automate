@@ -4,21 +4,70 @@
 //! display 号 / socket 名）。以下属必须硬编码的例外，集中此处方便日后一处改全局生效。
 
 /// 沙箱/游戏配置 HOME（替换真实家目录；gaming 同款 `--bind /me/fakehome /home/neutron`）。
-pub const FAKEHOME: &str = "/me/fakehome";
+/// 编译时可用 AUTOMATE_FAKEHOME 覆盖，未设置则用默认值。
+pub const FAKEHOME: &str = match option_env!("AUTOMATE_FAKEHOME") {
+    Some(v) => v,
+    None => "/me/fakehome",
+};
 
 /// 真实家目录（动态读 HOME 失败时的兜底；仅 fallback 用，见 DESIGN.md 3.7）。
-pub const REAL_HOME: &str = "/home/neutron";
+/// 编译时可用 AUTOMATE_REAL_HOME 覆盖，未设置则用默认值。
+pub const REAL_HOME: &str = match option_env!("AUTOMATE_REAL_HOME") {
+    Some(v) => v,
+    None => "/home/neutron",
+};
 
-/// bridge X server socket 目录（沙箱可见；X socket 发现机制见 DESIGN.md 8.8）。
-pub const X11_SOCKET_DIR: &str = "/me/fakehome/automate/x11";
+/// 端口/信息落盘根目录（control 模块的 ports/ + info.json 所在目录）。
+/// 编译时可用 AUTOMATE_PORT_FILE_DIR 覆盖，未设置则用默认值。
+pub const PORT_FILE_DIR: &str = match option_env!("AUTOMATE_PORT_FILE_DIR") {
+    Some(v) => v,
+    None => "/me/fakehome/automate",
+};
 
-/// 沙箱游戏挂载目录（launcher.rs 的 bwrap `--ro-bind` 源/目标 + seat_smoke.rs 断言共用）。
-pub const GAME_DIR: &str = "/game";
+/// 默认录制文件路径（基于 PORT_FILE_DIR 派生；const 无法拼接 option_env! 值，故用 fn 转类型）。
+pub fn default_rec_path() -> String {
+    format!("{}/recording.json", PORT_FILE_DIR)
+}
 
-/// X11 协议标准 socket 目录（x11_relay.rs / x11_bridge_smoke.rs 引用；
-/// x11_bridge.rs 因「只依赖 wayland-*/libc/std」复用边界约束保留本地同名 const，值须与此一致）。
-pub const X11_UNIX_DIR: &str = "/tmp/.X11-unix";
+/// 默认截图路径（基于 PORT_FILE_DIR 派生；const 无法拼接 option_env! 值，故用 fn 转类型）。
+pub fn default_capture_path() -> String {
+    format!("{}/capture.png", PORT_FILE_DIR)
+}
+
+/// 沙箱只读挂载目录（launcher.rs 的 bwrap `--ro-bind` 源/目标；多个目录用冒号分隔，
+/// 经 [parse_read_only_dirs] 拆分）。编译时可用 AUTOMATE_READ_ONLY_DIRS 覆盖，未设置则用默认值。
+pub const READ_ONLY_DIRS: &str = match option_env!("AUTOMATE_READ_ONLY_DIRS") {
+    Some(v) => v,
+    None => "/game",
+};
+
+/// 把 READ_ONLY_DIRS 按冒号拆分成只读目录迭代器（过滤空段），供 bwrap 逐个 --ro-bind。
+pub fn parse_read_only_dirs() -> impl Iterator<Item = &'static str> {
+    READ_ONLY_DIRS.split(':').filter(|s| !s.is_empty())
+}
 
 /// 目标退出后整组 SIGKILL 前的 grace 秒数默认值（debug::exit_grace 引用：
 /// feature 关时恒用此值，开时 env 解析失败也用它兜底；跨 feature 生效）。
+/// 注：u64 类型无法用 option_env!（&str→u64 需 parse，非 const fn，const 上下文不可调），
+/// 故保持硬编码；运行时覆盖走 debug feature 的 AUTOMATE_EXIT_GRACE env（debug.rs 已支持）。
 pub const EXIT_GRACE_DEFAULT_SECS: u64 = 3;
+
+/// x11 feature 相关常量集中处（feature gate：--features x11 才编译；
+/// 引用方同样需 #[cfg(feature = "x11")] gate）。
+#[cfg(feature = "x11")]
+pub mod x11 {
+    /// bridge X server socket 目录（沙箱可见；X socket 发现机制见 DESIGN.md 8.8）。
+    /// 编译时可用 AUTOMATE_X11_SOCKET_DIR 覆盖，未设置则用默认值。
+    pub const SOCKET_DIR: &str = match option_env!("AUTOMATE_X11_SOCKET_DIR") {
+        Some(v) => v,
+        None => "/me/fakehome/automate/x11",
+    };
+
+    /// X11 协议标准 socket 目录（x11_relay.rs / x11_bridge_smoke.rs 引用；
+    /// x11_bridge.rs 因「只依赖 wayland-*/libc/std」复用边界约束保留本地同名 const，值须与此一致）。
+    /// 编译时可用 AUTOMATE_X11_UNIX_DIR 覆盖，未设置则用默认值。
+    pub const UNIX_DIR: &str = match option_env!("AUTOMATE_X11_UNIX_DIR") {
+        Some(v) => v,
+        None => "/tmp/.X11-unix",
+    };
+}

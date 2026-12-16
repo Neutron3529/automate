@@ -105,7 +105,7 @@ fn main() {
     // Safety: 单线程初始化阶段（spawn_server 之前）设环境变量。
     unsafe { std::env::set_var(PORT_DIR_ENV, &port_dir) };
     #[cfg(not(feature = "debug"))]
-    let port_dir = control::PORT_FILE_DIR.to_string();
+    let port_dir = automate::consts::PORT_FILE_DIR.to_string();
 
     let queue = std::sync::Arc::new(InjectionQueue::new());
     let loc = std::sync::Arc::new(std::sync::Mutex::new((0.0f64, 0.0f64)));

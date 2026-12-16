@@ -71,7 +71,7 @@ fn main() {
         }));
     }
 
-    let socket_dir = Path::new(consts::X11_SOCKET_DIR);
+    let socket_dir = Path::new(consts::x11::SOCKET_DIR);
     // bridge -geometry/-dpi 参数（与 seat.rs 同款探测，见 probe.rs）。
     let upstream_socket = seat.upstream_socket_path();
     let (geom, dpi) = match automate::proxy::probe_upstream_output(&upstream_socket) {
@@ -94,7 +94,7 @@ fn main() {
 
     // ---- 阶段 2：验证 socket 方案 B（fakehome socket + symlink）----
     let n = bridge.display_number();
-    let symlink_path = format!("{}/X{n}", consts::X11_UNIX_DIR);
+    let symlink_path = format!("{}/X{n}", consts::x11::UNIX_DIR);
     // X11 协议标准 lock 路径（与 x11_bridge.rs 的 X_LOCK_FILE_PATTERN 同模式；
     // format! 首参须字面量、proxy 私有模板不可引用，故此处保留字面量）。
     let lock_path = format!("/tmp/.X{n}-lock");

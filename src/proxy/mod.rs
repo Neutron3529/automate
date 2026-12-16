@@ -45,11 +45,6 @@ pub mod x11_bridge;
 /// es2gears 的 id 语义 → EGLUT 失败（P0 根因修复，见 conn.rs forward_kwin_event）。
 pub const MIN_SERVER_ID: u32 = 0xff00_0000;
 
-/// XDG_RUNTIME_DIR 未设置时的 fallback 目录（沙箱约定）。proxy 模块复用边界
-/// （只依赖 wire/interface/libc，不引用 automate 专属类型）内不引用 consts，
-/// 故本地定义；值与 consts::FAKEHOME 一致，改动须同步。
-const FALLBACK_RUNTIME_DIR: &str = "/me/fakehome";
-
 /// seat socket 名称前缀（automate-seat-<pid>-<rand>，含 pid+随机后缀防冲突）。
 const SOCKET_NAME_PREFIX: &str = "automate-seat-";
 /// seat socket 文件权限（仅本用户可连）。
@@ -89,7 +84,8 @@ use std::time::Duration;
 pub struct SeatConfig {
     /// 私有 WAYLAND_DISPLAY 名（如 "automate-seat"）。缺省动态生成（含 pid/随机后缀避免冲突）。
     pub socket_name: Option<String>,
-    /// socket 所在目录。缺省读 XDG_RUNTIME_DIR；回退 /me/fakehome。
+    /// socket 所在目录。缺省读 XDG_RUNTIME_DIR（未设置且此项为 None 时报错，
+    /// 调用方需保证其一有值）。
     pub runtime_dir: Option<PathBuf>,
     /// 上游真实 KWin 的 WAYLAND_DISPLAY。缺省继承当前进程 env（wayland-1）。
     pub upstream_display: Option<String>,
@@ -174,15 +170,14 @@ impl Clone for ProxySeat {
 impl ProxySeat {
     /// 绑定私有 socket、启动 upstream 到真实 KWin 的连接、spawn listener 线程。
     pub fn start(cfg: SeatConfig) -> Result<ProxySeat> {
-        // socket 所在目录：XDG_RUNTIME_DIR 优先，回退 /me/fakehome。
+        // socket 所在目录：cfg.runtime_dir 优先，缺省读 XDG_RUNTIME_DIR。
         let runtime_dir = cfg.runtime_dir.clone().or_else(|| {
             std::env::var_os("XDG_RUNTIME_DIR")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
-                .or_else(|| Some(PathBuf::from(FALLBACK_RUNTIME_DIR)))
         });
         let runtime_dir = runtime_dir.ok_or_else(|| {
-            ProxyError::Socket("no runtime dir (XDG_RUNTIME_DIR unset and no fallback)".into())
+            ProxyError::Socket("no runtime dir (XDG_RUNTIME_DIR unset; set SeatConfig.runtime_dir)".into())
         })?;
 
         // upstream（真实 KWin）socket：继承 WAYLAND_DISPLAY 或调用方覆盖。
