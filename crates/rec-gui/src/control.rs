@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! control.rs —— automate 控制平面 TCP 客户端（短连接模式）。
 //!
 //! 协议（与 automate/src/control/mod.rs 一致）：

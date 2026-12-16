@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! 控制平面：TCP 服务 + clicker DSL + 结构化录制（rec 指令）。
 //!
 //! 协议：127.0.0.1 行文本。每行一条 clicker 指令（语法与 clicker 一致，见

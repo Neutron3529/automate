@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! mod.rs —— ProxySeat：私有 Wayland socket 入口（见 DESIGN.md 3.1）。
 //!
 //! proxy 创建私有 Wayland socket（proxy seat），目标应用连入它；proxy 对应用

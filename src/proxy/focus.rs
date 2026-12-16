@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! focus.rs —— 聚焦事件识别 + 状态跟踪 + 过滤/rec 命令钩子（rec 架构重构阶段 1/3）。
 //!
 //! 主人指令 2026-12-11（rec 架构重构）：automate 开指令处理子线程（兼管端口），

@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! bookkeeping.rs —— proxy 转发器的协议专属簿记结构（capture 读回 / 注入 /
 //! 录制 tap 用）。从旧 conn.rs 迁移结构定义，自写实现不依赖 wayland-backend。
 //!

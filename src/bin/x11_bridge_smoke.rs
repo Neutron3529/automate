@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! x11_bridge_smoke.rs —— Phase 4 验证 bin（DESIGN.md 10 Phase 4 验收）。
 //!
 //! 验证「X11 路 bridge + transport 动态观测」全链路：

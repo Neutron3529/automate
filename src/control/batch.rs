@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! batch.rs —— 指令处理子线程（rec 架构重构阶段 2：批量指令回放 + 录制保存；
 //! 阶段 3 扩展：聚焦命令响应）。
 //!

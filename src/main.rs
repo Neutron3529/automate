@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! automate：应用级 MITM Wayland proxy 编排（proxy 架构，见 DESIGN.md）。
 //!
 //! main.rs 是 bin 入口：CLI 解析 + AutomateSeat 编排 + 控制平面 + stdio 日志。

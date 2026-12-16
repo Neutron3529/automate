@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! capture.rs —— capture_10 / capture_all / capture_select 命令的辅助逻辑
 //! （主人裁定 2026-12-12：分辨率自动连接规则 + 多连接截图命令）。
 //!

@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! pdeathsig_wrapper：设置 prctl PR_SET_PDEATHSIG 然后 exec 目标程序。
 //!
 //! 主人裁定 2026-12-14：automate 不应该响应 SIGKILL（SIGKILL 无法拦截/转发，

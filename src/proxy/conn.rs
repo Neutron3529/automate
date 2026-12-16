@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! conn.rs —— 单应用连接转发器（自实现 MITM 核心，见 DESIGN.md 3.2）。
 //!
 //! 主人裁定 2026-12-11：自实现 wayland 支持（防供应链攻击 + 少依赖），替代

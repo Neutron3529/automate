@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! control_smoke.rs —— Phase 5 验证 bin（DESIGN.md 10 Phase 5 / 任务 6.3）。
 //!
 //! 验证「控制平面重连：TCP + clicker DSL + 注入后端 ControlledApp + rec 指令」：

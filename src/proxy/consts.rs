@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! proxy 模块常量集中处（跟 mod.rs 旁边）。
 //!
 //! 复用边界：proxy 模块只依赖自写 wire 层 + interface 表 + libc/thiserror，不引用

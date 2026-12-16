@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! automate 测试客户端：验证嵌套 compositor 的渲染与输入路由。
 //!
 //! - 渲染：每帧动画（移动斜纹 + 帧计数条），证明 frame callback 与缓冲提交正常；

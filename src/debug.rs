@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! debug.rs —— debug 环境变量统一访问入口（feature gate 隔离，见 DESIGN.md 8.9）。
 //!
 //! 主人指令：debug env 驱动的代码用 Cargo feature `debug` 隔离——默认关

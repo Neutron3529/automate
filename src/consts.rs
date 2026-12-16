@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! consts.rs —— 必须硬编码的语义常量集中处（见 DESIGN.md 3.7）。
 //!
 //! 主人裁定：非必要不硬编码，动态数据一律运行时获取（HOME / XDG_RUNTIME_DIR /

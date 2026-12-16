@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! 窗口记录 + KRunner Match 查询（kwin feature，主人裁定 2026-12-14）。
 //!
 //! 用 app_id 自动获取 proxied app 的窗口 UUID：

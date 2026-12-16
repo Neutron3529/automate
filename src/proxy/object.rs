@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! object.rs —— wayland 对象模型 + protocol_id 分配 / 双向映射（自实现，主人裁定
 //! 2026-12-11：替代 wayland-backend 的 ObjectId/Handle/对象管理）。
 //!

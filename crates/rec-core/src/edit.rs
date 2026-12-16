@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! 录制编辑（图形界面用，见 DESIGN.md 3.10 编辑指令）。
 //!
 //! 主人中期目标「编辑录制内容的图形界面」的编辑逻辑层：事件增删改 / 标记切换 /

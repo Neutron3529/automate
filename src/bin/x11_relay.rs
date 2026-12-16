@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! x11_relay.rs —— X11 协议转发原型（主人架构想法验证，2026-12-11）。
 //!
 //! 主人想法：automate **不启动 Xwayland**，只转发 X11 协议到外部 Xwayland：

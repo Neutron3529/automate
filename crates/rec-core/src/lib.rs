@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! rec-core —— 结构化录制/回放/编辑库（无 proxy / automate 依赖，可独立复用）。
 //!
 //! 主人裁定（2026-12-11）：录制/回放相关功能独立成 crate 方便其他程序复用；

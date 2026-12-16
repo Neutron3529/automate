@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! capture.rs —— wl_shm / dmabuf 帧捕获（见 DESIGN.md 3.2 / 7.6）。
 //!
 //! proxied app 把渲染结果 attach 到它的 surface 上。软件渲染的应用（cairo

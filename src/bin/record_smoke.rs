@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! record_smoke.rs —— 结构化录制/回放验证 bin（Phase 3 M6 交付物验证）。
 //!
 //! 用 MockReplayTarget（实现 ReplayTarget trait，记录注入调用序列）验证：

@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! detect.rs —— transport 动态观测（见 DESIGN.md 3.9）。
 //!
 //! 双路全开（proxy seat + bridge X server 同时运行）后，目标应用自己选路；

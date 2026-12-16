@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! env.rs —— 环境变量注入策略（见 DESIGN.md 3.8）。
 //!
 //! 主人裁定：非必要不修改；A/B 两类严格区分；单独成文件方便日后编辑。

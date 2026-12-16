@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 automate contributors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. See the LICENSE file for the full text.
+
 //! KeyCode 变体 -> 判别值(u32) 映射。
 //!
 //! bevy 0.20 的 `KeyCode` 是 `#[repr(u32)]` 枚举，但含有 fieldful 变体
