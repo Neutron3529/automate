@@ -1,0 +1,31 @@
+[package]
+name = "bevy-input-client"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+bevy = "0.20"
+# bevy_render 0.20.1 的 wgpu 依赖没开 gles feature（只有 vulkan/dx12/metal），
+# 无 GPU 环境（DSH 沙箱无 /dev/dri）下 bevy 直接 panic "Unable to find a GPU"。
+# cargo feature unification 会把 gles 合并进 wgpu crate，让 GL 后端可用
+# （mesa llvmpipe 软件渲染，EGL wayland 平台实测可建 context）。
+wgpu = { version = "30", features = ["gles"] }
+
+# wgpu-hal patch：gles 后端 choose_config 在 linux 下要求 NATIVE_RENDERABLE
+# （tier 2）才判定 surface presentable，llvmpipe 软件渲染没有该扩展 →
+# surface_capabilities 返回 None → bevy present_mode fallback unreachable panic。
+# patch 把 linux 的 tier_threshold 降到 1（WINDOW_BIT 即可 present，
+# eglSwapBuffers 在 llvmpipe 上实测可用）。见 wgpu-hal-patch/src/gles/egl.rs。
+# windows-gnu 交叉编译：mingw gcc 的汇编器（gas）对 blake3 的 AVX/SSE assembly
+# 支持有问题（链接时 blake3_hash_many_avx512 等符号 undefined）。blake3 的
+# "pure" feature 切纯 Rust 实现（不编译 C/SIMD 代码），hash 性能对验收工具
+# 足够。cargo feature unification 会合并到 bevy 间接依赖的 blake3 1.8.x。
+blake3 = { version = "1", features = ["pure"] }
+
+[patch.crates-io]
+wgpu-hal = { path = "../wgpu-hal-patch" }
+# bevy_render patch：initialize_renderer 原代码 InstanceDescriptor.display: None，
+# wgpu-hal 30 gles 后端拿不到窗口 wl_display 连接，fallback 自连新连接导致
+# wayland-egl 报 "Proxy and queue point to different wl_displays" abort。
+# patch 从 primary_window 拿 display handle 传给 instance。
+bevy_render = { path = "../bevy-render-patch" }
