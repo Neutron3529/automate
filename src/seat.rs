@@ -66,6 +66,14 @@ const PRESS_RELEASE_GAP: Duration = Duration::from_millis(10);
 #[cfg(feature = "x11")]
 const BRIDGE_CONN_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Xwayland 缺省几何 + DPI（探测失败 fallback；rootful Xwayland 的 screen 缺省
+/// 640x480/96，与 Xwayland 缺省一致，行为不回退）。见 AutomateSeat::new 的 probe_info 分支。
+#[cfg(feature = "x11")]
+const XWAYLAND_DEFAULT_GEOM: (u32, u32) = (640, 480);
+
+#[cfg(feature = "x11")]
+const XWAYLAND_DEFAULT_DPI: u32 = 96;
+
 /// 分辨率自动连接规则的延迟比较间隔（on_new_connection 后 spawn 延迟线程的
 /// 等待时长；与 detect::DEFAULT_RECHECK_DELAY 语义不同，勿混用）。
 const AUTO_RULE_COMPARE_DELAY: Duration = Duration::from_secs(5);
@@ -425,7 +433,7 @@ impl AutomateSeat {
         #[cfg(feature = "x11")]
         let (geom, dpi) = match probe_info {
             Some(info) => ((info.phys_width, info.phys_height), info.dpi),
-            None => ((640, 480), 96),
+            None => (XWAYLAND_DEFAULT_GEOM, XWAYLAND_DEFAULT_DPI),
         };
         #[cfg(feature = "x11")]
         let bridge = match X11Bridge::spawn(&proxy, &socket_dir, geom, dpi) {

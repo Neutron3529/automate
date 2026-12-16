@@ -32,7 +32,7 @@ use automate::proxy::{KeyCombo, ModMask, ProxySeat, SeatConfig, X11Bridge};
 /// X11 测试 app：xmessage（软件渲染，无 GPU 依赖；Return 激活默认按钮退出）。
 const XMESSAGE: &str = "/usr/bin/xmessage";
 /// Wayland 测试 app：test-client 二进制（workspace target 目录）。
-const TEST_CLIENT: &str = "/me/test/automate/target/debug/automate-test-client";
+const TEST_CLIENT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/debug/automate-test-client");
 /// upstream probe 失败时的 fallback 几何（640x480 @ 96dpi，Xwayland 缺省）。
 const FALLBACK_GEOMETRY: ((u32, u32), u32) = ((640, 480), 96);
 

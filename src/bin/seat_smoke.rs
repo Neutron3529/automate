@@ -49,6 +49,9 @@ fn test_client_path() -> String {
 /// X11 测试 app：xmessage（-default okay 时 Return 激活默认按钮退出，x11_bridge_smoke 同款）。
 const XMESSAGE: &str = "/usr/bin/xmessage";
 
+/// 鼠标左键 evdev 键码（BTN_LEFT；与 proxy_smoke/record_smoke 同款）。
+const BTN_LEFT: u32 = 0x110;
+
 fn main() {
     println!("== automate seat_smoke（Phase 5：seat.launch 集成层编排 + bwrap 沙箱）==");
     println!("upstream WAYLAND_DISPLAY={}", std::env::var("WAYLAND_DISPLAY").unwrap_or_default());
@@ -143,7 +146,7 @@ fn stage1_wayland(loop_signal: calloop::LoopSignal) {
     // （CLICK button=... / KEY press raw=... utf8=...，inherit 到本进程 stdout，运行
     // 输出可见）；自动化断言为「注入入队 Ok（连接存活 + 事件入队）」。
     println!("[inject] click ({}, {}) BTN_LEFT（stdout 应打印 CLICK button=272 -> palette 1）", w / 2.0, h / 2.0);
-    app.click(w / 2.0, h / 2.0, 0x110, 1).expect("inject_click 入队");
+    app.click(w / 2.0, h / 2.0, BTN_LEFT, 1).expect("inject_click 入队");
     std::thread::sleep(Duration::from_millis(400));
 
     println!("[inject] press_key(z)（evdev 44 非连续字母；stdout 应打印 KEY press raw=44 utf8=Some(\"z\")）");

@@ -26,6 +26,8 @@ use zbus::zvariant::OwnedValue;
 const KWIN_SERVICE: &str = "org.kde.KWin";
 const WINDOWS_RUNNER_PATH: &str = "/WindowsRunner";
 const KRUNNER1_IFACE: &str = "org.kde.krunner1";
+/// KRunner 的 Match 方法名（查询窗口列表；org.kde.krunner1 接口约定）。
+const METHOD_MATCH: &str = "Match";
 
 /// 窗口记录：app_id + caption + 窗口 UUID + 创建时间戳（Unix 秒）。
 ///
@@ -191,7 +193,7 @@ pub(crate) fn query_all_window_uuids() -> Result<Vec<String>, String> {
     // zbus 解析成 Vec<(String, String, String, u32, f64, HashMap<String, Value>)>。
     let reply: Vec<(String, String, String, i32, f64, HashMap<String, OwnedValue>)> =
         proxy
-            .call("Match", &("",))
+            .call(METHOD_MATCH, &("",))
             .map_err(|e| format!("KRunner Match call failed: {e}"))?;
 
     let uuids: Vec<String> = reply.into_iter().map(|(uuid, _, _, _, _, _)| uuid).collect();
@@ -215,7 +217,7 @@ pub(crate) fn query_all_windows() -> Result<Vec<(String, String, String)>, Strin
 
     // Match(空查询) → a(sssida{sv})：(UUID, caption, app_id, i32, f64, 额外信息)。
     let reply: Vec<(String, String, String, i32, f64, HashMap<String, OwnedValue>)> = proxy
-        .call("Match", &("",))
+        .call(METHOD_MATCH, &("",))
         .map_err(|e| format!("KRunner Match call failed: {e}"))?;
 
     let windows: Vec<(String, String, String)> = reply
@@ -245,7 +247,7 @@ pub(crate) fn query_window_uuids_by_app_id(app_id: &str) -> Result<Vec<String>, 
     // Match(app_id) → 窗口列表，按 app_id（第三个字段 WM_CLASS）过滤。
     let reply: Vec<(String, String, String, i32, f64, HashMap<String, OwnedValue>)> =
         proxy
-            .call("Match", &(app_id,))
+            .call(METHOD_MATCH, &(app_id,))
             .map_err(|e| format!("KRunner Match call failed: {e}"))?;
 
     // 第三个字段是 app_id/WM_CLASS，匹配 app_id 的窗口。

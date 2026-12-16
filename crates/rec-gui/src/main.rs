@@ -446,7 +446,7 @@ fn view(app: &App) -> Element<'_, Message> {
             .on_input(Message::PortChanged)
             .width(PORT_INPUT_WIDTH),
         text("端口目录"),
-        text_input("/me/fakehome/automate", &app.port_dir)
+        text_input(control::DEFAULT_PORT_DIR, &app.port_dir)
             .on_input(Message::PortDirChanged)
             .width(PORT_DIR_INPUT_WIDTH),
         button("发现端口").on_press(Message::DiscoverPort),

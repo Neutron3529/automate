@@ -59,6 +59,10 @@ const DISPLAYFD_BUF_SIZE: usize = 32;
 /// 轮询间隔（displayfd 回写等待 / SIGTERM 退出等待共用）。
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// wait_x_server 的 connect 重试间隔（X server 启动需时间，轮询 connect 直到
+/// 成功或超时；比通用 POLL_INTERVAL 慢——X server 启动较慢，无需高频轮询）。
+const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
 /// X lock 文件路径模板（/tmp/.X<N>-lock；{} 为 display 号）。
 const X_LOCK_FILE_PATTERN: &str = "/tmp/.X{}-lock";
 
@@ -716,7 +720,7 @@ fn wait_x_server(socket_path: &Path, stop: &AtomicBool) -> Option<UnixStream> {
                 let _ = stream.set_read_timeout(Some(FOCUS_READ_TIMEOUT));
                 return Some(stream);
             }
-            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => std::thread::sleep(CONNECT_RETRY_INTERVAL),
         }
     }
     None

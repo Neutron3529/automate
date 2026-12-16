@@ -20,7 +20,9 @@ use std::path::Path;
 use crate::proxy::types::CapturedFrame;
 
 /// RGB 每像素字节数（行主序紧凑布局；见模块注释「RGB 行主序 width*height*3」）。
-const BYTES_PER_PIXEL: usize = 3;
+/// pub(crate)：control/mod.rs 的 stride 计算（CapturedFrame.stride）与 blend_pixel
+/// 复用同一常量，避免魔数 3 多处重复定义。
+pub(crate) const BYTES_PER_PIXEL: usize = 3;
 
 /// 分辨率 area（i64 防溢出；None = 未渲染/无 attached buffer，视为 0）。
 ///

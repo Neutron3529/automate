@@ -1050,7 +1050,7 @@ fn capture_frame_locked(
                             width: w,
                             height: h,
                             rgb,
-                            stride: w.saturating_mul(3),
+                            stride: w.saturating_mul(capture::BYTES_PER_PIXEL as u32),
                         };
                         Ok((frame, format!("kwin ScreenShot2 dbus, uuid={uuid}")))
                     }
@@ -1072,7 +1072,7 @@ fn capture_frame_locked(
                             width: w,
                             height: h,
                             rgb,
-                            stride: w.saturating_mul(3),
+                            stride: w.saturating_mul(capture::BYTES_PER_PIXEL as u32),
                         };
                         Ok((frame, "kwin ScreenShot2 dbus (active window)".to_string()))
                     }
@@ -1246,7 +1246,7 @@ fn blend_pixel(
     sb: f64,
     alpha: f64,
 ) {
-    let idx = (py * width + px) * 3;
+    let idx = (py * width + px) * capture::BYTES_PER_PIXEL;
     for (i, s) in [sr, sg, sb].iter().enumerate() {
         let dst = rgb[idx + i] as f64;
         rgb[idx + i] = (s * alpha + dst * (1.0 - alpha)).round() as u8;
@@ -1310,7 +1310,7 @@ fn run_capture_select(device: &mut AutoDevice, rest: &[&str]) -> Vec<String> {
                     width: w,
                     height: h,
                     rgb,
-                    stride: w.saturating_mul(3),
+                    stride: w.saturating_mul(capture::BYTES_PER_PIXEL as u32),
                 };
                 match capture::save_png(&path, &frame) {
                     Ok(()) => vec![format!(

@@ -75,6 +75,12 @@ const WM_READY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(feature = "x11")]
 const TREE_HIT_STREAK: u32 = 3;
 
+/// /proc/net/unix 的 St 字段 connected 状态值（03；2 位十六进制，实测 01=unconnected/
+/// 03=connected，见 parse_proc_net_unix 的解析注释）。仅 X11 路判定用（x11 gated：
+/// bridge_accepts_x11_client / process_tree_has_connected_socket）。
+#[cfg(feature = "x11")]
+const ST_CONNECTED: u8 = 3;
+
 /// 默认延迟再确认间隔（DESIGN.md 3.9 主人裁定：默认 5s）。
 pub const DEFAULT_RECHECK_DELAY: Duration = Duration::from_secs(5);
 
@@ -304,7 +310,7 @@ fn bridge_accepts_x11_client(
     let current = socket_inodes_of(bridge_pid);
     for inode in current.difference(baseline) {
         if let Some((st, path)) = unix.get(inode) {
-            if *st == 3 {
+            if *st == ST_CONNECTED {
                 // 无 Path（客户端侧）或 Path = bridge socket 路径（服务端 accept 侧）。
                 let path_ok = path.as_deref().is_none_or(|p| Path::new(p) == socket_path);
                 if path_ok {
@@ -333,7 +339,7 @@ fn process_tree_has_connected_socket(tree: &HashSet<u32>) -> bool {
     for pid in tree {
         for inode in socket_inodes_of(*pid) {
             if let Some((st, _)) = unix.get(&inode) {
-                if *st == 3 {
+                if *st == ST_CONNECTED {
                     return true;
                 }
             }
