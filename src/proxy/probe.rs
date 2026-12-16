@@ -63,11 +63,6 @@ const IFACE_WL_OUTPUT: &str = "wl_output";
 const IFACE_ZXDG_OUTPUT_MANAGER_V1: &str = "zxdg_output_manager_v1";
 const IFACE_ZXDG_OUTPUT_V1: &str = "zxdg_output_v1";
 
-/// 版本协商上限（wl_output v4 起有 description；zxdg_output_manager_v1 v3 起有
-/// description）。协议接口的最高可用版本，协商时不超过此上限。
-const WL_OUTPUT_MAX_VERSION: u32 = 4;
-const ZXDG_OUTPUT_MGR_MAX_VERSION: u32 = 3;
-
 /// 探测结果：物理分辨率 + 本机 DPI（bridge Xwayland `-geometry`/`-dpi` 参数）。
 #[derive(Debug, Clone, Copy)]
 pub struct ProbeInfo {
@@ -239,8 +234,8 @@ pub fn probe_upstream_output(socket: &Path) -> Result<ProbeInfo> {
         .ok_or_else(|| ProxyError::Other("probe: no zxdg_output_v1 interface def".into()))?;
     // 版本协商：wl_output v4 起有 description（mode 从 v1 就有）；
     // zxdg_output_manager_v1 v3 起有 description（logical_size/done 从 v1）。
-    let out_ver = out_ver.min(iface_out.version).min(WL_OUTPUT_MAX_VERSION);
-    let mgr_ver = mgr_ver.min(iface_mgr.version).min(ZXDG_OUTPUT_MGR_MAX_VERSION);
+    let out_ver = out_ver.min(iface_out.version).min(super::consts::WL_OUTPUT_MAX_VERSION);
+    let mgr_ver = mgr_ver.min(iface_mgr.version).min(super::consts::ZXDG_OUTPUT_MGR_MAX_VERSION);
     let zxdg_ver = mgr_ver; // zxdg_output_v1 版本 = manager 版本（v1..=3）
 
     let iface_c = CString::new(IFACE_WL_OUTPUT).unwrap();

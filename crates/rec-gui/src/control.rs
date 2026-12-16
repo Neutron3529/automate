@@ -13,20 +13,8 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::time::Duration;
 
-/// 默认端口落盘目录（automate PORT_FILE_DIR，见 automate/src/control/mod.rs；
-/// 端口占用标记在该目录的 ports/ 子文件夹）。
-pub const DEFAULT_PORT_DIR: &str = "/me/fakehome/automate";
-
-/// 端口占用标记文件夹名（与 automate control::PORTS_DIR_NAME 一致）。
-const PORTS_DIR_NAME: &str = "ports";
-
-/// 控制平面读/写超时（读 banner/响应 + 写命令共用；避免 GUI 卡死在不可达端口）。
-const IO_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// banner 行数（协议规定：ready + commands 共 2 行，见模块头注释）。
-const BANNER_LINE_COUNT: usize = 2;
+use crate::consts::{BANNER_LINE_COUNT, IO_TIMEOUT, PORTS_DIR_NAME};
 
 /// 检查 pid 是否存活（Linux /proc/<pid> 存在 = 存活；不存在 = 进程已退出）。
 ///

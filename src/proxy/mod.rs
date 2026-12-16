@@ -17,6 +17,8 @@
 mod bookkeeping;
 mod capture;
 mod conn;
+/// proxy 模块常量集中处（复用边界：不读 automate 的 consts.rs，见 consts.rs 模块头）。
+mod consts;
 /// 聚焦事件识别 + 状态跟踪 + 过滤/rec 命令钩子（rec 架构重构阶段 1/3，见
 /// focus.rs 模块头注释）。pub(crate)：阶段 3 的 FocusCommand / FocusRecorder
 /// 实现等被 control 模块（batch.rs / mod.rs）引用。

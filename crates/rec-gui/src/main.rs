@@ -15,83 +15,13 @@
 
 mod control;
 mod editor;
+mod consts;
 
 use iced::widget::{button, column, container, row, scrollable, text, text_input};
 use iced::{Element, Task};
 
 use rec_core::{KeyCombo, ModMask, RecordEvent, Recording};
-
-// ------------------------------------------------------------------ 常量
-
-/// 控制平面默认主机（连接输入框默认值 / placeholder）。
-const DEFAULT_HOST: &str = "127.0.0.1";
-
-/// 默认录制文件路径（录制编辑区输入框默认值）。
-const DEFAULT_REC_PATH: &str = "/me/fakehome/automate/recording.json";
-
-/// 日志缓冲行数上限（超出时丢弃最旧行）。
-const MAX_LOG_LINES: usize = 500;
-
-/// 演示插入按钮的键码（Linux input 码 BTN_LEFT = 0x110）。
-const BTN_LEFT: u32 = 0x110;
-
-// 控制平面 rec 命令（与 automate src/control/mod.rs 协议契约一致）。
-/// rec arm：开始录制（进入待录）。
-const REC_ARM: &str = "rec arm";
-/// rec mark start：打起点标记。
-const REC_MARK_START: &str = "rec mark start";
-/// rec mark end：打终点标记。
-const REC_MARK_END: &str = "rec mark end";
-/// rec stop：结束录制。
-const REC_STOP: &str = "rec stop";
-/// rec export：导出录制。
-const REC_EXPORT: &str = "rec export";
-/// rec replay：重放录制（带 path [speed]）。
-const REC_REPLAY: &str = "rec replay";
-
-// UI 布局参数（字号）。
-/// 标题字号。
-const TITLE_FONT_SIZE: u32 = 18;
-/// 事件列表字号。
-const EVENT_FONT_SIZE: u32 = 13;
-/// 日志字号。
-const LOG_FONT_SIZE: u32 = 12;
-
-// UI 布局参数（固定高度）。
-/// 事件列表区高度。
-const EVENT_LIST_HEIGHT: f32 = 220.0;
-/// 日志区高度。
-const LOG_VIEW_HEIGHT: f32 = 160.0;
-
-// UI 布局参数（输入框宽度）。
-/// host 输入框宽度。
-const HOST_INPUT_WIDTH: u32 = 120;
-/// port 输入框宽度。
-const PORT_INPUT_WIDTH: u32 = 80;
-/// 端口目录输入框宽度。
-const PORT_DIR_INPUT_WIDTH: u32 = 200;
-/// 自定义命令输入框宽度。
-const CUSTOM_CMD_INPUT_WIDTH: u32 = 280;
-/// speed 输入框宽度。
-const SPEED_INPUT_WIDTH: u32 = 60;
-/// 录制文件路径输入框宽度。
-const REC_PATH_INPUT_WIDTH: u32 = 320;
-/// key 输入框宽度。
-const NEW_KEY_INPUT_WIDTH: u32 = 70;
-/// 参数输入框宽度（loop count / gap factor / pacing 共用）。
-const PARAM_INPUT_WIDTH: u32 = 60;
-
-// UI 布局参数（间距/内边距）。
-/// 行内元素间距（连接/命令/自定义/编辑/参数区共用）。
-const ROW_SPACING: u32 = 8;
-/// 事件列表行间距。
-const EVENT_LIST_SPACING: u32 = 2;
-/// 日志行间距。
-const LOG_SPACING: u32 = 1;
-/// 主列间距。
-const COL_SPACING: u32 = 10;
-/// 外边距。
-const PADDING: u16 = 12;
+use consts::*;
 
 fn main() -> iced::Result {
     iced::application(App::new, App::update, view).run()
@@ -157,7 +87,7 @@ enum Message {
 
 impl App {
     fn new() -> Self {
-        let port_dir = control::DEFAULT_PORT_DIR.to_string();
+        let port_dir = DEFAULT_PORT_DIR.to_string();
         // 启动即发现端口（ports/ 文件夹有存活端口文件则填入；旧 port 文件已废弃）。
         let port = control::discover_port(&port_dir).unwrap_or_default();
         Self {
@@ -446,7 +376,7 @@ fn view(app: &App) -> Element<'_, Message> {
             .on_input(Message::PortChanged)
             .width(PORT_INPUT_WIDTH),
         text("端口目录"),
-        text_input(control::DEFAULT_PORT_DIR, &app.port_dir)
+        text_input(DEFAULT_PORT_DIR, &app.port_dir)
             .on_input(Message::PortDirChanged)
             .width(PORT_DIR_INPUT_WIDTH),
         button("发现端口").on_press(Message::DiscoverPort),

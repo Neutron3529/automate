@@ -69,10 +69,6 @@ const X_LOCK_FILE_PATTERN: &str = "/tmp/.X{}-lock";
 /// SIGTERM 后等待子进程优雅退出的时长（超时 SIGKILL 兜底）。
 const TERM_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Xwayland -terminate 的 grace 秒数（server reset 后延迟退出，给客户端清理时间；
-/// Xwayland 参数，字符串形式传给 .arg()）。
-const XWAYLAND_TERMINATE_GRACE_SECS: &str = "10";
-
 // ------------------------------------------------------------------
 // X 协议「WM 替身」（见 DESIGN.md 3.5 / 8.4；rootless 模式的窗口管理）
 // ------------------------------------------------------------------
@@ -311,7 +307,7 @@ impl X11Bridge {
             .arg(write_fd.as_fd().as_raw_fd().to_string())
             .arg(format!(":{display_number}"))
             .arg("-terminate")
-            .arg(XWAYLAND_TERMINATE_GRACE_SECS);
+            .arg(super::consts::XWAYLAND_TERMINATE_GRACE_SECS);
         cmd.env("WAYLAND_DISPLAY", proxy.socket_name());
         cmd.env("XDG_RUNTIME_DIR", runtime_dir);
         // Xwayland 渲染模式（Phase 7 后续根因排查后更新）：

@@ -55,9 +55,6 @@ pub const BTN_MIDDLE: u32 = 0x112;
 // Linux input-event 键码（input-event-codes.h 权威值）。
 const KEY_LEFTALT: u32 = 56;
 const KEY_RIGHTALT: u32 = 100;
-const KEY_LEFTSHIFT: u32 = 42;
-const KEY_LEFTCTRL: u32 = 29;
-const KEY_LEFTMETA: u32 = 125;
 
 // wl_keyboard 键状态。
 const KEY_RELEASED: u32 = 0;
@@ -344,11 +341,11 @@ pub fn keycode_for_key(name: &str) -> Option<u32> {
         "alt" | "alt_l" | "alt_left" => Some(KEY_LEFTALT), // KEY_LEFTALT
         "alt_r" | "alt_right" => Some(KEY_RIGHTALT),       // KEY_RIGHTALT
         "altgr" | "alt_gr" => Some(KEY_RIGHTALT),          // KEY_RIGHTALT（ISO 布局；108 是 KEY_DOWN，此前误写）
-        "shift" | "shift_l" | "shift_left" => Some(KEY_LEFTSHIFT),  // KEY_LEFTSHIFT
+        "shift" | "shift_l" | "shift_left" => Some(super::consts::KEY_LEFTSHIFT),  // KEY_LEFTSHIFT
         "shift_r" | "shift_right" => Some(54),            // KEY_RIGHTSHIFT
-        "ctrl" | "ctrl_l" | "ctrl_left" => Some(KEY_LEFTCTRL),     // KEY_LEFTCTRL
+        "ctrl" | "ctrl_l" | "ctrl_left" => Some(super::consts::KEY_LEFTCTRL),     // KEY_LEFTCTRL
         "ctrl_r" | "ctrl_right" => Some(97),              // KEY_RIGHTCTRL
-        "super" | "meta" | "super_l" | "super_left" => Some(KEY_LEFTMETA),  // KEY_LEFTMETA
+        "super" | "meta" | "super_l" | "super_left" => Some(super::consts::KEY_LEFTMETA),  // KEY_LEFTMETA
         "super_r" | "meta_r" | "super_right" | "meta_right" => Some(126), // KEY_RIGHTMETA
         "up" => Some(103),
         "down" => Some(108),
@@ -379,13 +376,13 @@ pub fn keycode_for_key(name: &str) -> Option<u32> {
 /// 修饰键位 -> evdev keycode。
 fn modifier_bit_keycode(bit: ModMask) -> Option<u32> {
     if bit == ModMask::SHIFT {
-        Some(KEY_LEFTSHIFT)
+        Some(super::consts::KEY_LEFTSHIFT)
     } else if bit == ModMask::CTRL {
-        Some(KEY_LEFTCTRL)
+        Some(super::consts::KEY_LEFTCTRL)
     } else if bit == ModMask::ALT {
         Some(KEY_LEFTALT)
     } else if bit == ModMask::SUPER {
-        Some(KEY_LEFTMETA)
+        Some(super::consts::KEY_LEFTMETA)
     } else {
         None
     }
