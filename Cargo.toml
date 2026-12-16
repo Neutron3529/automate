@@ -56,7 +56,7 @@ name = "pdeathsig_wrapper"
 path = "src/bin/pdeathsig_wrapper.rs"
 
 [workspace]
-members = ["test-client", "crates/rec-core", "crates/rec-gui"]
+members = ["tests/test-client", "crates/rec-core", "crates/rec-gui"]
 
 [dependencies]
 # calloop：主循环骨架（EventLoop/LoopSignal）。原经 smithay::reexports::calloop，
