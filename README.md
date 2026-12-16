@@ -29,7 +29,7 @@ cargo build --release
 cargo build --release --features debug
 
 # x11/xwayland 支持（远期目标，默认关；需要时显式开启）
-cargo build --release --features x11
+cargo build --release --features x11 # 目前x11的支持并不完善，后续可能会支持。目前你可以让AI帮你支持
 ```
 
 > 测试用 `cargo test --release --features debug --lib`（91 个 lib 测试）。
