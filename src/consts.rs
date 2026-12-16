@@ -52,6 +52,11 @@ pub fn parse_read_only_dirs() -> impl Iterator<Item = &'static str> {
 /// 故保持硬编码；运行时覆盖走 debug feature 的 AUTOMATE_EXIT_GRACE env（debug.rs 已支持）。
 pub const EXIT_GRACE_DEFAULT_SECS: u64 = 3;
 
+/// drain_wake 排空 pipe 读端的缓冲区大小（device.rs 的 Level 模式排空读取；
+/// 非协议值，任意选择，64 字节足够一次排空）。主人裁定：存疑点直接提常量，
+/// 不必上 option_env!。
+pub const DRAIN_WAKE_BUF_SIZE: usize = 64;
+
 /// x11 feature 相关常量集中处（feature gate：--features x11 才编译；
 /// 引用方同样需 #[cfg(feature = "x11")] gate）。
 #[cfg(feature = "x11")]
@@ -70,4 +75,8 @@ pub mod x11 {
         Some(v) => v,
         None => "/tmp/.X11-unix",
     };
+
+    /// x11_relay 的 capture PPM 输出目录（原型工作目录约定；日后可改动态获取）。
+    /// x11_relay.rs 是 required-features=["x11"] 的 bin，故放 x11 mod。
+    pub const CAPTURE_OUTPUT_DIR: &str = "/me/test";
 }

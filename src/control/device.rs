@@ -94,9 +94,10 @@ impl InjectionQueue {
 
     /// 排空 pipe 读端（Level 模式下 calloop 会反复唤醒直到不可读）。
     pub fn drain_wake(&self) {
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; crate::consts::DRAIN_WAKE_BUF_SIZE];
         loop {
-            let n = unsafe { libc::read(self.wake_read, buf.as_mut_ptr() as *mut _, 64) };
+            let n =
+                unsafe { libc::read(self.wake_read, buf.as_mut_ptr() as *mut _, buf.len()) };
             if n <= 0 {
                 break;
             }

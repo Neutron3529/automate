@@ -652,7 +652,10 @@ impl AutomateSeat {
                 }
                 std::thread::sleep(POLL_INTERVAL);
             }
-            warn!("observe_transport: wayland-only, no new connection within 10s timeout");
+            warn!(
+                "observe_transport: wayland-only, no new connection within {:?} timeout",
+                detect::OBSERVE_TIMEOUT
+            );
             ObservedTransport::Unknown
         }
     }

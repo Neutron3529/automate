@@ -36,7 +36,7 @@ use std::thread;
 mod x11_proto;
 use x11_proto::{event_len, get_image_reply_payload, parse_reply, parse_request, GET_IMAGE_REQUEST};
 
-use automate::consts::x11::UNIX_DIR;
+use automate::consts::x11::{CAPTURE_OUTPUT_DIR, UNIX_DIR};
 
 /// listen backlog（抽象 socket 监听队列上限）。
 const LISTEN_BACKLOG: libc::c_int = 8;
@@ -48,8 +48,6 @@ const DEFAULT_LISTEN_DISPLAY: &str = "91";
 const DEFAULT_UPSTREAM_DISPLAY: &str = "0";
 /// Xauthority 文件名（HOME 下的 .Xauthority）。
 const XAUTHORITY_FILE_NAME: &str = ".Xauthority";
-/// capture PPM 输出目录（原型工作目录约定；日后可改动态获取）。
-const CAPTURE_OUTPUT_DIR: &str = "/me/test";
 
 /// capture 状态（GetImage 请求记录 + 像素收集）。
 struct CaptureState {
