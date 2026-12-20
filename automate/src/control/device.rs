@@ -319,4 +319,11 @@ impl TapSink for LocTrackerTap {
             *self.loc.lock().unwrap() = (*x, *y);
         }
     }
+
+    /// 去重标识（2026-12-21 修复短连接 tap 累积）：固定 key，control plane
+    /// handle_client 每连接注册时 [AppConn::set_tap] 用同 key 替换旧实例，
+    /// 避免 taps Vec 随连接次数累积（所有实例写同一共享 loc，替换无损）。
+    fn tap_key(&self) -> &'static str {
+        "loc-tracker"
+    }
 }

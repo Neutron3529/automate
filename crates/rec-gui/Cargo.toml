@@ -10,23 +10,21 @@ description = "automate 录制图形界面（iced / gpui feature gate 切换）�
 #
 # 渲染后端 feature gate（主人 2026-12-21 要求「尝试给 rec-gui 做一个 gpui 渲染的
 # 版本（使用 feature gate 切换）」）：
-# - 默认（不开 feature）：iced 渲染（src/main.rs + iced 版视图）；
+# - 默认（default = ["iced"]）：iced 渲染（src/iced_app.rs）；
 # - 开启 gpui feature：GPUI 渲染版本（src/gpui_ui.rs），功能对齐 iced 版。
-# 切换方式：cargo run -p rec-gui（iced） / cargo run -p rec-gui --features gpui（GPUI）。
+# 两个后端互斥（main.rs compile_error 保护），依赖层也隔离（iced / gpui 均
+# optional，开哪个后端只编译哪个渲染框架的依赖树）。
+# 切换方式：
+# - iced：cargo run -p rec-gui（默认）或 cargo run -p rec-gui --features iced；
+# - GPUI：cargo run -p rec-gui --no-default-features --features gpui。
 
 [features]
-default = []
+default = ["iced"]
+iced = ["dep:iced"]
 gpui = ["dep:gpui", "dep:gpui_platform"]
 
-# feature gate 切换渲染后端：gpui feature 开启时 iced_app.rs 不编译（iced 依赖
-# 暂未被引用），cargo 的 unused_dependencies 检查会报 warning——依赖实际都被
-# 使用（iced 版用 iced、gpui 版用 gpui），全局 allow 该 cargo lint（依赖管理
-# 由人工保证）。
-[lints.cargo]
-unused_dependencies = "allow"
-
 [dependencies]
-iced = "0.14"
+iced = { version = "0.14", optional = true }
 rec-core = { path = "../rec-core" }
 serde_json = "1"
 # gpui 未发布到 crates.io（index.crates.io 404），用 git 依赖（rev 固定，可复现）。

@@ -1935,9 +1935,22 @@ impl AppConn {
         super::capture::read_frame(&frame)
     }
 
-    /// 设录制 tap sink。
+    /// 设录制 tap sink（2026-12-21 修复短连接 tap 累积：同 [TapSink::tap_key]
+    /// 去重）。
+    ///
+    /// 去重语义：sink 的 [TapSink::tap_key] 返回非空字符串时，先移除 taps 里
+    /// 已有同 key 的旧实例再 push（替换而非累积）；返回空串（默认）保持旧
+    /// 语义（每次 push）。用途：control plane 短连接模式下 handle_client 每
+    /// 连接注册 LocTrackerTap，AppConn 共享导致 taps Vec 随连接次数累积
+    /// （所有实例写同一共享 loc，替换无损）。
     pub fn set_tap(&self, sink: Box<dyn TapSink + Send>) {
-        self.inner.lock().unwrap().taps.push(sink.into());
+        let mut inner = self.inner.lock().unwrap();
+        let key = sink.tap_key();
+        if !key.is_empty() {
+            // 同 key 替换：移除已有同 key 旧实例，避免短连接 tap 累积。
+            inner.taps.retain(|t| t.tap_key() != key);
+        }
+        inner.taps.push(sink.into());
     }
     /// 设输入闸门（open=false 停转发真实输入，只放行注入）。
     pub fn set_input_gate(&self, open: bool) {

@@ -19,36 +19,52 @@
 //! - 重放录制结果（rec replay <path> [speed]，经控制平面注入；异步提交语义）。
 //!
 //! 渲染后端 feature gate：
-//! - 默认（不开 feature）：iced 渲染（src/iced_app.rs）；
+//! - 默认（default = ["iced"]）：iced 渲染（src/iced_app.rs）；
 //! - `--features gpui`：GPUI 渲染版本（src/gpui_ui.rs），功能对齐。
 //!
-//! 切换方式：cargo run -p rec-gui（iced）/ cargo run -p rec-gui --features gpui（GPUI）。
+//! 两个后端互斥（依赖层也隔离：iced / gpui 均 optional，开哪个只编译哪个的
+//! 依赖树，见 Cargo.toml）。
+//!
+//! 切换方式：
+//! - iced：cargo run -p rec-gui（默认）或 cargo run -p rec-gui --features iced；
+//! - GPUI：cargo run -p rec-gui --no-default-features --features gpui。
 //!
 //! 架构：两个后端共享 control.rs（TCP 客户端）/ editor.rs（录制 IO）/ consts.rs
 //! （常量）——协议层修复（2026-12-21 适配 automate 当前控制平面）对两个渲染
 //! 后端同时生效；与 automate 解耦（TCP 控制平面协议，见 control.rs）。
 //!
-//! 用法：cargo run -p rec-gui
+//! 用法：cargo run -p rec-gui（iced）/ cargo run -p rec-gui --no-default-features --features gpui（GPUI）
 
 mod control;
 mod editor;
 mod consts;
 
+// 渲染后端互斥保护：iced 与 gpui 不能同时开启或都不开（依赖层 optional 隔离，
+// 见 Cargo.toml；这里 compile_error 给出明确提示，避免误操作编译出空后端）。
+#[cfg(all(feature = "iced", feature = "gpui"))]
+compile_error!(
+    "rec-gui: 渲染后端互斥——iced 与 gpui 不能同时开启。用 GPUI 请加 --no-default-features --features gpui"
+);
+#[cfg(all(not(feature = "iced"), not(feature = "gpui")))]
+compile_error!(
+    "rec-gui: 必须选择渲染后端。用 iced 加 --features iced，用 GPUI 加 --no-default-features --features gpui"
+);
+
+#[cfg(feature = "iced")]
+mod iced_app;
 #[cfg(feature = "gpui")]
 mod gpui_ui;
-#[cfg(not(feature = "gpui"))]
-mod iced_app;
 
 fn main() {
-    #[cfg(feature = "gpui")]
-    gpui_ui::run();
-    #[cfg(not(feature = "gpui"))]
+    #[cfg(feature = "iced")]
     {
         if let Err(e) = iced_app::run() {
             eprintln!("rec-gui 启动失败: {e}");
             std::process::exit(1);
         }
     }
+    #[cfg(feature = "gpui")]
+    gpui_ui::run();
 }
 
 // ------------------------------------------------------------------ 测试（editor 逻辑 + 编辑操作 + 端口发现）

@@ -144,6 +144,7 @@
 - [ ] **X11 relay 方案落地**（主人想法，2026-12-11 原型验证，见 DESIGN.md 8.11）：automate 不启动 Xwayland、只转发 X11 协议到外部 Xwayland。原型 `tools/x11_relay/`（原 `src/bin/x11_relay.rs`，主人问题 2 迁到独立 crate）转发机制验证工作（abstract socket 监听 + 握手 MITM + 字节透明代理），但 KWin Xwayland 认证拒绝 relay 授权字段（reason "Authorization required..."），窗口显示验证被阻塞。X 协议解析器 `tools/x11_relay/src/x11_proto.rs` 已写（请求/响应/事件/错误头 + GetImage opcode 73 + capture 像素，6 单测过），relay 集成 capture 截图（PPM/raw），认证解决后可验证。落地前需：① 解决认证（XAUTHORITY 格式破解 / 主人提供 cookie / 无认证 Xwayland 外部提供）② capture 端到端验证。Wayland 路现状已天然延迟转发（程序连入才连 upstream），无需改。
 - [ ] **rootless -wm client 方案**：bridge Xwayland rootless 模式 WM 深挖。2026-12-11 源码级调研（Xwayland 24.1.15）：WM 识别 = root 上 SubstructureRedirect mask 的 client（`wm_client_id`，xwl_change_window_attributes）；`wm_client_id` 无清除逻辑（WM 断开残留）；坑未 100% 定位（strace 被 Yama 挡）。修复方向：WM client 保持连接 + 完整 WM 事件循环（处理 MapRequest）/ 上游报 issue / 试新版本。详见 DESIGN.md 8.10 调研补充。
   - 现状替代：rootful（-geometry 物理 + -dpi + -fullscreen + 放置 WM client），工作正常。
+- [ ] **GPUI 文本输入框完整版（IME / 选择范围 / 光标移动）**（主人裁定 2026-12-21：暂不需要，x11 支持做完之后再搞）：rec-gui GPUI 版（`crates/rec-gui/src/gpui_ui.rs`）当前文本输入框是简化实现（光标永远在末尾，支持字符输入 / backspace / delete），无 IME（中文输入法）、无选择范围、无光标左右移动。完整版需实现 `EntityInputHandler`（参考 gpui `crates/gpui/examples/input.rs` 约 500 行）。优先级排在 x11 支持（上方条目）之后。
 
 ## 已知局限 / 小问题
 - [ ] **relay 认证 Xconnect auth 格式待解**（2026-12-11）：server 语义已部分确认（10 bytes 前缀 major/minor CARD16 + auth 字段 units×4 读取 + CheckAuthorization name_length 匹配 18），但 Xlib 实际格式拿不到源码（Xtrans/libX11 gitlab/github 需认证）+ 五轮实验穷举无解。需 Xtrans/Xlib 源码或抓包 Xlib 实际 Xconnect 字节。详见 DESIGN.md 8.11。

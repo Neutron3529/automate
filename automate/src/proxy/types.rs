@@ -91,6 +91,16 @@ pub struct KeyCombo {
 pub trait TapSink: Send + Sync {
     /// app 收到真实输入前回调。坐标 = surface-local。
     fn on_input(&self, ev: &TappedEvent);
+    /// tap 去重标识（2026-12-21 修复短连接 tap 累积）：返回非空字符串时，
+    /// [AppConn::set_tap] 会用同 key 替换旧 tap（而非 push 累积）。默认空串
+    /// = 不参与去重（每次 set_tap 都 push，保持旧语义）。
+    ///
+    /// 用途：control plane 短连接模式下 handle_client 每连接注册 LocTrackerTap，
+    /// AppConn 共享导致 taps Vec 随连接次数累积（功能无害但浪费）。LocTrackerTap
+    /// 实现固定 key "loc-tracker"，重复注册时替换旧实例。
+    fn tap_key(&self) -> &'static str {
+        ""
+    }
 }
 
 /// tap 捕获到的输入事件（见 DESIGN.md 3.4）。

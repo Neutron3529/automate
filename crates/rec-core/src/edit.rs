@@ -127,10 +127,10 @@ pub fn validate(rec: &Recording) -> Vec<String> {
     if rec.pacing < 0.0 || rec.pacing.is_nan() {
         errs.push(format!("invalid pacing {}", rec.pacing));
     }
-    if let Some(first) = rec.events.first() {
-        if matches!(first, RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. }) {
-            errs.push("first event is a marker (Loop/ScaleGap) with no preceding segment".into());
-        }
+    if let Some(first) = rec.events.first()
+        && matches!(first, RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. })
+    {
+        errs.push("first event is a marker (Loop/ScaleGap) with no preceding segment".into());
     }
     // ts 单调性：只检查带 ts 事件（标记/插值点可例外，宽松）。
     let mut last_ts: Option<u64> = None;
@@ -139,11 +139,11 @@ pub fn validate(rec: &Recording) -> Vec<String> {
             continue;
         }
         let ts = ev.ts_ms();
-        if let Some(l) = last_ts {
-            if ts < l {
-                errs.push(format!("event ts not monotonic: {ts} < {l}"));
-                break;
-            }
+        if let Some(l) = last_ts
+            && ts < l
+        {
+            errs.push(format!("event ts not monotonic: {ts} < {l}"));
+            break;
         }
         last_ts = Some(ts);
     }
