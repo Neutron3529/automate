@@ -8,4 +8,4 @@ edition = "2024"
 # 转发问题」vs「bwrap 嵌套环境问题」）。用法：cargo run -p proxy_seat_smoke。
 
 [dependencies]
-automate = { path = "../.." }
+automate = { path = "../../automate" }

@@ -36,7 +36,7 @@ cargo build --release --features x11 # 目前x11的支持并不完善，后续�
 
 ### 编译时环境变量（`option_env!`，编译期取值，不设则用默认值）
 
-路径常量集中在 `src/consts.rs`，全部走 `option_env!` —— **编译时**设置对应环境变量
+路径常量集中在 `automate/src/consts.rs`，全部走 `option_env!` —— **编译时**设置对应环境变量
 即可覆盖默认值，不设置则用内置默认值（编译后固定，运行时改 env 无效）：
 
 | 环境变量 | 常量 | 默认值 | 说明 |
@@ -78,7 +78,7 @@ AUTOMATE_FAKEHOME=/my/fakehome AUTOMATE_READ_ONLY_DIRS=/game:/opt/game \
 | `AUTOMATE_NO_BWRAP` | debug feature | 跳过 bwrap 沙箱 |
 | `AUTOMATE_EXIT_GRACE` | debug feature | 目标退出后整组 SIGKILL 前的 grace 秒数 |
 
-### 子进程 env 注入（`src/env.rs`，不污染 automate 本体）
+### 子进程 env 注入（`automate/src/env.rs`，不污染 automate 本体）
 
 automate 给子进程（目标程序）注入两类 env，**只改子进程 map，不 `set_var` 本体**：
 

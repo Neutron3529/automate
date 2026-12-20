@@ -19,5 +19,5 @@ path = "src/main.rs"
 required-features = ["x11"]
 
 [dependencies]
-automate = { path = "../.." }
+automate = { path = "../../automate" }
 libc = "0.2"

@@ -1,89 +1,13 @@
-[package]
-name = "automate"
-version = "0.1.0"
-edition = "2024"
-
-# feature gate（见 DESIGN.md 8.9）：debug feature 默认关（release 二进制不含
-# debug env 读取代码），`cargo build --features debug` / `cargo test --features
-# debug` 时开启（debug/test 场景）。
-#
-# x11 feature（主人指令 2026-12-11）：x11/xwayland 支持独立成 feature gate。
-# **标注未完成 + 远期目标**（主人裁定 2026-12-11：x11 是远期目标，先关掉走纯
-# wayland 路）：rootless -wm client 坑未解（DESIGN.md 8.10）+ relay 认证
-# Xconnect auth 格式待解（DESIGN.md 8.11）；开发目标跟 rootless 放在一起做
-# （TODO.md 远期目标）。**默认关**（wayland-only：Xwayland bridge 不启动，避免
-# 全屏黑屏；X11 应用靠 PROTON_ENABLE_WAYLAND=1 走 wayland）；需要 x11 时
-# `--features x11` 显式开启。
-[features]
-default = ["kwin", "temp-key-inject"]
-# kwin（主人裁定 2026-12-14，默认开启）：KWin 集成（ScreenShot2 D-Bus 截图等）。
-# kwin 引用 screenshot-dbus（开启 kwin 即开启 D-Bus 截图实现）。
-kwin = ["screenshot-dbus"]
-# screenshot-dbus：org.kde.KWin.ScreenShot2 D-Bus 截图实现（zbus blocking）。
-# 单独 feature 便于日后扩展别的截图途径（wayland 截图协议等）时独立开关。
-screenshot-dbus = ["dep:zbus"]
-# temp-key-inject（主人裁定 2026-12-15，默认开启）：临时 press/release 按键命令
-# （control plane 的 `press <key>` / `release <key>`），单独发送 press 或 release
-# 事件（不绑定 press+release 序列），用于 Alt stuck 排查（验证 wine 侧 release
-# 能否清空 Alt 标记）。排查完成后可关 feature 移除命令。
-temp-key-inject = []
-# debug-object-track（主人裁定 2026-12-15）：追踪目标切换日志。last_keyboard_object
-# / last_pointer_object 更换追踪目标时，打印之前的目标和现在的目标（排查注入
-# 目标绑错问题）。debug 引用此 feature（开启 debug 即开启目标切换日志）；注入/
-# 记录逻辑用 cfg(feature = "debug-object-track") 判断，不是 cfg(feature = "debug")
-# ——单独开关目标切换日志，不绑定整个 debug feature。
-debug-object-track = []
-debug = ["debug-object-track"]
-x11 = []
-
-# bin 工具已迁到 tools/ 下独立 crate（主人问题 2「workspace 与 bin 分开」，
-# 2026-12-21）：x11_relay / x11_bridge_smoke / control_smoke / proxy_seat_smoke /
-# proxy_smoke / record_smoke / screenshot_window / seat_smoke 各自独立 Cargo.toml
-# + 文件夹（tools/<name>/），挂在本 workspace members 下；x11 工具的 x11 feature
-# 门控随迁（见 tools/x11_relay/Cargo.toml、tools/x11_bridge_smoke/Cargo.toml）。
-# 用法从 cargo run --bin <name> 变为 cargo run -p <name>。
-
-# pdeathsig 已内联进 launcher.rs（主人问题 1，2026-12-21）：bwrap spawn 不再经
-# pdeathsig_wrapper 中间进程，fork 子进程内直接 prctl(PR_SET_PDEATHSIG, SIGTERM)
-# 后 execvp bwrap（见 src/launcher.rs fork_spawn_bwrap）。automate 死亡（含
-# SIGKILL）时 bwrap 自动收 SIGTERM 退出的机制不变。
-
 [workspace]
-# workspace 只负责记录成员（主人问题 2）：crates/ 共享库 + tests/test-client +
-# tools/ 工具 crate。automate 主 crate 即本目录（根 package）。
+# workspace 只负责记录成员（主人问题 2 返工，2026-12-21）：automate 主 crate
+# 也是 workspace 的普通 member（automate/ 子目录），根目录不再「既是 workspace
+# root 又是 automate package」的混合体——编译粒度细控：cargo build 默认只编译
+# default-members（automate），其他 member（crates/ 共享库、tests/test-client、
+# tools/ 工具）要显式 -p 指定才编译。
 # tests/bevy-input-client 是独立 workspace（验收工具，主人裁定不并入，自带空
 # [workspace] 表防 cargo 向上误认成员）。
-members = ["crates/*", "tests/test-client", "tools/*"]
-
-[dependencies]
-# calloop：主循环骨架（EventLoop/LoopSignal）。原经 smithay::reexports::calloop，
-# M6 proxy 重构后 smithay compositor 已移除，改直接依赖（主人裁定：清理 smithay/过期引用）。
-calloop = "0.13"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-bitflags = "2"
-# M2：bwrap launcher 的 prctl/waitid/getuid。
-libc = "0.2"
-# kwin-mouse-loc 已移除（M2 遗留鼠标控制器 crate：process_vm_readv 读 KWin 内存 +
-# keyboard feature 用 uinput 虚拟输入，有鼠标控制副作用；clicker DSL 键名解析改复用
-# proxy::input::keycode_for_key）。
-thiserror = "2"
-# wayland 支持自实现（主人裁定：防供应链攻击 + 尽可能少第三方依赖）：
-# wayland-client/backend/protocols 与 smallvec 移除——proxy 改用自写 wire 层 +
-# build.rs 从宿主机 wayland xml 生成的接口定义表（src/proxy/ + build.rs）。
-# Phase 3：结构化录制/回放（rec-core crate 独立逻辑；宿主薄层 src/recording.rs
-# re-export + proxy 适配；serde JSON 序列化，不兼容旧 M/B-K 格式）。
-rec-core = { path = "crates/rec-core" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-# capture_10/capture_all 截图 PNG 编码（主人裁定 2026-12-12：引入 png crate，
-# 最小依赖——只编码 RGB 行主序像素，不做解码/变换）。
-png = "0.18"
-# ScreenShot2 D-Bus 截图（kwin/screenshot-dbus feature，主人裁定 2026-12-14）：
-# zbus blocking 封装同步调用 KWin 的 org.kde.KWin.ScreenShot2（CaptureActiveScreen
-# 等），截图在自动化子线程调用防止阻塞主线程 calloop。optional + 关 default
-# features：关 feature 时不编译（遵主人「尽可能少第三方依赖」裁定）。
-zbus = { version = "5", optional = true, default-features = false, features = ["async-io", "blocking-api"] }
-# 信号处理（主人裁定 2026-12-14）：SIGTERM/SIGINT 转发给主循环退出回收，确保
-# kill automate 时子进程（bwrap/es2gears 独立进程组）被 kill(-pgid) 回收不残留。
-signal-hook = "0.4"
+members = ["automate", "crates/*", "tests/test-client", "tools/*"]
+default-members = ["automate"]
+# resolver 2 显式声明：拆成 virtual manifest（纯 workspace）后默认 resolver 是
+# 1，显式 2 保持跟之前（根 package edition 2024 隐式 resolver 2）一致。
+resolver = "2"

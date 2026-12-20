@@ -167,10 +167,10 @@ Alt/Tab 的 release 事件丢失，wine 认为 Alt/Tab 一直按下，导致后�
 
 **实现**：
 
-- `src/proxy/input.rs` 的 `release_unfocus_modifiers(conn)`：发送 Alt 左
+- `automate/src/proxy/input.rs` 的 `release_unfocus_modifiers(conn)`：发送 Alt 左
   （KEY_LEFTALT=56）+ Alt 右（KEY_RIGHTALT=100）+ Tab（KEY_TAB=15）的 release
   事件（wl_keyboard.key opcode=3，KEY_RELEASED=0）
-- `src/proxy/conn.rs` 的 `forward_kwin_event`：unfocus 被过滤
+- `automate/src/proxy/conn.rs` 的 `forward_kwin_event`：unfocus 被过滤
   （`focus_filter.allow=false` 且 `ev.kind.is_unfocus()`）时调用
 
 **keycode 注意**（linux input event / input-event-codes.h）：

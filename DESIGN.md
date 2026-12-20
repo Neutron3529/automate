@@ -89,7 +89,7 @@ automate/src/
 - proxy 对集成层只暴露：连接事件回调（`on_new_connection`）、注入 API、capture API、tap 钩子、输入闸门。
 - 集成层（`seat.rs` 等）负责把 proxy 接到 automate 的 control / record / launcher。
 - 日后提取公共 crate：`cargo new automate-proxy`，把 `proxy/` 整体搬走 + 补 `Cargo.toml` 即可，无需改 proxy 内部代码。
-- debug 相关读取随模块自含：proxy 的 `proxy_debug_enabled()`（AUTOMATE_PROXY_DEBUG，feature gate）在 `proxy/mod.rs` 内自含，提取公共 crate 时随模块带走；其余 debug env 集中在集成层 `src/debug.rs`（不属 proxy 复用边界）。
+- debug 相关读取随模块自含：proxy 的 `proxy_debug_enabled()`（AUTOMATE_PROXY_DEBUG，feature gate）在 `proxy/mod.rs` 内自含，提取公共 crate 时随模块带走；其余 debug env 集中在集成层 `automate/src/debug.rs`（不属 proxy 复用边界）。
 
 ---
 
@@ -565,7 +565,7 @@ pub fn spawn_target(
 | 注入调用方 | 任意线程 | inject_* 入队（Mutex/channel），转发线程 drain |
 | detect 观测 | 独立线程 | observe_transport 阻塞轮询 + 延迟再确认，不卡主线程 |
 | 控制平面 | 现有 TCP 线程 | 收指令 → push Injection / 调 rec 指令 / play 批量指令提交（解析即交子线程，非阻塞）/ focus 聚焦控制 + 过滤策略（阶段 3） |
-| 指令处理子线程 | 独立线程（automate-play） | 批量指令循环展开 / sleep / 按时间序调度 / 模拟命令注入（conn.inject_*）+ rec 录制保存（阶段 2，见 src/control/batch.rs）+ 聚焦命令响应（阶段 3：回放期间保持窗口聚焦，unfocus 恢复聚焦）；子线程 CPU 吃满 / sleep 不影响转发线程 |
+| 指令处理子线程 | 独立线程（automate-play） | 批量指令循环展开 / sleep / 按时间序调度 / 模拟命令注入（conn.inject_*）+ rec 录制保存（阶段 2，见 automate/src/control/batch.rs）+ 聚焦命令响应（阶段 3：回放期间保持窗口聚焦，unfocus 恢复聚焦）；子线程 CPU 吃满 / sleep 不影响转发线程 |
 | 主线程 | calloop / 编排 | launch 编排、事件循环、退出回收 |
 
 **铁律**：
@@ -573,7 +573,7 @@ pub fn spawn_target(
 - tap sink 在转发线程内同步调用，sink 实现应轻量（record::Recorder 内部加锁，避免阻塞转发）。
 - 注入与真实输入转发在同一转发线程内串行，避免事件交错。
 - 指令处理子线程（阶段 2）独立于转发线程：批量指令（play）的循环展开/sleep/调度都在子线程做，每个事件经 conn.inject_* 入队 Action 由转发线程 drain（模拟命令链路同 clicker DSL 注入）；无限循环（loop=0）靠全局 play_stop 标志退出（stop 命令，50ms 内响应）。
-- 聚焦过滤（阶段 3，见 src/proxy/focus.rs）：unfocus（wl_pointer.leave / wl_keyboard.leave）默认过滤、focus（enter）默认不过滤，`focus filter <default|none|all|focus|unfocus>` 命令可配置；过滤只影响「转发给 app」，proxy 内部状态跟踪（FocusState）照常更新；聚焦 rec 命令（FocusCommand）由 FocusRecorder 生成交指令处理子线程（不放入录制 json），回放期间 worker 保持窗口聚焦（unfocus 恢复聚焦，游戏后台不暂停）；input gate（回放过滤键鼠 motion/button/key）与聚焦过滤（enter/leave）独立协调：gate 关闭时 enter/leave 也被 gate 拦截（聚焦过滤在 gate 之后判断），注入合成事件（inject_focus）不受 gate 影响。
+- 聚焦过滤（阶段 3，见 automate/src/proxy/focus.rs）：unfocus（wl_pointer.leave / wl_keyboard.leave）默认过滤、focus（enter）默认不过滤，`focus filter <default|none|all|focus|unfocus>` 命令可配置；过滤只影响「转发给 app」，proxy 内部状态跟踪（FocusState）照常更新；聚焦 rec 命令（FocusCommand）由 FocusRecorder 生成交指令处理子线程（不放入录制 json），回放期间 worker 保持窗口聚焦（unfocus 恢复聚焦，游戏后台不暂停）；input gate（回放过滤键鼠 motion/button/key）与聚焦过滤（enter/leave）独立协调：gate 关闭时 enter/leave 也被 gate 拦截（聚焦过滤在 gate 之后判断），注入合成事件（inject_focus）不受 gate 影响。
 
 ---
 
@@ -724,7 +724,7 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 
 **目标**：debug 环境变量驱动的代码用 Cargo feature `debug` 隔离——默认关（release 二进制不含这些读取路径与 env 名字符串），`cargo build --features debug` / `cargo test --features debug` 时开启（debug/test 场景）。
 
-**实现**：所有 debug env 读取集中在 `src/debug.rs`（feature 关时对应函数直接返回默认值，读取代码不编译进二进制）；proxy 内部开关 `AUTOMATE_PROXY_DEBUG` 在 `proxy/mod.rs` 的 `proxy_debug_enabled()` 自含（不破坏 proxy 复用边界，见 2）。`AUTOMATE_BUILD_TIME` 是编译期 env，由 build.rs 读 `CARGO_FEATURE_DEBUG` 决定是否注入（关时不注入，`debug::BUILD_TIME` 兜底 "unknown"）。
+**实现**：所有 debug env 读取集中在 `automate/src/debug.rs`（feature 关时对应函数直接返回默认值，读取代码不编译进二进制）；proxy 内部开关 `AUTOMATE_PROXY_DEBUG` 在 `proxy/mod.rs` 的 `proxy_debug_enabled()` 自含（不破坏 proxy 复用边界，见 2）。`AUTOMATE_BUILD_TIME` 是编译期 env，由 build.rs 读 `CARGO_FEATURE_DEBUG` 决定是否注入（关时不注入，`debug::BUILD_TIME` 兜底 "unknown"）。
 
 **被隔离的 env 清单与 feature 关时默认行为**：
 
@@ -860,7 +860,7 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 
 **主人决策**：参考 wl_proxy 架构**自写整个 wayland 支持**（不引入 wl-proxy crate / 不 patch wayland-backend），理由：防日后上游供应链攻击 + 尽可能少第三方依赖。约束：xml 读宿主机（`/usr/share/wayland/wayland.xml` + `/usr/share/wayland-protocols/**/*.xml`）、自写生成器、接口升级重新编译即同步、删不再需要的 crate（wayland-client/backend/protocols）、smallvec 换 Vec/VecDeque。
 
-**架构（自写模块，src/proxy/）**：
+**架构（自写模块，automate/src/proxy/）**：
 - `build.rs`：自写 xml 解析器（零第三方），从宿主机 xml 生成接口定义表（OUT_DIR/wayland_interfaces.rs，177 接口）。
 - `interface.rs`：include! 生成表 + 查找（by_name/request_def/event_def/arg_child）。ArgType 带 child（`Object(&str)`/`NewId(&str)`）。
 - `wire.rs`：消息编解码（8 字节头 sender_id(u32)+opcode(u16)+length(u16)；length=含头总长、不含 fd；**fd 不占 wire 字节**经 SCM_RIGHTS 按序传递）+ recv_raw/send_raw（SCM_RIGHTS）+ parse_message/write_message。
@@ -959,7 +959,7 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 - `AppConn::resolution()`（surfaces attached buffer 最大 area，primary_frame 同款选面逻辑）+ `AppConn::app_fd()`（截图文件名/定位用）。
 - `ProxySeat` 加 `Clone`（Inner 全 Arc 共享）+ `screen_size` 字段（AutomateSeat::new 探测写入，capture 命令读取）。
 - `AppInner.conn` 改 `Mutex<Arc<AppConn>>`（自动规则/ capture_select 替换绑定）+ `auto_rule_disabled: AtomicBool` + `proxy` 句柄；`ControlledApp` 注入/capture 成功后置失效标志（click/press_key/type_text/scroll/capture + apply_injection）。
-- `src/control/capture.rs`：排序（select_top_connections）/ 块大小（pooling_block_size）/ average pooling / save_png / save_err / cleanup_captures（纯函数 + 单元测试）。
+- `automate/src/control/capture.rs`：排序（select_top_connections）/ 块大小（pooling_block_size）/ average pooling / save_png / save_err / cleanup_captures（纯函数 + 单元测试）。
 - 屏幕分辨率探测统一（x11 + wayland-only 都探测；失败 fallback：x11 bridge 640x480/96，pooling 跳过判断）。
 
 **附带修复（既有 bug，自写 wire 层重写 4e3e33b 引入）**：

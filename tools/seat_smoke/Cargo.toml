@@ -9,5 +9,5 @@ edition = "2024"
 # 用法：cargo run -p seat_smoke（原 cargo run --bin seat_smoke）。
 
 [dependencies]
-automate = { path = "../.." }
+automate = { path = "../../automate" }
 calloop = "0.13"

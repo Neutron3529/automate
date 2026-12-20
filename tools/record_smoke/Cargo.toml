@@ -9,6 +9,6 @@ edition = "2024"
 # 用法：cargo run -p record_smoke。
 
 [dependencies]
-automate = { path = "../.." }
+automate = { path = "../../automate" }
 # export_json 解析验证用（原根 crate 依赖，随迁）。
 serde_json = "1"

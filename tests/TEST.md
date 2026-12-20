@@ -12,8 +12,8 @@
   test-client/                   # automate-test-client（渲染与输入路由验证客户端）
   bevy-input-client/             # bevy-input-client（按键注入验收客户端，wayland + windows 交叉编译）
 <automate>/                      # automate 仓库（cargo 测试）
+  automate/src/control/mod.rs   # lib 测试（cargo test --lib）
   tools/*_smoke/                 # smoke 测试工具（独立 crate，cargo run -p <名>）
-  src/control/mod.rs             # lib 测试（cargo test --lib）
 ```
 
 > 路径约定：`<test>` = `/me/test`，`<automate>` = `/me/test/automate`。
@@ -199,7 +199,7 @@ python3 <test>/tests/shortterm_test.py <端口>
 
 ## automate 仓库的 lib 测试（cargo test --lib）
 
-**位置**：`src/control/mod.rs` 等模块的 `#[test]`
+**位置**：`automate/src/control/mod.rs` 等模块的 `#[test]`
 
 **运行**：
 ```bash

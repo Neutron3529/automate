@@ -7,4 +7,4 @@ edition = "2024"
 # 验证 MITM 代理机制在 KWin 上是否成立。用法：cargo run -p proxy_smoke。
 
 [dependencies]
-automate = { path = "../.." }
+automate = { path = "../../automate" }

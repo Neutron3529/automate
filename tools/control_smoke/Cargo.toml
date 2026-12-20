@@ -15,5 +15,5 @@ edition = "2024"
 debug = []
 
 [dependencies]
-automate = { path = "../.." }
+automate = { path = "../../automate" }
 calloop = "0.13"
