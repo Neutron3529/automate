@@ -22,7 +22,7 @@ pub const FAKEHOME: &str = match option_env!("AUTOMATE_FAKEHOME") {
 /// 编译时可用 AUTOMATE_REAL_HOME 覆盖，未设置则用默认值。
 pub const REAL_HOME: &str = match option_env!("AUTOMATE_REAL_HOME") {
     Some(v) => v,
-    None => "/home/neutron",
+    None => env!("HOME"),
 };
 
 /// 端口/信息落盘根目录（control 模块的 ports/ + info.json 所在目录）。
