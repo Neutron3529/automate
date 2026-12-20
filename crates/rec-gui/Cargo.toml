@@ -21,14 +21,20 @@ description = "automate 录制图形界面（iced / gpui feature gate 切换）�
 [features]
 default = ["iced"]
 iced = ["dep:iced"]
+# 单一 gpui feature 同时开启 gpui + gpui_platform 两个渲染依赖（cargo add 自动
+# 创建的独立 gpui_platform feature 已合并到这里，保持 --features gpui 一键切换）。
 gpui = ["dep:gpui", "dep:gpui_platform"]
 
 [dependencies]
+gpui = { version = "0.3", optional = true }
+gpui_platform = { version = "0.3", features = ["wayland"], optional = true }
 iced = { version = "0.14", optional = true }
 rec-core = { path = "../rec-core" }
 serde_json = "1"
-# gpui 未发布到 crates.io（index.crates.io 404），用 git 依赖（rev 固定，可复现）。
-# 仓库：zed-industries/gpui（Zed 编辑器渲染框架）。Linux 渲染走 wgpu（沙箱有
-# /dev/dri + NVIDIA Vulkan ICD，可 GPU 渲染）。
-gpui = { git = "https://github.com/zed-industries/gpui", rev = "660c7d30bed56802606cc903ffc5a1474183956b", optional = true }
-gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "660c7d30bed56802606cc903ffc5a1474183956b", optional = true }
+# gpui / gpui_platform 用 crates.io 依赖（主人 2026-12-21 指示：从 git 改成
+# crates.io；gpui 0.3.0 / gpui_platform 0.3.0 已发布，本机 cargo 走 USTC 镜像可解析）。
+# gpui_platform 必须显式开 wayland feature（主人 2026-12-21 裁定：不需要 x11）：
+# gpui_platform 的 default features 只有 ["multithreaded", "image"]，不含 wayland/x11；
+# 且它对 gpui_platform_linux 的依赖是 default-features = false，不开 wayland feature
+# 时 Linux wayland 后端（wayland-client/protocols/xkbcommon 等）根本不编译，程序拿不到
+# 显示服务器连接 -> 窗口不显示。开 features = ["wayland"] 后 wayland 后端生效。
