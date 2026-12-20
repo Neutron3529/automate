@@ -45,7 +45,7 @@ pub enum ReplayError {
 /// 回放目标（抽象注入 + 输入闸门 API，便于单测不依赖真 proxy/宿主）。
 ///
 /// automate 的 AppConn 已实现本 trait（见 automate/src/recording.rs）；
-/// Mock 实现见 src/bin/record_smoke.rs。
+/// Mock 实现见 tools/record_smoke/。
 pub trait ReplayTarget {
     /// 注入指针移动（surface-local 坐标）。
     fn inject_motion(&self, x: f64, y: f64) -> Result<(), ReplayError>;

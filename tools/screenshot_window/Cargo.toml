@@ -1,0 +1,14 @@
+[package]
+name = "screenshot_window"
+version = "0.1.0"
+edition = "2024"
+
+# 独立截图工具（原 src/bin/screenshot_window.rs，主人问题 2 迁到独立 crate）：
+# KWin ScreenShot2 CaptureWindow 截指定窗口（automate 运行时独立截图，不依赖
+# 聚焦窗口）。不依赖 automate lib（D-Bus 常量本地定义，与 control/
+# screenshot_dbus.rs 一致），只依赖 zbus（blocking-api）+ libc（pipe2）。
+# 用法：cargo run -p screenshot_window -- <窗口UUID> <输出路径.ppm>。
+
+[dependencies]
+zbus = { version = "5", default-features = false, features = ["blocking-api"] }
+libc = "0.2"

@@ -36,17 +36,12 @@ debug-object-track = []
 debug = ["debug-object-track"]
 x11 = []
 
-# x11 工具 bin 随 x11 feature 编译（关 feature 时不编译）。x11_proto.rs 是
-# x11_relay.rs 的模块（mod 引用），不单独声明 bin。
-[[bin]]
-name = "x11_relay"
-path = "src/bin/x11_relay.rs"
-required-features = ["x11"]
-
-[[bin]]
-name = "x11_bridge_smoke"
-path = "src/bin/x11_bridge_smoke.rs"
-required-features = ["x11"]
+# bin 工具已迁到 tools/ 下独立 crate（主人问题 2「workspace 与 bin 分开」，
+# 2026-12-21）：x11_relay / x11_bridge_smoke / control_smoke / proxy_seat_smoke /
+# proxy_smoke / record_smoke / screenshot_window / seat_smoke 各自独立 Cargo.toml
+# + 文件夹（tools/<name>/），挂在本 workspace members 下；x11 工具的 x11 feature
+# 门控随迁（见 tools/x11_relay/Cargo.toml、tools/x11_bridge_smoke/Cargo.toml）。
+# 用法从 cargo run --bin <name> 变为 cargo run -p <name>。
 
 # pdeathsig 已内联进 launcher.rs（主人问题 1，2026-12-21）：bwrap spawn 不再经
 # pdeathsig_wrapper 中间进程，fork 子进程内直接 prctl(PR_SET_PDEATHSIG, SIGTERM)
@@ -54,7 +49,11 @@ required-features = ["x11"]
 # SIGKILL）时 bwrap 自动收 SIGTERM 退出的机制不变。
 
 [workspace]
-members = ["tests/test-client", "crates/rec-core", "crates/rec-gui"]
+# workspace 只负责记录成员（主人问题 2）：crates/ 共享库 + tests/test-client +
+# tools/ 工具 crate。automate 主 crate 即本目录（根 package）。
+# tests/bevy-input-client 是独立 workspace（验收工具，主人裁定不并入，自带空
+# [workspace] 表防 cargo 向上误认成员）。
+members = ["crates/*", "tests/test-client", "tools/*"]
 
 [dependencies]
 # calloop：主循环骨架（EventLoop/LoopSignal）。原经 smithay::reexports::calloop，

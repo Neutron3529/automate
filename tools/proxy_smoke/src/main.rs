@@ -21,7 +21,7 @@
 //!
 //! 用法（当前 KWin Wayland 会话）：
 //!   cargo build -p test-client
-//!   cargo run --bin proxy_smoke
+//!   cargo run -p proxy_smoke
 //! 环境变量要求：WAYLAND_DISPLAY=wayland-1、XDG_RUNTIME_DIR=/run/user/1000。
 
 use std::io::Read;
@@ -35,8 +35,9 @@ use automate::proxy::{AppConn, CapturedFrame, KeyCombo, ModMask, ProxySeat, Seat
 
 /// test-client 二进制路径（workspace target 目录）。
 fn test_client_path() -> String {
+    // CARGO_MANIFEST_DIR = tools/proxy_smoke/，往上两级才是 workspace 根（target/ 在根下）。
     format!(
-        "{}/target/debug/automate-test-client",
+        "{}/../../target/debug/automate-test-client",
         env!("CARGO_MANIFEST_DIR")
     )
 }

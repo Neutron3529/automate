@@ -783,7 +783,7 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 
 **Wayland 路现状（天然满足延迟）**：现有 proxy 路已是「程序连入 proxy seat 时才连 upstream KWin」（conn.rs 的 upstream_stream 在 AppConn 建立时创建），ProxySeat::start 只检查 upstream socket 存在不立即连接——延迟启动天然成立，无需改。
 
-**X11 路原型**（`src/bin/x11_relay.rs`，2026-12-11）：
+**X11 路原型**（`tools/x11_relay/`，原 `src/bin/x11_relay.rs`，2026-12-11；主人问题 2「workspace 与 bin 分开」迁到独立 crate）：
 - 监听 abstract X socket（`@/tmp/.X11-unix/X<N>`；Rust std 的 UnixListener::bind 拒绝 interior null byte 不支持 abstract，用 libc 直接 bind + `from_raw_fd` 包装）；
 - 程序经 `DISPLAY=:N` 连入（Xlib 文件 socket 不存在时 fallback abstract socket，实测 KWin Xwayland 用 abstract `@/tmp/.X11-unix/X0` 且沙箱可连）；
 - 握手 MITM：消费程序的 Xconnect 请求（不转发），relay 自己构造带 cookie 的 Xconnect 连上游 Xwayland，把上游 ConnectionSetup 响应转回程序；之后 A<->B 字节透明代理（X11 协议主体纯转发）；
@@ -804,8 +804,8 @@ bridge 不带 `-auth`、不生成 cookie、不新增认证文件；X11 客户端
 - XAUTHORITY（<runtime>/xauth_*）格式**非标准**：常规 Xauthority 解析（family/addr-len/address/display/name-len/name/data-len/data 大端）对不上字段边界（display 字段值异常、条目长度不规则），cookie 值肉眼可从 hex 读出（MIT-MAGIC-COOKIE-1 后 16 字节，重复 4 次）但用它连上游仍被拒；「直接读取 XAUTHORITY 利用相同 Xwayland」路线待格式破解或主人提供 cookie。
 
 **X 协议解析（主人指令 2026-12-11：解析系统到程序方向为主，程序到系统方向只需要截图）**：
-- `src/bin/x11_proto.rs`：X core 协议头解析器——请求头（opcode+data+length units）/ 响应头（type=0+sequence+length units）/ 事件（总长 32）/ 错误（总长 32）/ GetImage 请求 opcode 73（x11rb-protocol xproto::GET_IMAGE_REQUEST）/ GetImage 响应像素段（头 16 bytes 后）；6 个单元测试全过。
-- relay 代理循环集成（`src/bin/x11_relay.rs`）：程序→上游方向按请求头 length 算整块转发 + 识别 GetImage（opcode 73）记录 capture（width/height 从请求解析）；上游→程序方向按 type（0=Reply/1=Event/2=Error）算整块转发 + capture armed 时收集 GetImage 响应像素存 PPM（depth 32 RGBA→RGB；非 32 存 raw + 警告）。
+- `tools/x11_relay/src/x11_proto.rs`：X core 协议头解析器——请求头（opcode+data+length units）/ 响应头（type=0+sequence+length units）/ 事件（总长 32）/ 错误（总长 32）/ GetImage 请求 opcode 73（x11rb-protocol xproto::GET_IMAGE_REQUEST）/ GetImage 响应像素段（头 16 bytes 后）；6 个单元测试全过。
+- relay 代理循环集成（`tools/x11_relay/src/main.rs`）：程序→上游方向按请求头 length 算整块转发 + 识别 GetImage（opcode 73）记录 capture（width/height 从请求解析）；上游→程序方向按 type（0=Reply/1=Event/2=Error）算整块转发 + capture armed 时收集 GetImage 响应像素存 PPM（depth 32 RGBA→RGB；非 32 存 raw + 警告）。
 - 验证限制：认证阻塞（上游拒绝 relay 授权字段）导致 capture 端到端验证未做成；解析器单元测试全过，集成代码编译过。认证解决后可直接验证截图。
 
 **认证格式研究结论（2026-12-11 续，源码 + 五轮实验穷举）**：

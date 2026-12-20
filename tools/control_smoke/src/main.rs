@@ -34,7 +34,7 @@
 //!
 //! 用法（当前 KWin Wayland 会话）：
 //!   cargo build
-//!   cargo run --bin control_smoke
+//!   cargo run -p control_smoke
 //! 环境变量要求：WAYLAND_DISPLAY=wayland-1、XDG_RUNTIME_DIR=/run/user/1000。
 
 use std::{
@@ -54,13 +54,15 @@ use automate::{
 use calloop::EventLoop;
 
 /// 端口落盘目录环境变量名（仅 --features debug 构建读取，见 tmp_port_dir）。
+#[cfg(feature = "debug")]
 const PORT_DIR_ENV: &str = "AUTOMATE_PORT_DIR";
 
 /// 端口目录下信息文件名（含构建时间戳等运行信息，read 方发现端口用）。
 const INFO_FILE_NAME: &str = "info.json";
 
 fn test_client_path() -> String {
-    format!("{}/target/debug/automate-test-client", env!("CARGO_MANIFEST_DIR"))
+    // CARGO_MANIFEST_DIR = tools/control_smoke/，往上两级才是 workspace 根（target/ 在根下）。
+    format!("{}/../../target/debug/automate-test-client", env!("CARGO_MANIFEST_DIR"))
 }
 
 /// 临时端口落盘目录（避免污染 /me/fakehome/automate，验证后清理）。

@@ -1,0 +1,11 @@
+[package]
+name = "proxy_seat_smoke"
+version = "0.1.0"
+edition = "2024"
+
+# 验证工具（原 src/bin/proxy_seat_smoke.rs，主人问题 2 迁到独立 crate）：起
+# ProxySeat（proxy socket）保持运行，等外部真实 Wayland 程序连入（区分「proxy
+# 转发问题」vs「bwrap 嵌套环境问题」）。用法：cargo run -p proxy_seat_smoke。
+
+[dependencies]
+automate = { path = "../.." }

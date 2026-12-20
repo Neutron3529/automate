@@ -1,0 +1,19 @@
+[package]
+name = "control_smoke"
+version = "0.1.0"
+edition = "2024"
+
+# Phase 5 验证工具（原 src/bin/control_smoke.rs，主人问题 2「workspace 与 bin
+# 分开」迁到独立 crate）：控制平面重连验证（TCP + clicker DSL + 注入后端 +
+# rec 指令）。依赖 automate lib（path）+ calloop（EventLoop 主循环）。
+# 用法：cargo run -p control_smoke（原 cargo run --bin control_smoke）。
+
+[features]
+# debug feature 随迁（原根 crate feature，DESIGN.md 8.9）：临时端口目录 +
+# 清理逻辑等调试辅助代码，默认关；cargo run -p control_smoke --features debug
+# 时开启（验证场景用临时目录，不污染 /me/fakehome/automate）。
+debug = []
+
+[dependencies]
+automate = { path = "../.." }
+calloop = "0.13"

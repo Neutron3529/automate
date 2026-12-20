@@ -31,7 +31,7 @@
 //!
 //! 用法（当前 KWin Wayland 会话）：
 //!   cargo build
-//!   cargo run --bin seat_smoke
+//!   cargo run -p seat_smoke
 //! 环境变量要求：WAYLAND_DISPLAY=wayland-1、XDG_RUNTIME_DIR=/run/user/1000。
 //! 依赖：automate-test-client（Wayland app）、xmessage（X11 app）。
 
@@ -51,7 +51,8 @@ use calloop::EventLoop;
 
 /// test-client 二进制路径（workspace target 目录）。
 fn test_client_path() -> String {
-    format!("{}/target/debug/automate-test-client", env!("CARGO_MANIFEST_DIR"))
+    // CARGO_MANIFEST_DIR = tools/seat_smoke/，往上两级才是 workspace 根（target/ 在根下）。
+    format!("{}/../../target/debug/automate-test-client", env!("CARGO_MANIFEST_DIR"))
 }
 
 /// X11 测试 app：xmessage（-default okay 时 Return 激活默认按钮退出，x11_bridge_smoke 同款）。

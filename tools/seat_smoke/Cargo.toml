@@ -1,0 +1,13 @@
+[package]
+name = "seat_smoke"
+version = "0.1.0"
+edition = "2024"
+
+# Phase 5 验证工具（原 src/bin/seat_smoke.rs，主人问题 2 迁到独立 crate）：
+# seat.launch 集成层编排 + bwrap 沙箱 + transport 观测 + 注入 + capture 验证。
+# 依赖 automate lib（path）+ calloop（EventLoop 主循环）。
+# 用法：cargo run -p seat_smoke（原 cargo run --bin seat_smoke）。
+
+[dependencies]
+automate = { path = "../.." }
+calloop = "0.13"

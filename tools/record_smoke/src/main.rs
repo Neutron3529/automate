@@ -18,7 +18,7 @@
 //! 不依赖真 proxy（Mock 注入），纯逻辑验证；真机验证见 proxy_smoke 风格的
 //! 可选步骤（需要真实 KWin 输入触发 tap，注入路径不触发 tap）。
 //!
-//! 用法：cargo run --bin record_smoke
+//! 用法：cargo run -p record_smoke
 
 use std::path::PathBuf;
 use std::sync::Mutex;

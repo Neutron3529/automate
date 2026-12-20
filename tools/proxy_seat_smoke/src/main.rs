@@ -12,7 +12,7 @@
 //! 绕过 automate launcher 的 bwrap 嵌套，让真实 Wayland 程序（es2gears_wayland 等）
 //! 直连 proxy seat socket，区分「proxy 转发问题」vs「bwrap 嵌套环境问题」。
 //!
-//! 用法：XDG_RUNTIME_DIR=<可写目录> cargo run --bin proxy_seat_smoke
+//! 用法：XDG_RUNTIME_DIR=<可写目录> cargo run -p proxy_seat_smoke
 //!   然后另开 shell：WAYLAND_DISPLAY=<socket 名> XDG_RUNTIME_DIR=<同目录> es2gears_wayland
 
 use std::time::Duration;

@@ -26,7 +26,7 @@
 //! - relay 消费 A 的 Xconnect + 发 B 的 Xconnect + 转 B 的 ConnectionSetup 给 A，
 //!   之后程序在 A 上的请求字节直接写 B、B 的响应字节直接写 A（透明）。
 //!
-//! 用法：cargo run --bin x11_relay -- [listen_display] [upstream_display]
+//! 用法：cargo run -p x11_relay --features x11 -- [listen_display] [upstream_display]
 //!   缺省 listen=91 upstream=0（KWin Xwayland）。
 //! 验证：DISPLAY=:91 xmessage 'hello' -> 窗口应出现在 KWin 桌面（KWin 当 WM）。
 //!
@@ -39,8 +39,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-// x11_proto 是模块（src/x11_proto.rs，移出 src/bin/ 避免 Cargo 自动发现当 bin）。
-#[path = "../x11_proto.rs"]
+// x11_proto 是模块（同目录 x11_proto.rs，随 x11_relay 一起迁到 tools/x11_relay/）。
 mod x11_proto;
 use x11_proto::{event_len, get_image_reply_payload, parse_reply, parse_request, GET_IMAGE_REQUEST};
 

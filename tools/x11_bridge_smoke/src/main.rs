@@ -21,7 +21,7 @@
 //!
 //! 用法（当前 KWin Wayland 会话）：
 //!   cargo build
-//!   cargo run --bin x11_bridge_smoke
+//!   cargo run -p x11_bridge_smoke --features x11
 //! 环境变量要求：WAYLAND_DISPLAY=wayland-1、XDG_RUNTIME_DIR=/run/user/1000。
 //! 依赖：xmessage（X11 app）、automate-test-client（Wayland app）。
 
@@ -39,8 +39,9 @@ use automate::proxy::{KeyCombo, ModMask, ProxySeat, SeatConfig, X11Bridge};
 
 /// X11 测试 app：xmessage（软件渲染，无 GPU 依赖；Return 激活默认按钮退出）。
 const XMESSAGE: &str = "/usr/bin/xmessage";
-/// Wayland 测试 app：test-client 二进制（workspace target 目录）。
-const TEST_CLIENT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/debug/automate-test-client");
+/// Wayland 测试 app：test-client 二进制（workspace target 目录；CARGO_MANIFEST_DIR
+/// = tools/x11_bridge_smoke/，往上两级才是 workspace 根）。
+const TEST_CLIENT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/debug/automate-test-client");
 /// upstream probe 失败时的 fallback 几何（640x480 @ 96dpi，Xwayland 缺省）。
 const FALLBACK_GEOMETRY: ((u32, u32), u32) = ((640, 480), 96);
 

@@ -1,0 +1,10 @@
+[package]
+name = "proxy_smoke"
+version = "0.1.0"
+edition = "2024"
+
+# Phase 2 止损验证工具（原 src/bin/proxy_smoke.rs，主人问题 2 迁到独立 crate）：
+# 验证 MITM 代理机制在 KWin 上是否成立。用法：cargo run -p proxy_smoke。
+
+[dependencies]
+automate = { path = "../.." }

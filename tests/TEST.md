@@ -12,7 +12,7 @@
   test-client/                   # automate-test-client（渲染与输入路由验证客户端）
   bevy-input-client/             # bevy-input-client（按键注入验收客户端，wayland + windows 交叉编译）
 <automate>/                      # automate 仓库（cargo 测试）
-  src/bin/*_smoke.rs             # smoke 测试（cargo bin）
+  tools/*_smoke/                 # smoke 测试工具（独立 crate，cargo run -p <名>）
   src/control/mod.rs             # lib 测试（cargo test --lib）
 ```
 
@@ -178,11 +178,11 @@ python3 <test>/tests/shortterm_test.py <端口>
 
 **前置**：先启动 automate + bevy client（wayland），从日志 grep 端口。
 
-## automate 仓库的 smoke 测试（cargo bin）
+## automate 仓库的 smoke 测试（独立 crate）
 
-**位置**：`<automate>/src/bin/*_smoke.rs`
+**位置**：`<automate>/tools/<smoke名>/`（主人问题 2「workspace 与 bin 分开」：每个 smoke 是独立 crate，独立 Cargo.toml + 文件夹）
 
-**运行**：`cargo run --bin <smoke名>`（需要 wayland 环境 + automate 依赖）
+**运行**：`cargo run -p <smoke名>`（需要 wayland 环境 + automate 依赖；原 `cargo run --bin <smoke名>`）
 
 | smoke | 用途 |
 |---|---|

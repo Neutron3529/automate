@@ -1,0 +1,23 @@
+[package]
+name = "x11_relay"
+version = "0.1.0"
+edition = "2024"
+
+# X11 协议转发原型（原 src/bin/x11_relay.rs + src/x11_proto.rs，主人问题 2
+# 「workspace 与 bin 分开」迁到独立 crate；x11_proto.rs 随迁作为本 crate 模块）。
+# 主人架构想法验证（2026-12-11）：automate 不启动 Xwayland、只转发 X11 协议到
+# 外部 Xwayland。随 x11 feature 编译（关 feature 时不编译，与原根 crate
+# [[bin]] required-features 语义一致；主人裁定 x11 默认关，远期目标）。
+# 用法：cargo run -p x11_relay --features x11 -- [listen_display] [upstream_display]。
+
+[features]
+x11 = []
+
+[[bin]]
+name = "x11_relay"
+path = "src/main.rs"
+required-features = ["x11"]
+
+[dependencies]
+automate = { path = "../.." }
+libc = "0.2"

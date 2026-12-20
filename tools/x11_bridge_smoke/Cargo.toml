@@ -1,0 +1,20 @@
+[package]
+name = "x11_bridge_smoke"
+version = "0.1.0"
+edition = "2024"
+
+# x11 验证工具（原 src/bin/x11_bridge_smoke.rs，主人问题 2 迁到独立 crate）：
+# X11 路 bridge 验证。随 x11 feature 编译（关 feature 时不编译，与原根 crate
+# [[bin]] required-features 语义一致；主人裁定 2026-12-11 x11 默认关，远期
+# 目标）。用法：cargo run -p x11_bridge_smoke --features x11。
+
+[features]
+x11 = []
+
+[[bin]]
+name = "x11_bridge_smoke"
+path = "src/main.rs"
+required-features = ["x11"]
+
+[dependencies]
+automate = { path = "../.." }

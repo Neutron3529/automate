@@ -18,7 +18,7 @@
 //! smithay 嵌套 compositor 模块（state/winit/handlers/grabs/input/record）已移除
 //! （smithay 分支保留作回退保险）；旧 record.rs（M/B-K 格式）由 recording.rs 接管。
 //!
-//! 验证 bin（`src/bin/proxy_smoke.rs` 等）用本 lib 独立验证各机制。
+//! 验证工具（`tools/proxy_smoke/` 等独立 crate，主人问题 2 迁出 src/bin/）用本 lib 独立验证各机制。
 
 pub mod consts;
 // debug env 统一访问入口（feature gate 隔离，见 DESIGN.md 8.9；默认关时对应
