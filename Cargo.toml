@@ -48,12 +48,10 @@ name = "x11_bridge_smoke"
 path = "src/bin/x11_bridge_smoke.rs"
 required-features = ["x11"]
 
-# pdeathsig_wrapper：设置 prctl PR_SET_PDEATHSIG 然后 exec 目标程序（bwrap）。
-# 主人裁定 2026-12-14：automate 死亡（含 SIGKILL）时 bwrap 自动收 SIGTERM 退出，
-# 解决 SIGKILL 无法转发导致的子进程残留。默认编译（launcher spawn 它）。
-[[bin]]
-name = "pdeathsig_wrapper"
-path = "src/bin/pdeathsig_wrapper.rs"
+# pdeathsig 已内联进 launcher.rs（主人问题 1，2026-12-21）：bwrap spawn 不再经
+# pdeathsig_wrapper 中间进程，fork 子进程内直接 prctl(PR_SET_PDEATHSIG, SIGTERM)
+# 后 execvp bwrap（见 src/launcher.rs fork_spawn_bwrap）。automate 死亡（含
+# SIGKILL）时 bwrap 自动收 SIGTERM 退出的机制不变。
 
 [workspace]
 members = ["tests/test-client", "crates/rec-core", "crates/rec-gui"]
