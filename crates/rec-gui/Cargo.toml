@@ -2,13 +2,35 @@
 name = "rec-gui"
 version = "0.1.0"
 edition = "2024"
-description = "automate 录制图形界面（iced）：连接控制平面 / 录制命令 / 编辑录制结果 / 重放"
+description = "automate 录制图形界面（iced / gpui feature gate 切换）：连接控制平面 / 录制命令 / 编辑录制结果 / 重放"
 
 # 主人裁定（2026-12-11）：图形界面开新 crate（负责连接端口/发送各种录制命令/
 # 编辑录制结果/重放录制结果），日后可能尝试多种图形界面——本 crate 只依赖
-# rec-core（录制/回放/编辑逻辑）+ iced，与 automate 解耦（走 TCP 控制平面协议）。
+# rec-core（录制/回放/编辑逻辑）+ 渲染框架，与 automate 解耦（走 TCP 控制平面协议）。
+#
+# 渲染后端 feature gate（主人 2026-12-21 要求「尝试给 rec-gui 做一个 gpui 渲染的
+# 版本（使用 feature gate 切换）」）：
+# - 默认（不开 feature）：iced 渲染（src/main.rs + iced 版视图）；
+# - 开启 gpui feature：GPUI 渲染版本（src/gpui_ui.rs），功能对齐 iced 版。
+# 切换方式：cargo run -p rec-gui（iced） / cargo run -p rec-gui --features gpui（GPUI）。
+
+[features]
+default = []
+gpui = ["dep:gpui", "dep:gpui_platform"]
+
+# feature gate 切换渲染后端：gpui feature 开启时 iced_app.rs 不编译（iced 依赖
+# 暂未被引用），cargo 的 unused_dependencies 检查会报 warning——依赖实际都被
+# 使用（iced 版用 iced、gpui 版用 gpui），全局 allow 该 cargo lint（依赖管理
+# 由人工保证）。
+[lints.cargo]
+unused_dependencies = "allow"
 
 [dependencies]
 iced = "0.14"
 rec-core = { path = "../rec-core" }
 serde_json = "1"
+# gpui 未发布到 crates.io（index.crates.io 404），用 git 依赖（rev 固定，可复现）。
+# 仓库：zed-industries/gpui（Zed 编辑器渲染框架）。Linux 渲染走 wgpu（沙箱有
+# /dev/dri + NVIDIA Vulkan ICD，可 GPU 渲染）。
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "660c7d30bed56802606cc903ffc5a1474183956b", optional = true }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "660c7d30bed56802606cc903ffc5a1474183956b", optional = true }

@@ -8,6 +8,12 @@
 
 //! rec-gui 常量集中处（独立 consts.rs，与 automate 的 src/consts.rs 对应）。
 //!
+//! 协议常量与 automate/src/control/mod.rs 当前状态对齐（2026-12-21 修复）：
+//! banner 2 行（ready + commands）、动作命令多行响应（ok + 执行结果）、
+//! rec 命令语义（stop [path] / replay 异步提交 / export 单行 JSON）、
+//! clicker DSL 命令集（stop / focus / windows / capture / play / run /
+//! run_command 等，自定义命令框兜底）。
+//!
 //! rec-gui 是独立 crate（依赖 rec-core + iced，不依赖 automate 主 crate），无法读
 //! automate 的 src/consts.rs。环境特定路径（DEFAULT_PORT_DIR / DEFAULT_REC_PATH）
 //! 与 automate 的 consts 跨 crate 重复，改默认值需人工同步（主人裁定 2026-12-16：
@@ -33,6 +39,12 @@ pub const PORTS_DIR_NAME: &str = "ports";
 /// 控制平面读/写超时（读 banner/响应 + 写命令共用；避免 GUI 卡死在不可达端口）。
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// 响应批次内行间等待窗口（send_cmd 读完整多行响应用）：server 端批次响应
+/// 一次性 write_all（control/mod.rs handle_client 注释），读满该窗口无新行
+/// 即视为批次结束。长命令（sleep 等）批次后续行延迟到达，只能拿到首行——
+/// TCP 行协议固有约束，见 control.rs 模块头注释。
+pub const RESPONSE_GAP: Duration = Duration::from_millis(200);
+
 /// banner 行数（协议规定：ready + commands 共 2 行，见 control.rs 模块头注释）。
 pub const BANNER_LINE_COUNT: usize = 2;
 
@@ -51,30 +63,45 @@ pub const REC_ARM: &str = "rec arm";
 pub const REC_MARK_START: &str = "rec mark start";
 /// rec mark end：打终点标记。
 pub const REC_MARK_END: &str = "rec mark end";
-/// rec stop：结束录制。
+/// rec stop [path]：结束录制 + 异步落盘 JSON（path 缺省 = server 默认录制路径；
+/// GUI 用录制文件路径输入框的值作为 path，空 = 不带 path 走 server 默认）。
 pub const REC_STOP: &str = "rec stop";
-/// rec export：导出录制。
+/// rec export：结构化导出（单行紧凑 JSON；响应 = `rec export: {...}`，
+/// GUI 解析 JSON 加载进编辑器，可直接编辑/保存）。
 pub const REC_EXPORT: &str = "rec export";
-/// rec replay：重放录制（带 path [speed]）。
+/// rec replay <path> [speed]：异步回放（server 解析录制 -> 转 BatchPlan ->
+/// 提交指令处理子线程，非阻塞立即响应；speed >1 加速；stop 可取消）。
 pub const REC_REPLAY: &str = "rec replay";
 
+// ------------------------------------------------------------------ 控制命令（clicker DSL，非 rec）
+
+// 控制平面 clicker DSL 命令（与 automate/src/control/mod.rs run_line 命令集一致；
+// GUI 固定按钮直接发送；run <path> / run_command <dsl> 与完整 DSL 由自定义
+// 命令框兜底，不单独建常量）。
+
+/// stop：全局停止（clicker 循环 + 批量回放；注意与 rec stop 不同——rec stop 只停录制）。
+pub const CMD_STOP: &str = "stop";
+/// focus on：激活窗口（surface 缺省 = proxy 选当前最佳）。
+pub const CMD_FOCUS_ON: &str = "focus on";
+/// focus off：失活窗口（surface 缺省 = 当前聚焦）。
+pub const CMD_FOCUS_OFF: &str = "focus off";
+/// focus show：查询过滤策略 + 聚焦状态。
+pub const CMD_FOCUS_SHOW: &str = "focus show";
+/// windows：窗口查询（kwin feature，响应多行 uuid 列表）。
+pub const CMD_WINDOWS: &str = "windows";
+/// capture：截图（kwin ScreenShot2 / app 帧捕获，保存 PNG；path 缺省 server 默认）。
+pub const CMD_CAPTURE: &str = "capture";
+/// play：批量指令回放（play <json>；GUI 把编辑器录制转 BatchPlan JSON 发送）。
+pub const CMD_PLAY: &str = "play";
 // ------------------------------------------------------------------ UI 布局
 
-// UI 布局参数（字号）。
-/// 标题字号。
-pub const TITLE_FONT_SIZE: u32 = 18;
-/// 事件列表字号。
-pub const EVENT_FONT_SIZE: u32 = 13;
-/// 日志字号。
-pub const LOG_FONT_SIZE: u32 = 12;
-
-// UI 布局参数（固定高度）。
+// UI 布局参数（固定高度；两个渲染后端共用——GPUI 版事件列表/日志区高度同值）。
 /// 事件列表区高度。
 pub const EVENT_LIST_HEIGHT: f32 = 220.0;
 /// 日志区高度。
 pub const LOG_VIEW_HEIGHT: f32 = 160.0;
 
-// UI 布局参数（输入框宽度）。
+// UI 布局参数（输入框宽度；两个渲染后端共用）。
 /// host 输入框宽度。
 pub const HOST_INPUT_WIDTH: u32 = 120;
 /// port 输入框宽度。
@@ -92,14 +119,7 @@ pub const NEW_KEY_INPUT_WIDTH: u32 = 70;
 /// 参数输入框宽度（loop count / gap factor / pacing 共用）。
 pub const PARAM_INPUT_WIDTH: u32 = 60;
 
-// UI 布局参数（间距/内边距）。
-/// 行内元素间距（连接/命令/自定义/编辑/参数区共用）。
-pub const ROW_SPACING: u32 = 8;
-/// 事件列表行间距。
-pub const EVENT_LIST_SPACING: u32 = 2;
-/// 日志行间距。
-pub const LOG_SPACING: u32 = 1;
-/// 主列间距。
-pub const COL_SPACING: u32 = 10;
-/// 外边距。
-pub const PADDING: u16 = 12;
+// 注：字号（TITLE_FONT_SIZE / EVENT_FONT_SIZE / LOG_FONT_SIZE）与间距
+// （ROW_SPACING / EVENT_LIST_SPACING / LOG_SPACING / COL_SPACING / PADDING）
+// 是 iced 版专用布局参数（GPUI 版用语义化间距 gap_/p_ 与 text_sm/text_xl），
+// 定义在 iced_app.rs 顶部（feature gate 下避免 dead_code warning）。
