@@ -1172,6 +1172,21 @@ fn edit_tab(app: &App) -> Element<'_, Message> {
             ),
         ]
         .spacing(ROW_SPACING),
+        section_title("调试播放"),
+        section_hint("播放 = 把编辑器当前录制转 BatchPlan 发送回放（loop/pacing 用参数区输入框值，无需保存文件）；停止 = 全局停止（取消回放 / 指令执行）；高效调试编辑结果"),
+        row![
+            tip_button(
+                "播放",
+                "把编辑器当前录制转 BatchPlan JSON 发送回放（loop/pacing 用参数区输入框值；无需保存文件，直接调试编辑结果）",
+                Message::SendPlay
+            ),
+            tip_button(
+                "停止",
+                "全局停止：停止所有正在执行的 clicker 指令 / 批量回放（取消当前调试播放）",
+                Message::SendControl(CMD_STOP)
+            ),
+        ]
+        .spacing(ROW_SPACING),
     ]
     .spacing(ROW_SPACING)
     .into()

@@ -1197,6 +1197,7 @@ impl RecGuiApp {
             .child(self.render_edit_path_section(cx))
             .child(self.render_event_section(cx))
             .child(self.render_params_section(cx))
+            .child(self.render_debug_section(cx))
             .into_any_element()
     }
 
@@ -1300,6 +1301,29 @@ impl RecGuiApp {
                     .child(div().child("pacing"))
                     .child(self.field_view(TextField::Pacing, Some(PARAM_INPUT_WIDTH as f32), "pacing", cx))
                     .child(self.button_view("btn-apply", "应用参数", Some("把 loop / gap / pacing 输入框值应用到录制（loop/gap 需选中事件）"), |this, _, _, _| this.apply_params(), cx))
+                    .into_any_element(),
+            )
+            .into_any_element()
+    }
+
+    /// 调试播放区（需求 3.6）：播放 = 把编辑器当前录制转 BatchPlan 发送回放
+    /// （无需保存文件，直接调试编辑结果）；停止 = 全局停止（取消回放/指令执行）。
+    fn render_debug_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Self::section_title("调试播放"))
+            .child(Self::section_hint("播放 = 把编辑器当前录制转 BatchPlan 发送回放（loop/pacing 用参数区输入框值，无需保存文件）；停止 = 全局停止（取消回放 / 指令执行）；高效调试编辑结果"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(self.button_view("btn-debug-play", "播放", Some("把编辑器当前录制转 BatchPlan JSON 发送回放（loop/pacing 用参数区输入框值；无需保存文件，直接调试编辑结果）"), |this, _, _, cx| this.send_play(cx), cx))
+                    .child(self.button_view("btn-debug-stop", "停止", Some("全局停止：停止所有正在执行的 clicker 指令 / 批量回放（取消当前调试播放）"), |this, _, _, cx| this.send(CMD_STOP, cx), cx))
                     .into_any_element(),
             )
             .into_any_element()
