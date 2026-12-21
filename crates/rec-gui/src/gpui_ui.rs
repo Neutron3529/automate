@@ -11,18 +11,33 @@
 //! 主人要求（2026-12-21）：「尝试给 rec-gui 做一个 gpui 渲染的版本（使用
 //! feature gate 切换）」。功能对齐 iced 版（src/iced_app.rs）：
 //! - 连接控制平面（host/port/端口目录输入 + 发现端口 + 测试连接）；
-//! - 录制命令（rec arm / mark start / mark end / stop [path] / export）；
-//! - 控制命令（stop / focus on / focus off / focus show / windows / capture /
-//!   play 录制；run / run_command / 完整 DSL 由自定义命令框兜底）；
+//! - 录制命令（rec arm / mark start / mark end / rec stop [path] / export）；
+//! - 控制命令（clicker DSL：全局 stop / focus on / focus off / focus show /
+//!   windows / capture / play 录制；run / run_command / 完整 DSL 由自定义命令框兜底）；
 //! - 编辑录制结果（加载 JSON -> 事件列表 -> 删除/interp/移动/插入/Loop/
 //!   ScaleGap/pacing/按 Mark 裁剪 -> 保存；rec export 响应 JSON 自动解析加载）；
 //! - 重放录制结果（rec replay <path> [speed]，异步提交语义）。
 //!
+//! 重排版（主人需求 2026-12-21）：
+//! - 区域命名分组：每个功能区域 = 分组标题（命名）+ 说明文字 + 控件行；
+//!   两个 stop 分属「录制（rec）」与「控制（clicker）」区域，各自命名消歧；
+//! - 标签页：「录制 / 控制」与「编辑」两个 tab（rec 编辑功能独立，不与录制/
+//!   发送简单命令混排）；日志区常驻底部（两 tab 共享反馈）；
+//! - 按钮悬停提示：GPUI 原生 tooltip（StatefulInteractiveElement::tooltip，
+//!   内容用 TipView 实体承载文本）；
+//! - 路径输入框自适应：端口目录 / 任意命令 / 录制路径用 flex_1 随窗口缩放，
+//!   短字段（host/port/speed/loop/gap/pacing/key）固定宽；
+//! - 鼠标位置显示：mouse_shm 读端 seqlock 读，50ms 轮询、值变化才 notify
+//!   重绘（按需刷新）；
+//! - clear 按钮：启动时与点击灰色按钮时检测 automate 异常退出残留
+//!   （cleanup::detect：ports/<port> + /dev/shm），有残留置红，点红清理。
+//!
 //! 渲染后端：GPUI（Zed 编辑器渲染框架，Linux 走 wayland/x11 + wgpu GPU 渲染）。
-//! 依赖：gpui + gpui_platform（git 依赖，未发布 crates.io；rev 固定可复现）。
 //!
 //! 与 iced 版共享：control.rs（TCP 客户端）、editor.rs（录制 IO）、consts.rs
-//! （常量）——协议层修复对两个渲染后端同时生效。
+//! （常量）、cleanup.rs（残留检测清理）、mouse_shm.rs（鼠标坐标 shm 读端）。
+
+use std::time::Duration;
 
 use gpui::{
     App, Bounds, ClickEvent, Context, Entity, FocusHandle, Render, TitlebarOptions, Window,
@@ -34,7 +49,22 @@ use rec_core::{KeyCombo, ModMask, RecordEvent, Recording};
 
 use crate::consts::*;
 use crate::control;
+use crate::cleanup::{self, ResidueItem};
 use crate::editor;
+use crate::mouse_shm::{self, MouseShmReader};
+
+// ------------------------------------------------------------------ GPUI 版专用布局常量
+
+// 区域标题/说明颜色与标签页背景色（GPUI 深色主题手动设色；iced 版用内置
+// 按钮风格 + 默认 text 样式，不用这些常量，故定义在本文件而非 consts.rs）。
+
+/// 区域分组标题 / 说明文字颜色（深色主题；标题稍亮、说明灰暗）。
+const SECTION_TITLE_COLOR: u32 = 0xe8e8e8;
+const SECTION_HINT_COLOR: u32 = 0x9a9a9a;
+
+/// 标签页选中 / 未选中背景色。
+const TAB_ACTIVE_BG: u32 = 0x3e7bfa;
+const TAB_INACTIVE_BG: u32 = 0x2d2d2d;
 
 /// GPUI 版 rec-gui 入口（main() 在 `--features gpui` 时调用）。
 pub fn run() {
@@ -54,6 +84,39 @@ pub fn run() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+// ------------------------------------------------------------------ 标签页
+
+/// 标签页（主人需求 2026-12-21：rec 编辑功能独立标签页，不与录制/发送简单
+/// 命令功能放在一起）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    /// 录制 / 控制：连接 + 录制命令 + 控制命令 + 自定义命令 + 鼠标位置 + clear。
+    Rec,
+    /// 编辑：录制文件路径 + 事件列表 + 编辑操作 + 参数。
+    Edit,
+}
+
+// ------------------------------------------------------------------ tooltip 承载视图
+
+/// 按钮 tips 的承载视图（GPUI tooltip 闭包返回 AnyView，需要一个 Render 实体
+/// 承载提示文本；深色底 + 小字号，与输入框风格一致）。
+struct TipView {
+    text: String,
+}
+
+impl Render for TipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(rgb(0x2d2d2d))
+            .text_color(rgb(0xd4d4d4))
+            .text_sm()
+            .child(self.text.clone())
+    }
 }
 
 // ------------------------------------------------------------------ 文本输入框标识
@@ -101,6 +164,8 @@ struct RecGuiApp {
     port_dir: String,
     log: Vec<String>,
     connected: bool,
+    // 标签页
+    active_tab: Tab,
     // 录制编辑
     rec_path: String,
     recording: Option<Recording>,
@@ -112,6 +177,11 @@ struct RecGuiApp {
     gap_factor: String,
     pacing: String,
     new_key: String,
+    // 鼠标位置（shm 读端，按需刷新：值变化才 notify）
+    mouse_reader: Option<MouseShmReader>,
+    mouse_pos: Option<(f64, f64)>,
+    // automate 异常退出残留（clear 按钮：空 = 灰色，非空 = 红色）
+    residue: Vec<ResidueItem>,
     // 输入框焦点句柄（渲染时 track_focus + on_click 聚焦；键盘事件按 TextField 分发）
     host_focus: FocusHandle,
     port_focus: FocusHandle,
@@ -130,15 +200,31 @@ impl RecGuiApp {
         let port_dir = DEFAULT_PORT_DIR.to_string();
         // 启动即发现端口（ports/ 文件夹有存活端口文件则填入）。
         let port = control::discover_port(&port_dir).unwrap_or_default();
-        Self {
+        // 启动残留检测（主人需求：程序启动时进行一次 automate 不正常退出检测，
+        // 有残留 clear 按钮置红）。
+        let residue = cleanup::detect(&port_dir);
+        // 鼠标 shm 读端：尝试打开（automate 未启动 / shm 不可用则 None，
+        // 状态行显示「未连接」；轮询循环里 pid 变化 / 出现后自动重开）。
+        let mouse_reader = MouseShmReader::open_for_port_dir(&port_dir).ok();
+        let mut log = vec![
+            "rec-gui（GPUI 版）启动：连接控制平面 -> 录制命令 -> 编辑 -> 重放".to_string(),
+            "rec stop 用录制路径输入框作为保存路径（异步落盘）；rec replay 异步提交（stop 可取消）；play 录制转 BatchPlan JSON 发送".to_string(),
+        ];
+        if residue.is_empty() {
+            log.push("残留检测：无 automate 异常退出残留（clear 按钮灰色）".to_string());
+        } else {
+            log.push(format!(
+                "残留检测：发现 {} 项 automate 异常退出残留（clear 按钮置红，点击清理）",
+                residue.len()
+            ));
+        }
+        let mut this = Self {
             host: DEFAULT_HOST.to_string(),
             port,
             port_dir,
-            log: vec![
-                "rec-gui（GPUI 版）启动：连接控制平面 -> 录制命令 -> 编辑 -> 重放".to_string(),
-                "rec stop 用录制路径输入框作为保存路径（异步落盘）；rec replay 异步提交（stop 可取消）；play 录制转 BatchPlan JSON 发送".to_string(),
-            ],
+            log,
             connected: false,
+            active_tab: Tab::Rec,
             rec_path: DEFAULT_REC_PATH.to_string(),
             recording: None,
             selected: None,
@@ -148,6 +234,9 @@ impl RecGuiApp {
             gap_factor: "1".to_string(),
             pacing: "1".to_string(),
             new_key: "a".to_string(),
+            mouse_reader,
+            mouse_pos: None,
+            residue,
             host_focus: cx.focus_handle(),
             port_focus: cx.focus_handle(),
             port_dir_focus: cx.focus_handle(),
@@ -158,7 +247,10 @@ impl RecGuiApp {
             gap_factor_focus: cx.focus_handle(),
             pacing_focus: cx.focus_handle(),
             new_key_focus: cx.focus_handle(),
-        }
+        };
+        // 启动鼠标位置轮询循环（按需刷新：值变化才 notify 重绘）。
+        this.spawn_mouse_poll(cx);
+        this
     }
 
     fn log(&mut self, line: impl Into<String>) {
@@ -398,6 +490,96 @@ impl RecGuiApp {
         .detach();
     }
 
+    // ------------------------------------------------------------------ 鼠标位置（按需刷新）
+
+    /// 启动鼠标位置轮询循环：每 MOUSE_POLL_MS 读一次 shm 坐标，**值变化才**
+    /// 写状态 + notify 重绘（按需刷新，值不变零重绘）。
+    ///
+    /// 闭包第一参数是实体弱句柄（WeakEntity）：实体 drop（窗口关闭）后
+    /// upgrade 失败 -> break 退出循环，防止对已 drop 实体调 update 导致 panic。
+    fn spawn_mouse_poll(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(MOUSE_POLL_MS))
+                    .await;
+                let Some(app) = view.upgrade() else { break };
+                app.update(cx, |app, cx| app.poll_mouse(cx));
+            }
+        })
+        .detach();
+    }
+
+    /// 轮询一次鼠标坐标：发现 pid -> pid 变化（automate 重启）/ 无存活
+    /// automate 时重开 / 清空 reader -> seqlock 读坐标 -> 与缓存比较，
+    /// 变化才写状态 + notify。
+    fn poll_mouse(&mut self, cx: &mut Context<Self>) {
+        // 1. 发现当前存活 automate pid（ports/<port> 内容，crash 残留跳过）。
+        let pid = mouse_shm::discover_pid(&self.port_dir).ok();
+        // 2. reader 有效性：无存活 automate / pid 变化 -> 重开或清空。
+        match pid {
+            Some(p) => {
+                if self.mouse_reader.as_ref().map(MouseShmReader::pid) != Some(p) {
+                    self.mouse_reader = MouseShmReader::open(p).ok();
+                }
+            }
+            None => {
+                self.mouse_reader = None;
+            }
+        }
+        // 3. 读坐标（seqlock 无锁读，零系统调用；写端崩溃 seq 停奇数时
+        //    seqlock_read 重试上限兜底返回 None）。
+        let pos = self.mouse_reader.as_ref().and_then(MouseShmReader::read);
+        // 4. 按需刷新：值变化才写状态 + notify（不变零重绘）。
+        if pos != self.mouse_pos {
+            self.mouse_pos = pos;
+            cx.notify();
+        }
+    }
+
+    /// 状态行鼠标位置显示文本。
+    fn mouse_pos_text(&self) -> String {
+        match self.mouse_pos {
+            Some((x, y)) => format!("鼠标: ({x:.1}, {y:.1})"),
+            None => "鼠标: 未连接（automate 未启动或 shm 不可用）".to_string(),
+        }
+    }
+
+    // ------------------------------------------------------------------ clear 按钮（残留检测/清理）
+
+    /// clear 按钮点击：灰色（无残留）-> 重新检测一次（主人需求：点击灰色
+    /// clear 时进行一次检测）；红色（有残留）-> 清理残留 + 重新检测（应回灰）。
+    fn on_clear_click(&mut self, cx: &mut Context<Self>) {
+        if self.residue.is_empty() {
+            // 灰色：再检测一次。
+            self.residue = cleanup::detect(&self.port_dir);
+            if self.residue.is_empty() {
+                self.log("残留检测：无 automate 异常退出残留");
+            } else {
+                self.log(format!(
+                    "残留检测：发现 {} 项残留（按钮置红，再点清理）",
+                    self.residue.len()
+                ));
+            }
+        } else {
+            // 红色：清理残留文件 + 重新检测。
+            let logs = cleanup::clean(&self.port_dir, &self.residue);
+            for l in logs {
+                self.log(l);
+            }
+            self.residue = cleanup::detect(&self.port_dir);
+            if self.residue.is_empty() {
+                self.log("残留清理完成：已无残留（按钮恢复灰色）");
+            } else {
+                self.log(format!(
+                    "残留清理后仍有 {} 项残留（请检查端口目录 / /dev/shm 权限）",
+                    self.residue.len()
+                ));
+            }
+        }
+        cx.notify();
+    }
+
     // ------------------------------------------------------------------ 编辑操作
 
     fn load_recording(&mut self) {
@@ -577,14 +759,15 @@ impl RecGuiApp {
 
 impl Render for RecGuiApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let conn = self.render_conn(cx);
-        let rec_cmds = self.render_rec_cmds(cx);
-        let control_cmds = self.render_control_cmds(cx);
-        let custom = self.render_custom(cx);
-        let edit_path = self.render_edit_path(cx);
-        let event_list = self.render_event_list(cx);
-        let edit_ops = self.render_edit_ops(cx);
-        let params = self.render_params(cx);
+        let tab_bar = self.render_tab_bar(cx);
+        // tab 内容区：flex_1 占剩余空间 + overflow_scroll（日志常驻底部）。
+        // 注意：gpui 的 .id() 返回 Stateful<Div>（实现 StatefulInteractiveElement，
+        // overflow_scroll 等方法在其上）；裸 Div 的 Styled 方法链（flex_1/w 等）
+        // 没有 scroll 方法，故先 .id() 进入 Stateful 链（与事件列表/日志区一致）。
+        let content = match self.active_tab {
+            Tab::Rec => self.render_rec_tab(cx),
+            Tab::Edit => self.render_edit_tab(cx),
+        };
         let log_view = self.render_log();
 
         div()
@@ -596,34 +779,49 @@ impl Render for RecGuiApp {
             .gap_3()
             .p_4()
             .child(div().text_xl().child("automate 录制 GUI（rec-gui / GPUI 版）"))
-            .child(conn)
-            .child(rec_cmds)
-            .child(control_cmds)
-            .child(custom)
-            .child(edit_path)
-            .child(event_list)
-            .child(edit_ops)
-            .child(params)
+            .child(tab_bar)
+            .child(div().id("tab-content").flex_1().overflow_scroll().child(content))
             .child(log_view)
     }
 }
 
 impl RecGuiApp {
+    // ------------------------------------------------------------------ 区域分组 helper
+
+    /// 区域分组标题（命名；稍亮大字号）。
+    fn section_title(title: &'static str) -> gpui::AnyElement {
+        div()
+            .text_lg()
+            .text_color(rgb(SECTION_TITLE_COLOR))
+            .child(title)
+            .into_any_element()
+    }
+
+    /// 区域说明文字（灰色小字，解释区域内控件用途）。
+    fn section_hint(hint: &'static str) -> gpui::AnyElement {
+        div()
+            .text_sm()
+            .text_color(rgb(SECTION_HINT_COLOR))
+            .child(hint)
+            .into_any_element()
+    }
+
     /// 文本输入框（track_focus + 键盘事件分发 + 点击聚焦；空值显示 placeholder）。
+    /// width：Some(w) 固定宽（短字段）；None 用 flex_1 随窗口自适应（路径 /
+    /// 长文本字段：端口目录 / 任意命令 / 录制路径）。
     fn field_view(
         &mut self,
         id: TextField,
-        width: f32,
+        width: Option<f32>,
         placeholder: &str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let value = self.field_str(id).to_string();
         let focus = self.focus_of(id).clone();
         let display = if value.is_empty() { placeholder } else { &value };
-        div()
+        let mut el = div()
             .id(id.element_id())
             .track_focus(&focus)
-            .w(px(width))
             .px_2()
             .py_1()
             .rounded_sm()
@@ -638,20 +836,27 @@ impl RecGuiApp {
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 window.focus(this.focus_of(id), cx);
             }))
-            .child(display.to_string())
+            .child(display.to_string());
+        match width {
+            Some(w) => el = el.w(px(w)),
+            None => el = el.flex_1(),
+        }
+        el
     }
 
-    /// 按钮（cursor_pointer + 点击回调）。
+    /// 按钮（cursor_pointer + 点击回调 + 可选悬停提示）。
     /// id 用 &'static str（调用方全部是字符串字面量；Div::id 的 ElementId 转换
     /// 只有 &'static str / String / SharedString 实现，&str 非 static 会逃逸）。
+    /// tip：Some(提示文本) 时挂 GPUI 原生 tooltip（内容用 TipView 实体承载）。
     fn button_view(
         &mut self,
         id: &'static str,
         label: &str,
+        tip: Option<&'static str>,
         on_click: impl Fn(&mut RecGuiApp, &ClickEvent, &mut Window, &mut Context<RecGuiApp>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        div()
+        let el = div()
             .id(id)
             .px_3()
             .py_1()
@@ -660,85 +865,290 @@ impl RecGuiApp {
             .text_color(rgb(0xffffff))
             .cursor_pointer()
             .child(label.to_string())
-            .on_click(cx.listener(on_click))
+            .on_click(cx.listener(on_click));
+        match tip {
+            Some(tip) => el.tooltip(move |_, cx| cx.new(|_| TipView { text: tip.into() }).into()),
+            None => el,
+        }
     }
 
+    // ------------------------------------------------------------------ 标签页栏
+
+    fn render_tab_bar(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        div()
+            .flex()
+            .flex_row()
+            .gap_2()
+            .child(self.tab_button("tab-rec", "录制 / 控制", Tab::Rec, cx))
+            .child(self.tab_button("tab-edit", "编辑", Tab::Edit, cx))
+            .into_any_element()
+    }
+
+    fn tab_button(&mut self, id: &'static str, label: &'static str, tab: Tab, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let active = self.active_tab == tab;
+        div()
+            .id(id)
+            .px_4()
+            .py_2()
+            .rounded_sm()
+            .bg(rgb(if active { TAB_ACTIVE_BG } else { TAB_INACTIVE_BG }))
+            .text_color(rgb(0xffffff))
+            .cursor_pointer()
+            .child(label)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                this.active_tab = tab;
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    // ------------------------------------------------------------------ Tab 1：录制 / 控制
+
+    fn render_rec_tab(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.render_conn(cx))
+            .child(self.render_rec_section(cx))
+            .child(self.render_control_section(cx))
+            .child(self.render_custom_section(cx))
+            .child(self.render_status_row(cx))
+            .into_any_element()
+    }
+
+    /// 连接区：host / port / 端口目录（自适应）/ 发现端口 / 测试连接 / 状态。
     fn render_conn(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let status = if self.connected { "[已连接]" } else { "[未连接]" };
         div()
             .flex()
+            .flex_col()
+            .gap_2()
+            .child(Self::section_title("连接"))
+            .child(Self::section_hint("控制平面 TCP 连接；端口目录用于发现 automate 端口"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(div().child("host"))
+                    .child(self.field_view(TextField::Host, Some(HOST_INPUT_WIDTH as f32), DEFAULT_HOST, cx))
+                    .child(div().child("port"))
+                    .child(self.field_view(TextField::Port, Some(PORT_INPUT_WIDTH as f32), "端口", cx))
+                    .child(div().child("端口目录"))
+                    .child(self.field_view(TextField::PortDir, None, DEFAULT_PORT_DIR, cx))
+                    .child(self.button_view("btn-discover", "发现端口", Some("读取端口目录，发现存活的 automate 控制平面端口并填入 port"), |this, _, _, _| {
+                        this.discover_port();
+                    }, cx))
+                    .child(self.button_view("btn-test", "测试连接", Some("连接控制平面 host:port，验证可达并显示 banner"), |this, _, _, cx| {
+                        this.test_connect(cx);
+                    }, cx))
+                    .child(div().child(status))
+                    .into_any_element(),
+            )
+            .into_any_element()
+    }
+
+    /// 录制（rec）区：rec arm / mark start / mark end / rec stop / export。
+    fn render_rec_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Self::section_title("录制（rec）"))
+            .child(Self::section_hint("arm 开始录制；mark start/end 录制中打标记（导出后可按 Mark 裁剪）；rec stop 结束录制并保存（保存路径用编辑页的录制路径框）；export 导出 JSON 并自动加载进编辑器"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(self.button_view("btn-arm", "rec arm", Some("开始录制（进入待录状态，之后的输入事件被记录）"), |this, _, _, cx| this.send_rec("arm", cx), cx))
+                    .child(self.button_view("btn-mark-start", "mark start", Some("录制过程中打起点标记（Mark 事件，导出后可在编辑页按 Mark 裁剪）"), |this, _, _, cx| this.send_rec("mark start", cx), cx))
+                    .child(self.button_view("btn-mark-end", "mark end", Some("录制过程中打终点标记（与 mark start 配对，用于按 Mark 裁剪）"), |this, _, _, cx| this.send_rec("mark end", cx), cx))
+                    .child(self.button_view("btn-rec-stop", "rec stop", Some("结束录制并异步保存 JSON（保存路径 = 编辑页的录制路径框；只停录制，停全部执行用控制区的「全局停止」）"), |this, _, _, cx| this.send_rec("stop", cx), cx))
+                    .child(self.button_view("btn-export", "export", Some("导出当前录制为单行 JSON（rec export: {...}），自动解析加载进编辑器"), |this, _, _, cx| this.send_rec("export", cx), cx))
+                    .into_any_element(),
+            )
+            .into_any_element()
+    }
+
+    /// 控制（clicker）区：全局停止 / focus on / focus off / focus show / windows / capture / play 录制。
+    fn render_control_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Self::section_title("控制（clicker）"))
+            .child(Self::section_hint("全局停止停止所有正在执行的指令 / 回放（与录制区的 rec stop 不同）；focus 控制窗口聚焦；windows 查询窗口；capture 截图；play 回放编辑器录制"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(self.button_view("btn-stop", "全局停止", Some("停止所有正在执行的 clicker 指令 / 批量回放（rec stop 只停录制，这里停全部执行）"), |this, _, _, cx| this.send(CMD_STOP, cx), cx))
+                    .child(self.button_view("btn-focus-on", "focus on", Some("激活目标窗口（surface 缺省 = proxy 选当前最佳）"), |this, _, _, cx| this.send(CMD_FOCUS_ON, cx), cx))
+                    .child(self.button_view("btn-focus-off", "focus off", Some("失活目标窗口（surface 缺省 = 当前聚焦）"), |this, _, _, cx| this.send(CMD_FOCUS_OFF, cx), cx))
+                    .child(self.button_view("btn-focus-show", "focus show", Some("查询窗口过滤策略 + 聚焦状态"), |this, _, _, cx| this.send(CMD_FOCUS_SHOW, cx), cx))
+                    .child(self.button_view("btn-windows", "windows", Some("查询可用窗口列表（响应多行 uuid）"), |this, _, _, cx| this.send(CMD_WINDOWS, cx), cx))
+                    .child(self.button_view("btn-capture", "capture", Some("截图保存 PNG（path 缺省 server 默认路径）"), |this, _, _, cx| this.send(CMD_CAPTURE, cx), cx))
+                    .child(self.button_view("btn-play", "play 录制", Some("把编辑器当前录制转 BatchPlan JSON 发送回放（loop/pacing 用参数区输入框值）"), |this, _, _, cx| this.send_play(cx), cx))
+                    .into_any_element(),
+            )
+            .into_any_element()
+    }
+
+    /// 命令区：任意命令（自适应）/ 发送 / speed / 重放。
+    fn render_custom_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Self::section_title("命令"))
+            .child(Self::section_hint("任意命令框发 clicker DSL / run <path> / run_command <dsl>；重放 = rec replay <path> [speed]（speed >1 加速，stop 可取消）"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(self.field_view(TextField::CustomCmd, None, "任意命令（clicker DSL / run <path> / run_command <dsl>）", cx))
+                    .child(self.button_view("btn-send-custom", "发送", Some("把输入框内容作为一条命令发送到控制平面"), |this, _, _, cx| this.send_custom(cx), cx))
+                    .child(div().child("speed"))
+                    .child(self.field_view(TextField::ReplaySpeed, Some(SPEED_INPUT_WIDTH as f32), "1", cx))
+                    .child(self.button_view("btn-replay", "重放", Some("rec replay <录制路径> [speed]：异步回放录制文件（speed >1 加速，stop 可取消）"), |this, _, _, cx| this.send_replay(cx), cx))
+                    .into_any_element(),
+            )
+            .into_any_element()
+    }
+
+    /// 状态行：鼠标位置（shm 读端，按需刷新）+ clear 按钮（残留检测/清理）。
+    fn render_status_row(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let mouse_text = self.mouse_pos_text();
+        let clear_bg = if self.residue.is_empty() { CLEAR_BTN_BG_GRAY } else { CLEAR_BTN_BG_RED };
+        let clear_label = if self.residue.is_empty() { "clear" } else { "clear（有残留）" };
+        let clear_tip = if self.residue.is_empty() {
+            "检测 automate 异常退出残留（ports/<port> + /dev/shm）；无残留保持灰色"
+        } else {
+            "点击清理 automate 异常退出残留文件（ports/<port> + /dev/shm/automate-mouse-*）"
+        };
+        div()
+            .flex()
             .flex_row()
             .items_center()
-            .gap_2()
-            .child(div().child("host"))
-            .child(self.field_view(TextField::Host, HOST_INPUT_WIDTH as f32, DEFAULT_HOST, cx))
-            .child(div().child("port"))
-            .child(self.field_view(TextField::Port, PORT_INPUT_WIDTH as f32, "端口", cx))
-            .child(div().child("端口目录"))
-            .child(self.field_view(TextField::PortDir, PORT_DIR_INPUT_WIDTH as f32, DEFAULT_PORT_DIR, cx))
-            .child(self.button_view("btn-discover", "发现端口", |this, _, _, _| {
-                this.discover_port();
-            }, cx))
-            .child(self.button_view("btn-test", "测试连接", |this, _, _, cx| {
-                this.test_connect(cx);
-            }, cx))
-            .child(div().child(status))
+            .gap_3()
+            .child(div().text_sm().child(mouse_text))
+            .child(
+                div()
+                    .id("btn-clear")
+                    .px_3()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(clear_bg))
+                    .text_color(rgb(0xffffff))
+                    .cursor_pointer()
+                    .child(clear_label)
+                    .tooltip(move |_, cx| cx.new(|_| TipView { text: clear_tip.to_string() }).into())
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.on_clear_click(cx)))
+                    .into_any_element(),
+            )
             .into_any_element()
     }
 
-    fn render_rec_cmds(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    // ------------------------------------------------------------------ Tab 2：编辑
+
+    fn render_edit_tab(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         div()
             .flex()
-            .flex_row()
-            .gap_2()
-            .child(self.button_view("btn-arm", "rec arm", |this, _, _, cx| this.send_rec("arm", cx), cx))
-            .child(self.button_view("btn-mark-start", "mark start", |this, _, _, cx| this.send_rec("mark start", cx), cx))
-            .child(self.button_view("btn-mark-end", "mark end", |this, _, _, cx| this.send_rec("mark end", cx), cx))
-            .child(self.button_view("btn-rec-stop", "stop", |this, _, _, cx| this.send_rec("stop", cx), cx))
-            .child(self.button_view("btn-export", "export", |this, _, _, cx| this.send_rec("export", cx), cx))
+            .flex_col()
+            .gap_3()
+            .child(self.render_edit_path_section(cx))
+            .child(self.render_event_section(cx))
+            .child(self.render_params_section(cx))
             .into_any_element()
     }
 
-    fn render_control_cmds(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// 录制文件区：录制路径（自适应）/ 加载 / 保存。
+    fn render_edit_path_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         div()
             .flex()
-            .flex_row()
+            .flex_col()
             .gap_2()
-            .child(self.button_view("btn-stop", "stop", |this, _, _, cx| this.send(CMD_STOP, cx), cx))
-            .child(self.button_view("btn-focus-on", "focus on", |this, _, _, cx| this.send(CMD_FOCUS_ON, cx), cx))
-            .child(self.button_view("btn-focus-off", "focus off", |this, _, _, cx| this.send(CMD_FOCUS_OFF, cx), cx))
-            .child(self.button_view("btn-focus-show", "focus show", |this, _, _, cx| this.send(CMD_FOCUS_SHOW, cx), cx))
-            .child(self.button_view("btn-windows", "windows", |this, _, _, cx| this.send(CMD_WINDOWS, cx), cx))
-            .child(self.button_view("btn-capture", "capture", |this, _, _, cx| this.send(CMD_CAPTURE, cx), cx))
-            .child(self.button_view("btn-play", "play 录制", |this, _, _, cx| this.send_play(cx), cx))
+            .child(Self::section_title("录制文件"))
+            .child(Self::section_hint("加载 / 保存录制 JSON；rec stop 的保存路径也用它"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(self.field_view(TextField::RecPath, None, "录制文件路径", cx))
+                    .child(self.button_view("btn-load", "加载", Some("从录制路径框读取 JSON 加载进编辑器（自动校验版本/结构）"), |this, _, _, _| this.load_recording(), cx))
+                    .child(self.button_view("btn-save", "保存", Some("把编辑器当前录制写回录制路径框（先校验，校验失败不写盘）"), |this, _, _, _| this.save_recording(), cx))
+                    .into_any_element(),
+            )
             .into_any_element()
     }
 
-    fn render_custom(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// 事件区：事件列表 + 编辑操作。
+    fn render_event_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         div()
             .flex()
-            .flex_row()
-            .items_center()
+            .flex_col()
             .gap_2()
-            .child(self.field_view(TextField::CustomCmd, CUSTOM_CMD_INPUT_WIDTH as f32, "任意命令（clicker DSL / run <path> / run_command <dsl>）", cx))
-            .child(self.button_view("btn-send-custom", "发送", |this, _, _, cx| this.send_custom(cx), cx))
-            .child(div().child("speed"))
-            .child(self.field_view(TextField::ReplaySpeed, SPEED_INPUT_WIDTH as f32, "1", cx))
-            .child(self.button_view("btn-replay", "重放", |this, _, _, cx| this.send_replay(cx), cx))
+            .child(Self::section_title("事件"))
+            .child(Self::section_hint("点击事件选中；删除 / interp / 移动 / 插入 / 裁剪作用于选中事件"))
+            .child(self.render_event_list(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(self.button_view("btn-del", "删除", Some("删除选中事件（未选中无操作）"), |this, _, _, _| this.delete_selected(), cx))
+                    .child(self.button_view("btn-interp", "interp", Some("切换选中 Motion 事件的插值开关（非 Motion 无操作）"), |this, _, _, _| this.toggle_interp(), cx))
+                    .child(self.button_view("btn-up", "上移", Some("选中事件与前一个交换位置"), |this, _, _, _| this.move_selected(-1), cx))
+                    .child(self.button_view("btn-down", "下移", Some("选中事件与后一个交换位置"), |this, _, _, _| this.move_selected(1), cx))
+                    .child(self.button_view("btn-ins-motion", "插入 Motion", Some("在选中位置插入 Motion(0,0) 事件并选中"), |this, _, _, _| this.insert_motion(), cx))
+                    .child(self.button_view("btn-ins-button", "插入 Button", Some("在选中位置插入 Button(BTN_LEFT) 按下事件并选中"), |this, _, _, _| this.insert_button(), cx))
+                    .child(self.field_view(TextField::NewKey, Some(NEW_KEY_INPUT_WIDTH as f32), "key", cx))
+                    .child(self.button_view("btn-ins-key", "插入 Key", Some("在选中位置插入 Key 按下事件（键名 = 左侧输入框）并选中"), |this, _, _, _| this.insert_key(), cx))
+                    .child(self.button_view("btn-trim", "按 Mark 裁剪", Some("按录制中 mark start/end 标记的时间区间裁剪事件"), |this, _, _, _| this.trim_to_marks(), cx))
+                    .into_any_element(),
+            )
             .into_any_element()
     }
 
-    fn render_edit_path(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// 参数区：loop / gap / pacing / 应用参数。
+    fn render_params_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         div()
             .flex()
-            .flex_row()
-            .items_center()
+            .flex_col()
             .gap_2()
-            .child(self.field_view(TextField::RecPath, REC_PATH_INPUT_WIDTH as f32, "录制文件路径", cx))
-            .child(self.button_view("btn-load", "加载", |this, _, _, _| this.load_recording(), cx))
-            .child(self.button_view("btn-save", "保存", |this, _, _, _| this.save_recording(), cx))
+            .child(Self::section_title("参数"))
+            .child(Self::section_hint("loop / gap 作用于选中事件，pacing 全局；点应用参数生效"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(div().child("loop"))
+                    .child(self.field_view(TextField::LoopCount, Some(PARAM_INPUT_WIDTH as f32), "count", cx))
+                    .child(div().child("gap"))
+                    .child(self.field_view(TextField::GapFactor, Some(PARAM_INPUT_WIDTH as f32), "factor", cx))
+                    .child(div().child("pacing"))
+                    .child(self.field_view(TextField::Pacing, Some(PARAM_INPUT_WIDTH as f32), "pacing", cx))
+                    .child(self.button_view("btn-apply", "应用参数", Some("把 loop / gap / pacing 输入框值应用到录制（loop/gap 需选中事件）"), |this, _, _, _| this.apply_params(), cx))
+                    .into_any_element(),
+            )
             .into_any_element()
     }
+
+    // ------------------------------------------------------------------ 事件列表 / 日志
 
     fn render_event_list(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let list: Vec<gpui::AnyElement> = match &self.recording {
@@ -792,41 +1202,7 @@ impl RecGuiApp {
             .into_any_element()
     }
 
-    fn render_edit_ops(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .child(self.button_view("btn-del", "删除", |this, _, _, _| this.delete_selected(), cx))
-            .child(self.button_view("btn-interp", "interp", |this, _, _, _| this.toggle_interp(), cx))
-            .child(self.button_view("btn-up", "上移", |this, _, _, _| this.move_selected(-1), cx))
-            .child(self.button_view("btn-down", "下移", |this, _, _, _| this.move_selected(1), cx))
-            .child(self.button_view("btn-ins-motion", "插入 Motion", |this, _, _, _| this.insert_motion(), cx))
-            .child(self.button_view("btn-ins-button", "插入 Button", |this, _, _, _| this.insert_button(), cx))
-            .child(self.field_view(TextField::NewKey, NEW_KEY_INPUT_WIDTH as f32, "key", cx))
-            .child(self.button_view("btn-ins-key", "插入 Key", |this, _, _, _| this.insert_key(), cx))
-            .child(self.button_view("btn-trim", "按 Mark 裁剪", |this, _, _, _| this.trim_to_marks(), cx))
-            .into_any_element()
-    }
-
-    fn render_params(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .child(div().child("loop"))
-            .child(self.field_view(TextField::LoopCount, PARAM_INPUT_WIDTH as f32, "count", cx))
-            .child(div().child("gap"))
-            .child(self.field_view(TextField::GapFactor, PARAM_INPUT_WIDTH as f32, "factor", cx))
-            .child(div().child("pacing"))
-            .child(self.field_view(TextField::Pacing, PARAM_INPUT_WIDTH as f32, "pacing", cx))
-            .child(self.button_view("btn-apply", "应用参数", |this, _, _, _| this.apply_params(), cx))
-            .into_any_element()
-    }
-
-    fn render_log(&mut self) -> gpui::AnyElement {
+    fn render_log(&self) -> gpui::AnyElement {
         // 最新在上（与 iced 版一致：log 逆序渲染）。
         let lines: Vec<gpui::AnyElement> = self
             .log

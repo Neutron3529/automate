@@ -51,6 +51,11 @@ iced = {
 }
 rec-core = { path = "../rec-core" }
 serde_json = "1"
+# 鼠标坐标共享内存读端（主人裁定 2026-12-21）：rustix::shm 流程打开 automate
+# 创建的 /automate-mouse-<pid> 对象 + mmap + seqlock 读（布局与协议在
+# rec-core::mouse_shm 共享）。UI 显示暂不调整（后续任务接入，见 TODO.md）。
+# feature：shm（POSIX 共享内存）+ mm（mmap）+ fs（Mode）。
+rustix = { version = "1.1", features = ["shm", "mm", "fs"] }
 # gpui / gpui_platform 用 crates.io 依赖（主人 2026-12-21 指示：从 git 改成
 # crates.io；gpui 0.3.0 / gpui_platform 0.3.0 已发布，本机 cargo 走 USTC 镜像可解析）。
 # gpui_platform 必须显式开 wayland feature（主人 2026-12-21 裁定：不需要 x11）：

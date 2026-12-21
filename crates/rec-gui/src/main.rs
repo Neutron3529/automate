@@ -9,14 +9,23 @@
 //! rec-gui —— automate 录制图形界面（渲染后端 feature gate 切换）。
 //!
 //! 主人中期目标「编辑录制内容的图形界面」交付物（2026-12-11）+ 主人要求
-//! （2026-12-21）「尝试给 rec-gui 做一个 gpui 渲染的版本（使用 feature gate 切换）」：
+//! （2026-12-21）「尝试给 rec-gui 做一个 gpui 渲染的版本（使用 feature gate 切换）」
+//! + 主人重排版需求（2026-12-21）：
 //! - 连接控制平面（host/port 输入 + 端口发现（ports 文件夹） + 测试连接）；
-//! - 发送录制命令（rec arm / mark start / mark end / stop [path] / export）；
-//! - 控制命令（clicker DSL：stop / focus on / focus off / focus show / windows /
-//!   capture / play 录制；run / run_command / 完整 DSL 由自定义命令框兜底）；
-//! - 编辑录制结果（加载 JSON -> 事件列表 -> 删除/interp/移动/插入/Loop/ScaleGap/
-//!   pacing/按 Mark 裁剪 -> 保存；rec export 响应 JSON 自动解析加载进编辑器）；
-//! - 重放录制结果（rec replay <path> [speed]，经控制平面注入；异步提交语义）。
+//! - 发送录制命令（rec arm / mark start / mark end / rec stop [path] / export，
+//!   区域命名分组「录制（rec）」）；
+//! - 控制命令（clicker DSL：全局 stop / focus on / focus off / focus show /
+//!   windows / capture / play 录制，区域命名分组「控制（clicker）」；run /
+//!   run_command / 完整 DSL 由自定义命令框兜底）；
+//! - 编辑录制结果（独立「编辑」标签页：加载 JSON -> 事件列表 -> 删除/interp/
+//!   移动/插入/Loop/ScaleGap/pacing/按 Mark 裁剪 -> 保存；rec export 响应 JSON
+//!   自动解析加载进编辑器）；
+//! - 重放录制结果（rec replay <path> [speed]，经控制平面注入；异步提交语义）；
+//! - 区域命名分组（分组标题 + 说明文字 + 控件，两个 stop 分属录制/控制区域）；
+//! - 按钮悬停提示（GPUI 原生 tooltip / iced tooltip widget）；
+//! - 路径输入框（端口目录 / 任意命令 / 录制路径）随窗口自适应缩放；
+//! - 鼠标位置显示（shm 读端 seqlock 读，值变化才重绘的按需刷新）；
+//! - clear 按钮（automate 异常退出残留检测：ports/<port> + /dev/shm，置红可清理）。
 //!
 //! 渲染后端 feature gate：
 //! - 默认（default = ["iced"]）：iced 渲染（src/iced_app.rs）；
@@ -29,15 +38,23 @@
 //! - iced：cargo run -p rec-gui（默认）或 cargo run -p rec-gui --features iced；
 //! - GPUI：cargo run -p rec-gui --no-default-features --features gpui。
 //!
-//! 架构：两个后端共享 control.rs（TCP 客户端）/ editor.rs（录制 IO）/ consts.rs
-//! （常量）——协议层修复（2026-12-21 适配 automate 当前控制平面）对两个渲染
-//! 后端同时生效；与 automate 解耦（TCP 控制平面协议，见 control.rs）。
+//! 架构：两个后端共享 control.rs（TCP 客户端）/ editor.rs（录制 IO）/
+//! consts.rs（常量）/ cleanup.rs（残留检测清理）/ mouse_shm.rs（鼠标坐标
+//! shm 读端）——协议层修复（2026-12-21 适配 automate 当前控制平面）对两个
+//! 渲染后端同时生效；与 automate 解耦（TCP 控制平面协议，见 control.rs）。
 //!
 //! 用法：cargo run -p rec-gui（iced）/ cargo run -p rec-gui --no-default-features --features gpui（GPUI）
 
 mod control;
 mod editor;
 mod consts;
+/// automate 异常退出残留检测 + 清理（clear 按钮）：ports/<port> + /dev/shm
+/// 残留扫描与清理，两个渲染后端共享（主人需求 2026-12-21）。
+mod cleanup;
+/// 鼠标坐标共享内存读端（主人裁定 2026-12-21）：rustix::shm 打开 automate
+/// 的 /automate-mouse-<pid> + seqlock 读。UI 显示接入见 gpui_ui / iced_app
+/// （按需刷新：值变化才重绘）。
+mod mouse_shm;
 
 // 渲染后端互斥保护：iced 与 gpui 不能同时开启或都不开（依赖层 optional 隔离，
 // 见 Cargo.toml；这里 compile_error 给出明确提示，避免误操作编译出空后端）。

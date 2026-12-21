@@ -206,6 +206,8 @@ impl AutoDevice {
     pub fn move_abs(&mut self, x: f64, y: f64) {
         self.queue.push(Injection::Motion { loc: (x, y) });
         *self.loc.lock().unwrap() = (x, y);
+        // 坐标外发共享内存（主人裁定 2026-12-21；未初始化时 no-op）。
+        super::mouse_shm::write_mouse_loc(x, y);
         self.prev_loc = (x, y);
         std::thread::sleep(self.half_interval);
     }
@@ -297,16 +299,19 @@ pub fn parse_dur(s: &str, default: Duration) -> Duration {
     default
 }
 
-/// LocTrackerTap：tap sink 跟踪指针位置，更新 loc（主人裁定 2026-12-15）。
+/// LocTrackerTap：tap sink 跟踪指针位置，更新 loc + 写共享内存
+/// （主人裁定 2026-12-15 / 2026-12-21）。
 ///
 /// proxy 转发 KWin 的 wl_pointer.motion 时回调 on_input，更新 loc 为真实指针
-/// 位置（surface-local，与 AutoDevice::move_abs 注入坐标同语义）。l / location
-/// 命令返回真实指针位置（修复：之前 loc 只在 move_abs 注入时更新，真实移动
-/// 鼠标不更新，loc 恒为初始 (0,0)）。
+/// 位置（surface-local，与 AutoDevice::move_abs 注入坐标同语义）+ 顺手写
+/// 共享内存 /automate-mouse-<pid>（坐标外发走共享内存，l/location 命令已
+/// 删除；修复历史：之前 loc 只在 move_abs 注入时更新，真实移动鼠标不更新，
+/// loc 恒为初始 (0,0)）。
 ///
 /// 与 AutoDevice::move_abs 共存：两者共享同一 Arc<Mutex<(f64, f64)>>，最后
 /// 事件生效（真实移动 / 注入更新都写同一值）。on_input 回调必须轻量（tap
-/// 约定：不阻塞转发线程，见 proxy/types.rs）——只锁 + 写 2 个 f64。
+/// 约定：不阻塞转发线程，见 proxy/types.rs）——只锁 + 写 2 个 f64 + seqlock
+/// 写共享内存（2 条原子 store，开销可忽略）。
 pub struct LocTrackerTap {
     /// 共享 AutoDevice 的 loc（同一 Arc：tap 真实更新 + move_abs 注入更新）。
     pub loc: Arc<Mutex<(f64, f64)>>,
@@ -314,9 +319,11 @@ pub struct LocTrackerTap {
 
 impl TapSink for LocTrackerTap {
     fn on_input(&self, ev: &TappedEvent) {
-        // 轻量回调：只更新 loc（锁竞争短，转发线程不阻塞）。
+        // 轻量回调：更新 loc + 写共享内存坐标（锁竞争短，转发线程不阻塞）。
         if let TappedEvent::Motion { x, y } = ev {
             *self.loc.lock().unwrap() = (*x, *y);
+            // 坐标外发共享内存（主人裁定 2026-12-21；未初始化时 no-op）。
+            super::mouse_shm::write_mouse_loc(*x, *y);
         }
     }
 

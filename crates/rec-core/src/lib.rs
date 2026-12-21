@@ -18,12 +18,15 @@
 //! - [`batch`]：BatchPlan 批量指令（rec-gui -> automate 回放协议，loop/events/pacing）
 //! - [`edit`]：事件增删改 / 裁剪 / pacing / 校验（GUI 编辑逻辑）
 //! - [`keycode`]：evdev keycode <-> keysym 名映射
+//! - [`mouse_shm`]：鼠标坐标共享内存协议（布局 + seqlock 读写，automate
+//!   写端 / rec-gui 读端跨进程共享坐标用，主人裁定 2026-12-21）
 //!
 //! 宿主适配：把自身输入类型（如 proxy::TappedEvent）转换成本 crate 的
 //! [`TappedEvent`] 喂 [`Recorder::on_tap`]；实现 [`ReplayTarget`] 接管注入。
 
 pub mod edit;
 pub mod keycode;
+pub mod mouse_shm;
 pub mod record;
 pub mod replay;
 pub mod batch;

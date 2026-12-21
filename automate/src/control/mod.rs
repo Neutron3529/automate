@@ -16,7 +16,6 @@
 //!   click [x y] / cr|clickright [x y] / m|move [x y]   坐标缺省 = 当前指针位置
 //!   k|key <name> / t|type <text>                        键名/字符 -> evdev 码
 //!   s|sleep <dur> / i|interval <dur>                    dur: Nms|N|Ns|Nm
-//!   l|location                                          回当前指针位置
 //!   label <name> <data> / g|goto <name> <flag>          控制流（Timer/Counter）
 //!                                                       见下「指令重复语义」
 //!   run <path> / run_command <dsl>                      文件/短指令执行（主人裁定
@@ -26,6 +25,10 @@
 //!   play <json>                                         批量指令回放（阶段 2，
 //!                                                       子线程异步执行，见 batch.rs）
 //!   stop                                                停止 clicker 循环 + 批量回放
+//!
+//! 鼠标坐标外发（主人裁定 2026-12-21）：l/location 命令已删除，坐标经共享内存
+//! /automate-mouse-<pid> 外发（mouse_shm.rs 写端，rustix::shm 流程；读端
+//! rec-gui / 外部客户端 mmap 读取，对象名发现复用 ports/<port> 的 pid）。
 //!
 //! 执行模型：run/run_command 触发 execute 循环；stop/play_stop 中断；
 //! goto 跳指令表下标。clicker_flag（CapsLock）检查已删除（主人裁定
@@ -104,6 +107,10 @@
 
 pub mod device;
 pub mod batch;
+/// 鼠标坐标共享内存写端（主人裁定 2026-12-21）：rustix::shm 流程创建
+/// /automate-mouse-<pid>，loc 更新点顺手写坐标（seqlock 协议在
+/// rec_core::mouse_shm；l/location 命令已删除，坐标外发走共享内存）。
+pub mod mouse_shm;
 /// capture_10 / capture_all / capture_select 辅助逻辑（分辨率排序 +
 /// average pooling + PNG 编码 + 截图清理，见 capture.rs）。
 pub mod capture;
@@ -288,8 +295,9 @@ fn handle_client(
     )?;
     let stop = Arc::new(AtomicBool::new(false));
     // LocTrackerTap（主人裁定 2026-12-15）：注册 tap sink 跟踪真实指针位置
-    // （proxy 转发 KWin 的 wl_pointer.motion 时回调更新 loc，l / location 返回
-    // 真实指针位置）。loc 在 AutoDevice::new 被 move，先 clone 一份共享给
+    // （proxy 转发 KWin 的 wl_pointer.motion 时回调更新 loc；坐标外发走共享
+    // 内存 mouse_shm，l/location 命令已删除）。loc 在 AutoDevice::new 被 move，
+    // 先 clone 一份共享给
     // LocTrackerTap（同一 Arc：tap 真实更新 + move_abs 注入更新共存）。
     let loc_for_tap = loc.clone();
     let mut device = AutoDevice::new(queue, loc, recorder, stop, app, worker, play_stop, windows);
@@ -397,7 +405,7 @@ struct States {
 /// parse 一行 DSL → Command（不含执行，供 run_line / run / run_command 复用）。
 /// 主人裁定 2026-12-15：抽取 parse 函数，run/run_command 复用。
 ///
-/// 只管「动作命令 → Command」；i|interval / l|location 这类副作用命令
+/// 只管「动作命令 → Command」；i|interval 这类副作用命令
 /// （不产生 Command，直接执行副作用）不入本函数，保留在 run_line 里。
 fn parse_line_to_command(line: &str, device: &AutoDevice) -> Result<Command, String> {
     let mut tokens = line.split_whitespace();
@@ -515,7 +523,7 @@ impl Session {
     ///
     /// 动作命令（click/cr/m/k/press/release/t/s/label/goto）统一走
     /// [parse_line_to_command] 解析（主人裁定 2026-12-15：抽取 parse 函数，
-    /// run/run_command 复用）→ 直接执行单条；i|interval / l|location 是
+    /// run/run_command 复用）→ 直接执行单条；i|interval 是
     /// 副作用命令（不产生 Command），保留在这里直接执行副作用。
     ///
     /// 设计决策（主人裁定「动作指令通过 run 直接运行（抛弃之前的 push 语义）」）：
@@ -531,10 +539,6 @@ impl Session {
                 let dur = parse_dur(rest.first().copied().unwrap_or(""), Duration::from_millis(device.interval as u64));
                 device.set_interval(dur.as_millis() as i32);
                 vec![format!("ok interval {dur:?}")]
-            }
-            "l" | "location" => {
-                let (x, y) = device.loc();
-                vec![format!("loc: ({x}, {y})")]
             }
             // run <文件路径>：读取文件执行（主人裁定 2026-12-15：文件以 \n
             // 隔开各指令，# 开头行为注释，trim 每行）。
@@ -1561,6 +1565,9 @@ fn apply_injection(app: &ControlledApp, item: Injection, loc: &Arc<Mutex<(f64, f
                 Err(e) => warn!("inject_motion failed: {e}"),
             }
             *loc.lock().unwrap() = (x, y);
+            // 坐标外发共享内存（主人裁定 2026-12-21）：loc 更新点顺手写
+            // /automate-mouse-<pid>（seqlock；未初始化时 no-op）。
+            mouse_shm::write_mouse_loc(x, y);
         }
         Injection::Button { btn, pressed } => {
             // Button 事件需要坐标：用 loc_tracker 当前指针位置（Motion 时更新；

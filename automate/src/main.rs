@@ -35,7 +35,7 @@ use std::{
 };
 
 use calloop::EventLoop;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use automate::{
@@ -180,6 +180,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 据此发现端口 + 做 crash 残留检测，见 control::write_port_files）。
     let queue = Arc::new(InjectionQueue::new());
     let loc = Arc::new(Mutex::new((0.0, 0.0)));
+    // 鼠标坐标共享内存写端（主人裁定 2026-12-21）：创建 /automate-mouse-<pid>
+    // （rustix::shm 流程：open -> ftruncate -> mmap）；失败 warn 降级
+    // （write_mouse_loc no-op，不阻塞 automate 主功能）。
+    if let Err(e) = control::mouse_shm::init_mouse_shm() {
+        warn!("mouse shm init failed（坐标共享内存外发不可用）: {e}");
+    }
     let port = control::spawn_server(queue.clone(), loc.clone(), recorder, app.clone(), worker, play_stop)?;
     control::write_port_files(port)?;
     info!("control plane listening on 127.0.0.1:{port}");
@@ -200,6 +206,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 应用进程树（launcher 退出回收线程已 kill，重复 ESRCH 忽略）+ seat.shutdown
     // （关 proxy 连接 / listener / bridge / socket）。
     control::remove_port_files(port);
+    // 共享内存对象名清理（/dev/shm/automate-mouse-<pid>；mmap 映射随进程
+    // 退出回收，unlink 只删名字，见 control/mouse_shm.rs）。
+    control::mouse_shm::unlink_mouse_shm();
     app.stop();
     seat.shutdown();
     info!("automate exited");

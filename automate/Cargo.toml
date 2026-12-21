@@ -63,6 +63,13 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 bitflags = "2"
 # M2：bwrap launcher 的 prctl/waitid/getuid。
 libc = "0.2"
+# 鼠标坐标共享内存写端（主人裁定 2026-12-21）：rustix::shm 流程（open ->
+# ftruncate -> mmap -> seqlock 写 -> unlink）创建 /dev/shm 共享内存对象
+# /automate-mouse-<pid>，loc 更新点顺手写坐标，rec-gui / 外部客户端 mmap 读。
+# 布局与 seqlock 协议在 rec-core::mouse_shm（纯 std 共享，见
+# control/mouse_shm.rs）。feature：shm（POSIX 共享内存）+ mm（mmap）+
+# fs（ftruncate / Mode）。
+rustix = { version = "1.1", features = ["shm", "mm", "fs"] }
 # kwin-mouse-loc 已移除（M2 遗留鼠标控制器 crate：process_vm_readv 读 KWin 内存 +
 # keyboard feature 用 uinput 虚拟输入，有鼠标控制副作用；clicker DSL 键名解析改复用
 # proxy::input::keycode_for_key）。

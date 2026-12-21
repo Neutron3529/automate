@@ -102,22 +102,33 @@ pub const EVENT_LIST_HEIGHT: f32 = 220.0;
 pub const LOG_VIEW_HEIGHT: f32 = 160.0;
 
 // UI 布局参数（输入框宽度；两个渲染后端共用）。
+// 注：端口目录 / 任意命令 / 录制路径三个长字段改随窗口自适应（GPUI flex_1 /
+// iced 默认 Length::Fill），不再需要固定宽度常量；以下为仍固定宽的短字段。
 /// host 输入框宽度。
 pub const HOST_INPUT_WIDTH: u32 = 120;
 /// port 输入框宽度。
 pub const PORT_INPUT_WIDTH: u32 = 80;
-/// 端口目录输入框宽度。
-pub const PORT_DIR_INPUT_WIDTH: u32 = 200;
-/// 自定义命令输入框宽度。
-pub const CUSTOM_CMD_INPUT_WIDTH: u32 = 280;
 /// speed 输入框宽度。
 pub const SPEED_INPUT_WIDTH: u32 = 60;
-/// 录制文件路径输入框宽度。
-pub const REC_PATH_INPUT_WIDTH: u32 = 320;
 /// key 输入框宽度。
 pub const NEW_KEY_INPUT_WIDTH: u32 = 70;
 /// 参数输入框宽度（loop count / gap factor / pacing 共用）。
 pub const PARAM_INPUT_WIDTH: u32 = 60;
+
+// ------------------------------------------------------------------ 重排版 UI 常量（2026-12-21）
+
+// 区域命名分组 / 标签页 / 鼠标位置 / clear 按钮的重排版常量。
+// MOUSE_POLL_MS / CLEAR_BTN_BG_* 两个渲染后端共用；区域标题/说明颜色与
+// 标签页背景色是 GPUI 版专用（gpui_ui.rs 本地定义——GPUI 深色主题手动设色，
+// iced 版用内置按钮风格 + 默认 text 样式）。
+
+/// 鼠标位置轮询间隔（毫秒）：GPUI spawn 循环 / iced subscription 线程用。
+/// 值变化才 notify 重绘（按需刷新），间隔只决定检测频率。
+pub const MOUSE_POLL_MS: u64 = 50;
+
+/// clear 按钮背景色：灰色 = 无残留（默认）/ 红色 = 检测到 automate 残留。
+pub const CLEAR_BTN_BG_GRAY: u32 = 0x555555;
+pub const CLEAR_BTN_BG_RED: u32 = 0xd43b3b;
 
 // 注：字号（TITLE_FONT_SIZE / EVENT_FONT_SIZE / LOG_FONT_SIZE）与间距
 // （ROW_SPACING / EVENT_LIST_SPACING / LOG_SPACING / COL_SPACING / PADDING）

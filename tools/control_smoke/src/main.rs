@@ -14,12 +14,13 @@
 //! 2. control::spawn_server（TCP）+ write_port_files（端口占用标记落盘 ports/<port>）
 //!    + spawn_injection_consumer；
 //! 3. 注入后端验证（Injection -> 消费线程 drain -> ControlledApp 注入 API，DESIGN.md 3.11）：
-//!    - Motion{loc} -> conn.inject_motion + loc 跟踪（TCP "l" 回显验证）；
+//!    - Motion{loc} -> conn.inject_motion + 共享内存坐标验证（/automate-mouse-<pid>；
+//!      l/location 命令已删除，主人裁定 2026-12-21：坐标外发走共享内存）；
 //!    - Button{btn,pressed} -> conn.inject_button（test-client CLICK，capture 对比 palette）；
 //!    - Key{code,pressed} -> conn.inject_key（keycode -> KeyCombo 权威 evdev 表，
 //!      test-client KEY press raw=44 utf8=Some("z")，日志 inherit 到本 stdout）；
-//! 4. clicker DSL parse 期指令验证（click/move/key/type/sleep/interval/location/label/
-//!    goto/pop 的响应格式；坐标语义 surface-local，DESIGN.md 6）；
+//! 4. clicker DSL parse 期指令验证（click/move/key/type/sleep/interval/label/
+//!    goto/run/run_command 的响应格式；坐标语义 surface-local，DESIGN.md 6）；
 //! 5. rec 指令验证（recording::RecCommand）：arm（Arming 态）/ mark（指令接通）/
 //!    stop（save JSON，阶段 2 起保存子线程化）/ export（紧凑 JSON）/ replay（构造 Recording 注入 test-client）。
 //!    阶段 4：replay 统一回放路径（parse_recording -> BatchPlan -> worker 异步回放）。
@@ -120,6 +121,12 @@ fn main() {
     let queue = std::sync::Arc::new(InjectionQueue::new());
     let loc = std::sync::Arc::new(std::sync::Mutex::new((0.0f64, 0.0f64)));
     let recorder = std::sync::Arc::new(std::sync::Mutex::new(Recorder::new()));
+    // 鼠标坐标共享内存写端（主人裁定 2026-12-21）：与 main.rs 同款初始化，
+    // 验证 Motion 注入 -> shm 坐标写入链路；失败 warn 降级（3a 验证会失败，
+    // smoke 场景 shm 创建失败本身就是要暴露的问题）。
+    if let Err(e) = control::mouse_shm::init_mouse_shm() {
+        eprintln!("WARN: mouse shm init failed: {e}");
+    }
     // 指令处理子线程（阶段 2：批量指令回放 + 录制保存）+ 全局回放停止标志。
     let play_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker = control::batch::spawn_batch_worker(app.clone(), play_stop.clone());
@@ -156,14 +163,19 @@ fn main() {
     let mut client = ControlClient::connect(port);
     println!("[ok] TCP 连接控制平面（banner: {}）", client.banner_lines);
 
-    // 3a. Motion 注入 -> loc 跟踪验证（TCP "l" 回显）。
+    // 3a. Motion 注入 -> 共享内存坐标验证（l/location 命令已删除，主人裁定
+    // 2026-12-21：坐标外发走 /automate-mouse-<pid> 共享内存）。
     // 直接 push Injection（与 clicker DSL 执行同一消费路径：消费线程 drain -> apply_injection）。
     queue.push(Injection::Motion { loc: (100.0, 100.0) });
     std::thread::sleep(Duration::from_millis(150));
-    let resp = client.send("l");
-    println!("[inject] Motion(100,100) -> 消费线程 -> inject_motion + loc 更新; TCP 'l' -> {resp:?}");
-    assert!(resp.contains("100"), "Motion 注入后端 + loc 跟踪验证失败: {resp:?}");
-    println!("[ok] Motion 注入后端（Injection -> ControlledApp.inject_motion）+ loc 跟踪");
+    let shm_loc = read_shm_loc(&format!("/dev/shm/automate-mouse-{}", std::process::id()))
+        .expect("读 /automate-mouse-<pid> 共享内存坐标");
+    println!("[inject] Motion(100,100) -> 消费线程 -> inject_motion + shm 坐标写入; 读到 {shm_loc:?}");
+    assert!(
+        (shm_loc.0 - 100.0).abs() < 1e-9 && (shm_loc.1 - 100.0).abs() < 1e-9,
+        "Motion 注入后端 + 共享内存坐标验证失败: {shm_loc:?}"
+    );
+    println!("[ok] Motion 注入后端（Injection -> ControlledApp.inject_motion）+ 共享内存坐标外发");
 
     // 3b. Button 注入 -> 消费线程 drain -> conn.inject_button（test-client CLICK）。
     // 注：proxy 不转发 wl_surface.frame（见 Phase 5 报告），test-client 注入后不重绘，
@@ -194,7 +206,6 @@ fn main() {
         ("t hi", "ok type"),
         ("s 100ms", "ok sleep"),
         ("i 200ms", "ok interval"),
-        ("l", "loc:"),
         ("label loop 5", "ok label"),
         // pop 已删除（主人裁定 2026-12-15：run/run_command 取代）：run_command
         // 分号分隔短指令，验证 parse + 分号切分 + 执行链路（响应为 execute 的
@@ -362,6 +373,8 @@ fn main() {
     let mut app = app;
     app.stop();
     seat.shutdown();
+    // 共享内存对象名清理（/dev/shm/automate-mouse-<pid>；与 main.rs 退出同款）。
+    control::mouse_shm::unlink_mouse_shm();
     // feature 开：清理 tmp 目录；feature 关（默认/release）：port_dir 是 automate
     // 正常运行目录（/me/fakehome/automate），不删（写入的 ports/<port> + info.json
     // 属正常运行产物，删掉反而破坏其他工具发现端口）。
@@ -474,4 +487,36 @@ fn wait_for_frame(app: &automate::seat::ControlledApp) -> CapturedFrame {
             }
         }
     }
+}
+
+/// 读 /dev/shm 下的鼠标坐标共享内存文件（POSIX shm 对象 = tmpfs 文件，
+/// 直接 read 字节镜像解析）。
+///
+/// 布局（与 rec_core::mouse_shm::MouseLocShared 一致，64B 单 cacheline）：
+/// seq u64（0..8，奇数 = 写中）+ x_bits u64（8..16）+ y_bits u64（16..24），
+/// 小端。seqlock 简化读：seq 奇数 sleep 重试；读到后重读 seq 验证稳定
+/// （文件 read 非原子，重读 seq 相同 = 读期间无写入）。重试上限兜底 None。
+fn read_shm_loc(path: &str) -> Option<(f64, f64)> {
+    for _ in 0..1000 {
+        let data = std::fs::read(path).ok()?;
+        if data.len() < 24 {
+            return None;
+        }
+        let seq = u64::from_le_bytes(data[0..8].try_into().ok()?);
+        if seq & 1 == 1 {
+            // 写中：让出后重试（写端临界区极短）。
+            std::thread::sleep(Duration::from_micros(100));
+            continue;
+        }
+        let xb = u64::from_le_bytes(data[8..16].try_into().ok()?);
+        let yb = u64::from_le_bytes(data[16..24].try_into().ok()?);
+        // 重读 seq 验证读期间无写入（简化 seqlock）。
+        let data2 = std::fs::read(path).ok()?;
+        let seq2 = u64::from_le_bytes(data2[0..8].try_into().ok()?);
+        if seq == seq2 {
+            return Some((f64::from_bits(xb), f64::from_bits(yb)));
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    None
 }
