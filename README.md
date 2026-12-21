@@ -9,6 +9,25 @@ client，在 bwrap 沙箱中运行目标程序并接管其 Wayland/X11 连接，
 > （游戏、客户端等）包进 automate 的 proxy seat + bwrap 沙箱，从外部通过 control
 > plane 注入输入、录制、截图。
 
+# 为什么要用automate
+
+> 这一节是纯人写的，Agent不应该修改这一段，如果必须修改，Agent必须提醒“哪一句错了，应该如何修改”，而且必须止于提示，不能由Agent修改。
+
+这是（另）一个Computer Use的设计。
+
+我们需要什么样的Computer Use？我们需要让AI点击图形界面关机，或者我们真的需要AI通过操作系统桌面提供的接口，去修改操作系统的设置，然后改坏了设置导致无法开机吗？
+
+很显然，我们需要的并不是这种不受控的Computer Use。我们并不需要一个跟用户抢鼠标的Agent。我们需要的是，允许AI打开隔离的窗口，在隔离的窗口中，进行截屏/鼠标点击/发送键盘之类的操作。
+
+这里，显而易见地，需要做一个隔离，将用户的家目录，与打开的程序做隔离。
+
+如果允许Agent访问用户家目录，Agent有可能读取到家目录的重要文件（比如.ssh中的私钥）。因此，家目录必须用bwrap之类的程序做一次隔离。
+
+出于隔离/自动化/程序操作……之类的角度，我（找qwen4）做了这个程序。
+
+初版程序耗时一周（走了好几条弯路，或许直接上deepseek会更快一些），仅在kwin上做了测试了Wayland程序（capture只适配了kwin，因为qwen4不会写截图）
+由于X11需要多写不少代码，而且都可以替换成wayland（proton有一个用wayland的环境变量（`PROTON_ENABLE_WAYLAND=1`），godot也可以直接指定使用wayland（通过`--display-driver wayland --display-server wayland`）），automate暂时不支持X11。这个支持，可以由用户找AI修（大概跟qwen4差不多的AI就能修了），也可以等我哪天发现有绕不过的X11需求（或者等X11被彻底淘汰）
+
 ## 环境要求
 
 - KWin Wayland 会话（`WAYLAND_DISPLAY` 可用，如 `wayland-1`）
