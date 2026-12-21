@@ -204,6 +204,8 @@ struct App {
     gap_factor: String,
     pacing: String,
     new_key: String,
+    /// delta 时间编辑输入框（主人 BUG 3；空 = 不应用）。
+    delta: String,
     // 鼠标位置（subscription 后台线程读 shm，值变化才更新）
     mouse_pos: Option<(f64, f64)>,
     // automate 异常退出残留（clear 按钮：空 = 灰色，非空 = 红色）
@@ -222,6 +224,8 @@ enum Message {
     GapFactorChanged(String),
     PacingChanged(String),
     NewKeyChanged(String),
+    /// delta 时间编辑输入框变化（主人 BUG 3）。
+    DeltaChanged(String),
     /// 标签页切换。
     TabSelected(Tab),
     /// 鼠标坐标更新（subscription 线程值变化才发）。
@@ -255,7 +259,7 @@ enum Message {
     InsertMotion,
     InsertButton,
     InsertKey,
-    /// 添加循环指令（需求 3.5）：选区末尾之后插入 Loop{count}。
+    /// 包裹选区为循环（主人 BUG 4）：选区首尾插 LoopStart/LoopEnd。
     InsertLoop,
     /// 应用参数输入（loop count / gap factor / pacing）。
     ApplyParams,
@@ -304,6 +308,7 @@ impl App {
             gap_factor: "1".to_string(),
             pacing: "1".to_string(),
             new_key: "a".to_string(),
+            delta: String::new(),
             mouse_pos: None,
             residue,
         }
@@ -321,6 +326,7 @@ impl App {
             Message::GapFactorChanged(v) => self.gap_factor = v,
             Message::PacingChanged(v) => self.pacing = v,
             Message::NewKeyChanged(v) => self.new_key = v,
+            Message::DeltaChanged(v) => self.delta = v,
             Message::TabSelected(tab) => self.active_tab = tab,
             // 鼠标坐标：subscription 线程值变化才发，这里直接更新（按需刷新）。
             Message::MousePos(pos) => self.mouse_pos = pos,
@@ -632,10 +638,13 @@ impl App {
             Message::InsertButton => {
                 if let Some(rec) = self.recording.as_mut() {
                     let idx = self.selection.map(|s| s.range().0).unwrap_or(rec.events.len());
+                    // 主人 BUG 2：Button 带点击坐标 pos——取当前显示的鼠标位置
+                    // （mouse_shm 订阅）；未连接（None）则 pos=None（回放用光标）。
+                    let pos = self.mouse_pos.map(|(x, y)| [x, y]);
                     rec_core::edit::insert_event(
                         rec,
                         idx,
-                        RecordEvent::Button { btn: BTN_LEFT, pressed: true, delta_ms: 0 },
+                        RecordEvent::Button { btn: BTN_LEFT, pressed: true, delta_ms: 0, pos },
                     );
                     self.selection = Some(editor::Selection::single(idx));
                     self.log(format!("插入 Button(BTN_LEFT) @ {idx}"));
@@ -663,21 +672,40 @@ impl App {
                 }
             }
             Message::InsertLoop => {
-                // 添加循环指令（需求 3.5）：选区末尾之后插入 Loop{count}（无选区
-                // = 末尾），回放时它之前的段（选区段）重复 count 次。
-                if let Some(rec) = self.recording.as_mut() {
-                    let Ok(count) = self.loop_count.trim().parse::<usize>() else {
-                        self.log("添加循环指令失败: loop count 必须是数字");
-                        return Task::none();
-                    };
-                    let idx = self
-                        .selection
-                        .map(|s| s.range().1 + 1)
-                        .unwrap_or(rec.events.len());
-                    rec_core::edit::insert_event(rec, idx, RecordEvent::Loop { count });
-                    self.selection = Some(editor::Selection::single(idx));
-                    self.log(format!("添加循环指令 Loop x{count} @ {idx}"));
+                // 包裹选区为循环（主人 BUG 4）：选区第一条之前插 LoopStart、
+                // 最后一条之后插 LoopEnd——回放时两标记之间的段（= 原选区）
+                // 重复 count 次。无选区报错。
+                let Some(sel) = self.selection else {
+                    self.log("添加循环指令失败: 未选中事件（先 shift 多选要循环的段）");
+                    return Task::none();
+                };
+                let Ok(count) = self.loop_count.trim().parse::<usize>() else {
+                    self.log("添加循环指令失败: loop count 必须是数字");
+                    return Task::none();
+                };
+                let Some(rec) = self.recording.as_mut() else {
+                    self.log("添加循环指令失败: 未加载录制（先加载）");
+                    return Task::none();
+                };
+                let (a, b) = sel.range();
+                if b >= rec.events.len() {
+                    let msg = format!("添加循环指令失败: 选区越界 [{a}, {b}]（共 {} 事件）", rec.events.len());
+                    self.log(msg);
+                    return Task::none();
                 }
+                // 先插 LoopStart @ a；原选区 [a, b] 后移到 [a+1, b+1]。
+                rec_core::edit::insert_event(rec, a, RecordEvent::LoopStart { count });
+                // 再插 LoopEnd @ b+2（LoopStart 使索引 +1）。
+                rec_core::edit::insert_event(rec, b + 2, RecordEvent::LoopEnd);
+                // 选区 = loop 内事件 [a+1, b+1]。
+                self.selection = Some(editor::Selection { anchor: a + 1, focus: b + 1 });
+                let msg = format!(
+                    "包裹选区为循环 Loop x{count}: LoopStart @ {a} / LoopEnd @ {}（loop 内 = [{}, {}]）",
+                    b + 2,
+                    a + 1,
+                    b + 1
+                );
+                self.log(msg);
             }
             Message::ApplyParams => {
                 // 先收集日志消息（避免 as_mut 借用期间调 self.log 双重借用）。
@@ -693,6 +721,7 @@ impl App {
                         let (a, b) = sel.range();
                         let mut loop_n = 0usize;
                         let mut gap_n = 0usize;
+                        let mut delta_n = 0usize;
                         if let Ok(c) = self.loop_count.trim().parse::<usize>() {
                             for idx in a..=b {
                                 if idx < rec.events.len() && rec_core::edit::set_loop_count(rec, idx, c) {
@@ -711,6 +740,26 @@ impl App {
                             }
                             if gap_n > 0 {
                                 msgs.push(format!("ScaleGap factor = {f}（{gap_n} 个）"));
+                            }
+                        }
+                        // delta（主人 BUG 3）：输入框非空且是数字时，选区内所有
+                        // 可编辑 delta 的事件设为该值；单选直接编辑、多选批量。
+                        let d = self.delta.trim();
+                        if !d.is_empty() {
+                            match d.parse::<u64>() {
+                                Ok(ms) => {
+                                    for idx in a..=b {
+                                        if idx < rec.events.len() && rec_core::edit::set_delta_ms(rec, idx, ms) {
+                                            delta_n += 1;
+                                        }
+                                    }
+                                    if delta_n > 0 {
+                                        msgs.push(format!("delta = {ms}ms（{delta_n} 个）"));
+                                    } else {
+                                        msgs.push("delta 未应用: 选区内无可编辑 delta 的事件".to_string());
+                                    }
+                                }
+                                Err(_) => msgs.push("delta 输入无效: 必须是数字（ms）".to_string()),
                             }
                         }
                     }
@@ -1133,8 +1182,8 @@ fn edit_tab(app: &App) -> Element<'_, Message> {
                 Message::InsertKey
             ),
             tip_button(
-                "添加循环指令",
-                "在选区末尾之后插入 Loop 循环指令（count = 参数区 loop 输入框）：回放时它之前的段（选区段）重复 count 次；无选区时插到末尾",
+                "包裹选区为循环",
+                "把选区包裹为循环（主人 BUG 4）：选区第一条之前插 Loop 开始、最后一条之后插 Loop 结束（count = 参数区 loop 输入框），回放时选区块重复 count 次；需先 shift 多选要循环的段",
                 Message::InsertLoop
             ),
             tip_button(
@@ -1151,7 +1200,7 @@ fn edit_tab(app: &App) -> Element<'_, Message> {
         ]
         .spacing(ROW_SPACING),
         section_title("参数"),
-        section_hint("loop / gap 作用于选中事件，pacing 全局；点应用参数生效"),
+        section_hint("loop / gap / delta 作用于选中事件，pacing 全局；delta = 时间增量直接/批量编辑（ms）；点应用参数生效"),
         row![
             text("loop"),
             text_input("count", &app.loop_count)
@@ -1165,9 +1214,13 @@ fn edit_tab(app: &App) -> Element<'_, Message> {
             text_input("pacing", &app.pacing)
                 .on_input(Message::PacingChanged)
                 .width(PARAM_INPUT_WIDTH),
+            text("delta"),
+            text_input("ms", &app.delta)
+                .on_input(Message::DeltaChanged)
+                .width(PARAM_INPUT_WIDTH),
             tip_button(
                 "应用参数",
-                "把 loop / gap / pacing 输入框值应用到录制（loop/gap 需选中事件）",
+                "把 loop / gap / delta / pacing 输入框值应用到录制（loop/gap/delta 需选中事件；delta = 时间增量直接/批量编辑，单选直接改、多选批量设）",
                 Message::ApplyParams
             ),
         ]
@@ -1198,14 +1251,42 @@ fn edit_tab(app: &App) -> Element<'_, Message> {
 fn event_list(app: &App) -> Element<'_, Message> {
     match &app.recording {
         Some(rec) => {
+            // loop 层级扫描（主人 BUG 4，与 GPUI 版一致）：LoopStart..LoopEnd
+            // 配对，内部事件缩进显示层级；LoopStart/LoopEnd 自身在外层缩进，
+            // ▶/◀ 标记区分「何时开始/何时结束」。
+            let mut depths: Vec<usize> = Vec::with_capacity(rec.events.len());
+            let mut depth = 0usize;
+            for ev in &rec.events {
+                match ev {
+                    RecordEvent::LoopStart { .. } => {
+                        depths.push(depth);
+                        depth += 1;
+                    }
+                    RecordEvent::LoopEnd => {
+                        depth = depth.saturating_sub(1);
+                        depths.push(depth);
+                    }
+                    _ => depths.push(depth),
+                }
+            }
             let mut col = column![].spacing(EVENT_LIST_SPACING);
             for (idx, ev) in rec.events.iter().enumerate() {
                 // 选区内高亮（批量选取，需求 2026-12-21 ②）。
                 let selected = app.selection.map_or(false, |s| s.contains(idx));
+                let d = depths[idx];
+                let prefix = match ev {
+                    RecordEvent::LoopStart { .. } => "▶ ",
+                    RecordEvent::LoopEnd => "◀ ",
+                    _ => "",
+                };
+                // 层级缩进（空格前缀；iced 默认字体下仍可辨层级）。
+                let indent = " ".repeat(d * 4);
                 let line = format!(
-                    "{} {}",
+                    "{} {}{}{}",
                     if selected { ">" } else { " " },
-                    rec_core::edit::event_summary(ev)
+                    indent,
+                    prefix,
+                    format!("{} {}", idx, rec_core::edit::event_summary(ev))
                 );
                 let btn = button(text(line).size(EVENT_FONT_SIZE)).on_press(Message::SelectEvent(idx));
                 col = col.push(btn);

@@ -119,7 +119,7 @@ mod tests {
             version: rec_core::RECORDING_VERSION,
             events: vec![
                 RecordEvent::Motion { x: 1.0, y: 2.0, delta_ms: 0, interp: true },
-                RecordEvent::Button { btn: 0x110, pressed: true, delta_ms: 100 },
+                RecordEvent::Button { btn: 0x110, pressed: true, delta_ms: 100, pos: Some([1.0, 2.0]) },
             ],
             pacing: 1.5,
         };
@@ -136,8 +136,9 @@ mod tests {
             version: rec_core::RECORDING_VERSION,
             events: vec![
                 RecordEvent::Motion { x: 1.0, y: 2.0, delta_ms: 0, interp: false },
-                RecordEvent::Button { btn: 0x110, pressed: true, delta_ms: 100 },
-                RecordEvent::Loop { count: 2 },
+                RecordEvent::Button { btn: 0x110, pressed: true, delta_ms: 100, pos: None },
+                RecordEvent::LoopStart { count: 2 },
+                RecordEvent::LoopEnd,
             ],
             pacing: 1.0,
         };
@@ -146,17 +147,18 @@ mod tests {
         assert!(matches!(rec.events[0], RecordEvent::Motion { interp: true, .. }));
         // loop count。
         assert!(rec_core::edit::set_loop_count(&mut rec, 2, 5));
-        // 删除 Button。
+        // 删除 Button（v2：LoopStart/LoopEnd 两个标记，删除后剩 3 个）。
         assert!(rec_core::edit::delete_event(&mut rec, 1));
-        assert_eq!(rec.events.len(), 2);
+        assert_eq!(rec.events.len(), 3);
         // pacing。
         rec_core::edit::set_pacing(&mut rec, 2.0);
         assert_eq!(rec.pacing, 2.0);
-        // Mark 裁剪：加 Mark(50)/Mark(200)，trim(0, 150) 后 Motion/Loop/Mark(50) 保留，Mark(200) 删。
+        // Mark 裁剪：加 Mark(50)/Mark(200)，trim(0, 150) 后
+        // Motion/LoopStart/LoopEnd/Mark(50) 保留（无 delta 标记全保留），Mark(200) 删。
         rec.events.push(RecordEvent::Mark { start: true, delta_ms: 50 });
         rec.events.push(RecordEvent::Mark { start: false, delta_ms: 200 });
         rec_core::edit::trim(&mut rec, 0, 150);
-        assert_eq!(rec.events.len(), 3);
+        assert_eq!(rec.events.len(), 4);
         // 校验通过。
         assert!(rec_core::validate(&rec).is_empty());
     }
