@@ -347,15 +347,6 @@ impl TapSink for SharedRecorderTap {
         let rec_ev = crate::recording::tap_to_rec(ev);
         self.rec.lock().unwrap().on_tap(&rec_ev);
     }
-
-    /// 去重标识（主人 BUG 1 修复 2026-12-21）：固定 key，[AppConn::set_tap]
-    /// 用同 key 替换旧实例——即使 attach 路径意外多次调用（launch --record +
-    /// rec arm / 短连接重连 / set_conn 后重新 attach），taps 里也只有一个
-    /// recorder sink，杜绝「同一事件喂 Recorder 两次 -> press/release 重复
-    /// 记录、第二次 delta=0」（主人录制文件实测模式）。
-    fn tap_key(&self) -> &'static str {
-        "recorder"
-    }
 }
 
 /// 解析组合键字符串（"ctrl+shift+a" -> KeyCombo）。

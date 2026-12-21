@@ -1951,17 +1951,6 @@ impl AppConn {
             inner.taps.retain(|t| t.tap_key() != key);
         }
         inner.taps.push(sink.into());
-        // 诊断日志（主人 BUG 1 排查 2026-12-21）：recorder sink 变化时打印
-        // taps 状态——正常应只有 1 个 recorder sink；>1 = 累积异常（重复记录
-        // 根因）。LocTrackerTap 等普通 sink 不打（短连接每连接注册，刷屏）。
-        if key == "recorder" {
-            let recorder_sinks = inner.taps.iter().filter(|t| t.tap_key() == "recorder").count();
-            eprintln!(
-                "automate proxy: [set-tap] recorder attached (taps_now={}, recorder_sinks={recorder_sinks}{})",
-                inner.taps.len(),
-                if recorder_sinks > 1 { ", 累积异常！" } else { "" }
-            );
-        }
     }
     /// 设输入闸门（open=false 停转发真实输入，只放行注入）。
     pub fn set_input_gate(&self, open: bool) {

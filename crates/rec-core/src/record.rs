@@ -330,44 +330,6 @@ mod tests {
         }
     }
 
-    /// BUG 1 机制验证（主人 2026-12-21 报告：press/release 重复记录两次，
-    /// 第二次 delta=0）：正常路径（每个 TappedEvent 喂一次）press/release 各
-    /// 一条；同一事件喂两次（模拟 tap 累积 / 输入重复）-> 事件流重复，模式
-    /// 与主人录制文件吻合（press×2 + release×2，重复条 delta≈0）。
-    #[test]
-    fn double_feed_duplicates() {
-        // 正常路径：喂一次，press + release 各一条。
-        let mut rec1 = Recorder::new();
-        rec1.apply(RecCommand::Arm);
-        rec1.on_tap(&TappedEvent::Motion { x: 10.0, y: 20.0 });
-        rec1.on_tap(&TappedEvent::Button { btn: 0x110, pressed: true });
-        rec1.on_tap(&TappedEvent::Button { btn: 0x110, pressed: false });
-        assert_eq!(rec1.events().len(), 2, "正常路径无重复");
-
-        // 重复路径：同一事件喂两次（tap 累积模拟）。
-        let mut rec2 = Recorder::new();
-        rec2.apply(RecCommand::Arm);
-        rec2.on_tap(&TappedEvent::Motion { x: 10.0, y: 20.0 });
-        let press = TappedEvent::Button { btn: 0x110, pressed: true };
-        rec2.on_tap(&press);
-        rec2.on_tap(&press); // 第二次喂同一事件（tap 累积效果）
-        let release = TappedEvent::Button { btn: 0x110, pressed: false };
-        rec2.on_tap(&release);
-        rec2.on_tap(&release);
-        let evs = rec2.events();
-        assert_eq!(evs.len(), 4, "重复喂入 -> press×2 + release×2");
-        let presses = evs
-            .iter()
-            .filter(|e| matches!(e, RecordEvent::Button { pressed: true, .. }))
-            .count();
-        let releases = evs
-            .iter()
-            .filter(|e| matches!(e, RecordEvent::Button { pressed: false, .. }))
-            .count();
-        assert_eq!(presses, 2);
-        assert_eq!(releases, 2);
-    }
-
     /// Recording 态修饰键过滤（修复 keycode:56 泄漏）：Alt press/release
     /// 不记录（只维护 mods），后续普通键记录成组合键（mods=ALT）。
     #[test]
