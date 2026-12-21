@@ -195,6 +195,9 @@ struct App {
     /// motion 时以它为起点、尾事件为 motion 时以它为终点；false = 删除首尾
     /// 点击事件之外的 motion）。默认 true。
     keep_edge_motion: bool,
+    /// 点击合并开关（按钮修复，主人 2026-12-21）：点「裁剪 motion」按钮时
+    /// 是否同时把 press/release 配对去重合并成 Click 指令。默认开。
+    merge_click: bool,
     /// shift 是否按下（keyboard_subscription 维护；事件行点击时区分单选/扩展）。
     shift_held: bool,
     // 输入缓冲
@@ -236,6 +239,8 @@ enum Message {
     TrimMotion,
     /// 切换「首尾 motion」开关（需求 3.3）。
     ToggleKeepEdgeMotion,
+    /// 切换「点击合并」开关（按钮修复，主人 2026-12-21）。
+    ToggleMergeClick,
     /// clear 按钮点击（灰 = 重新检测 / 红 = 清理 + 重新检测）。
     ClearResidue,
     DiscoverPort,
@@ -301,6 +306,7 @@ impl App {
             recording: None,
             selection: None,
             keep_edge_motion: true,
+            merge_click: true,
             shift_held: false,
             custom_cmd: String::new(),
             replay_speed: "1".to_string(),
@@ -334,15 +340,30 @@ impl App {
             Message::ModifiersChanged(shift) => self.shift_held = shift,
             Message::TrimMotion => {
                 // 裁剪 motion（需求 3.1/3.3）：生效区域 = 选区（有选区时）或全部
-                // 代码（无选区）；keep_edge_motion 开关决定首尾 motion 处理。
+                // 代码（无选区）；keep_edge_motion 开关决定首尾 motion 处理；
+                // merge_click 开关（按钮修复）决定同时合并 press/release 为 Click。
                 if let Some(rec) = self.recording.as_mut() {
                     let range = self.selection.map(|s| s.range());
+                    let merge_click = self.merge_click;
+                    // 消息先收集（rec 借用期间不能调 self.log），结束后统一输出。
+                    let mut msgs: Vec<String> = Vec::new();
                     match rec_core::edit::trim_motion_to_interp(rec, range, self.keep_edge_motion) {
                         Ok(msg) => {
-                            self.selection = None;
-                            self.log(msg);
+                            msgs.push(msg);
+                            // 全局合并（trim 后索引已偏移，选区 range 不再适用；
+                            // 重复记录通常遍布整个录制）。
+                            if merge_click {
+                                match rec_core::edit::merge_clicks(rec, None) {
+                                    Ok(msg2) => msgs.push(msg2),
+                                    Err(e) => msgs.push(format!("点击合并失败: {e}")),
+                                }
+                            }
                         }
-                        Err(e) => self.log(format!("裁剪失败: {e}")),
+                        Err(e) => msgs.push(format!("裁剪失败: {e}")),
+                    }
+                    self.selection = None;
+                    for m in msgs {
+                        self.log(m);
                     }
                 } else {
                     self.log("裁剪失败: 未加载录制（先加载）");
@@ -357,6 +378,13 @@ impl App {
                     } else {
                         "关（删除第一个点击事件之前、最后一个点击事件之后的 motion）"
                     }
+                ));
+            }
+            Message::ToggleMergeClick => {
+                self.merge_click = !self.merge_click;
+                self.log(format!(
+                    "点击合并: {}",
+                    if self.merge_click { "开（裁剪 motion 时同时合并 press/release 为 Click）" } else { "关" }
                 ));
             }
             Message::ClearResidue => {
@@ -950,6 +978,34 @@ fn clear_button(app: &App) -> Element<'static, Message> {
 }
 
 /// 「首尾 motion」开关按钮（需求 3.3）：绿 = 开 / 灰 = 关；带悬停提示。
+fn merge_click_button(app: &App) -> Element<'static, Message> {
+    let (label, bg, tip) = if app.merge_click {
+        (
+            "点击合并: 开",
+            0x2e8b57,
+            "点击合并开关（按钮修复）。开：点「裁剪 motion」时同时把连续的 press/release 配对去重合并成 Click 指令（输入源对一次点击可能发多次 button 事件，press×2 + release×2 去重成单个 click；press/release 之间有 motion 的 drag 不合并）；关：只做 motion 合并",
+        )
+    } else {
+        (
+            "点击合并: 关",
+            0x555555,
+            "点击合并开关（按钮修复）。关：点「裁剪 motion」只做 motion 合并，不合并 press/release 为 Click",
+        )
+    };
+    tooltip(
+        button(text(label))
+            .on_press(Message::ToggleMergeClick)
+            .style(move |_theme, _status| button::Style {
+                background: Some(iced::Background::Color(hex_color(bg))),
+                text_color: Color::WHITE,
+                ..button::Style::default()
+            }),
+        text(tip),
+        tooltip::Position::Bottom,
+    )
+    .into()
+}
+
 fn keep_edge_button(app: &App) -> Element<'static, Message> {
     let (label, bg, tip) = if app.keep_edge_motion {
         (
@@ -1193,10 +1249,11 @@ fn edit_tab(app: &App) -> Element<'_, Message> {
             ),
             tip_button(
                 "裁剪 motion",
-                "把生效区域（有选区=选区内部，无选区=全部代码）内相邻点击事件之间的 motion 合并成 interp 指令；起点/终点 = 点击事件发生时鼠标位置，持续时间 = 段时间跨度；受「首尾 motion」开关影响",
+                "把生效区域（有选区=选区内部，无选区=全部代码）内相邻点击事件之间的 motion 合并成 interp 指令；起点/终点 = 点击事件发生时鼠标位置，持续时间 = 段时间跨度；受「首尾 motion」开关影响；「点击合并」开关开时同时把 press/release 配对去重合并成 Click（全局）",
                 Message::TrimMotion
             ),
             keep_edge_button(app),
+            merge_click_button(app),
         ]
         .spacing(ROW_SPACING),
         section_title("参数"),
