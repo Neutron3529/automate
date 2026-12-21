@@ -53,11 +53,34 @@ pub fn set_interp(rec: &mut Recording, idx: usize, interp: bool) -> bool {
     }
 }
 
-/// 设置 Loop 循环次数（非 Loop 事件返回 false；count=0 时建议直接删除事件）。
+/// 设置 LoopStart 循环次数（非 LoopStart 事件返回 false；count=0 时建议直接删除事件）。
 pub fn set_loop_count(rec: &mut Recording, idx: usize, count: usize) -> bool {
     match rec.events.get_mut(idx) {
-        Some(RecordEvent::Loop { count: c }) => {
+        Some(RecordEvent::LoopStart { count: c }) => {
             *c = count;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 设置事件的时间增量 delta_ms（主人 BUG 3：delta 时间直接编辑/批量编辑的
+/// 单条原语；GUI 批量 = 选区逐条调本函数）。
+///
+/// 可编辑：Motion / Button / Key / Mark 的 delta_ms；InterpMotion 的
+/// duration_ms（它的时间属性 = 持续时间，delta_ms() 同值）。
+/// LoopStart / LoopEnd / ScaleGap 标记无时间增量，返回 false。
+pub fn set_delta_ms(rec: &mut Recording, idx: usize, delta_ms: u64) -> bool {
+    match rec.events.get_mut(idx) {
+        Some(RecordEvent::Motion { delta_ms: d, .. })
+        | Some(RecordEvent::Button { delta_ms: d, .. })
+        | Some(RecordEvent::Key { delta_ms: d, .. })
+        | Some(RecordEvent::Mark { delta_ms: d, .. }) => {
+            *d = delta_ms;
+            true
+        }
+        Some(RecordEvent::InterpMotion { duration_ms: d, .. }) => {
+            *d = delta_ms;
             true
         }
         _ => false,
@@ -118,7 +141,7 @@ pub fn shift_ts(rec: &mut Recording, delta_ms: i64) {
                 };
                 break; // 只平移第一个带 delta 事件（整段平移）。
             }
-            RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. } => continue,
+            RecordEvent::LoopStart { .. } | RecordEvent::LoopEnd | RecordEvent::ScaleGap { .. } => continue,
             // InterpMotion 的 duration_ms 是插值持续时间（不是时间轴增量），
             // 平移时间轴时保持不变。
             RecordEvent::InterpMotion { .. } => continue,
@@ -272,8 +295,12 @@ pub fn trim_motion_to_interp(
     ))
 }
 
-/// 事件 k 发生时的鼠标位置 = 事件 k 之前（不含 k）最近的 Motion 事件坐标。
+/// 事件 k 发生时的鼠标位置：Button 自带 pos（v2，主人 BUG 2）优先取自身坐标；
+/// 其余（Key press 等无坐标字段）取事件 k 之前（不含 k）最近的 Motion 坐标。
 fn mouse_pos_at(events: &[RecordEvent], k: usize) -> Option<(f64, f64)> {
+    if let RecordEvent::Button { pos: Some([x, y]), .. } = &events[k] {
+        return Some((*x, *y));
+    }
     events[..k]
         .iter()
         .rev()
@@ -294,7 +321,9 @@ fn sum_delta(events: &[RecordEvent], from: usize, to: usize) -> u64 {
 /// 结构校验（GUI 保存前调用）：
 /// - 版本合法（== RECORDING_VERSION）
 /// - pacing >= 0
-/// - Loop/ScaleGap 标记位置合理（非首事件）
+/// - LoopStart/LoopEnd/ScaleGap 标记位置合理（非首事件）
+/// - LoopStart/LoopEnd 配对（主人 BUG 4：顺序扫描深度计数，LoopEnd 无配对
+///   LoopStart / 结尾有未闭合 LoopStart 报错）
 ///
 /// 返回空 vec = 校验通过。（时间单调性检查已移除：delta 语义下 delta_ms 本身
 /// 非负，累加时间天然单调，见 DESIGN.md 3.10 时间增量格式。）
@@ -307,9 +336,30 @@ pub fn validate(rec: &Recording) -> Vec<String> {
         errs.push(format!("invalid pacing {}", rec.pacing));
     }
     if let Some(first) = rec.events.first()
-        && matches!(first, RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. })
+        && matches!(
+            first,
+            RecordEvent::LoopStart { .. } | RecordEvent::LoopEnd | RecordEvent::ScaleGap { .. }
+        )
     {
-        errs.push("first event is a marker (Loop/ScaleGap) with no preceding segment".into());
+        errs.push("first event is a marker (LoopStart/LoopEnd/ScaleGap) with no preceding segment".into());
+    }
+    // LoopStart/LoopEnd 配对检查（深度计数）。
+    let mut depth = 0i32;
+    for (i, ev) in rec.events.iter().enumerate() {
+        match ev {
+            RecordEvent::LoopStart { .. } => depth += 1,
+            RecordEvent::LoopEnd => {
+                depth -= 1;
+                if depth < 0 {
+                    errs.push(format!("event {i}: LoopEnd without matching LoopStart"));
+                    depth = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth > 0 {
+        errs.push(format!("{depth} LoopStart without matching LoopEnd"));
     }
     errs
 }
@@ -321,9 +371,13 @@ pub fn event_summary(ev: &RecordEvent) -> String {
             "Motion ({x:.1}, {y:.1}) Δ{delta_ms}ms{}",
             if *interp { " [interp]" } else { "" }
         ),
-        RecordEvent::Button { btn, pressed, delta_ms } => format!(
-            "Button btn={btn} {} Δ{delta_ms}ms",
-            if *pressed { "press" } else { "release" }
+        RecordEvent::Button { btn, pressed, delta_ms, pos } => format!(
+            "Button btn={btn} {} Δ{delta_ms}ms{}",
+            if *pressed { "press" } else { "release" },
+            match pos {
+                Some([x, y]) => format!(" @({x:.1},{y:.1})"),
+                None => String::new(),
+            }
         ),
         RecordEvent::Key { combo, pressed, delta_ms } => format!(
             "Key {} {} Δ{delta_ms}ms",
@@ -334,7 +388,8 @@ pub fn event_summary(ev: &RecordEvent) -> String {
             },
             if *pressed { "press" } else { "release" }
         ),
-        RecordEvent::Loop { count } => format!("Loop x{count}"),
+        RecordEvent::LoopStart { count } => format!("Loop 开始 x{count}"),
+        RecordEvent::LoopEnd => "Loop 结束".to_string(),
         RecordEvent::ScaleGap { factor } => format!("ScaleGap x{factor}"),
             RecordEvent::Mark { start, delta_ms } => format!(
                 "Mark {} Δ{delta_ms}ms",
@@ -377,7 +432,11 @@ mod tests {
         RecordEvent::Motion { x, y, delta_ms: d, interp: false }
     }
     fn button(d: u64) -> RecordEvent {
-        RecordEvent::Button { btn: 0x110, pressed: true, delta_ms: d }
+        RecordEvent::Button { btn: 0x110, pressed: true, delta_ms: d, pos: None }
+    }
+    /// 带坐标的 Button press（v2 pos；裁剪锚点优先用自身坐标）。
+    fn button_at(d: u64, x: f64, y: f64) -> RecordEvent {
+        RecordEvent::Button { btn: 0x110, pressed: true, delta_ms: d, pos: Some([x, y]) }
     }
     fn rec(events: Vec<RecordEvent>) -> Recording {
         Recording { version: RECORDING_VERSION, events, pacing: 1.0 }
