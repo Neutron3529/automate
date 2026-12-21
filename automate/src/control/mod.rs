@@ -851,7 +851,7 @@ fn rec_to_batch_plan(rec: &mut Recording, speed: f32) -> BatchPlan {
 /// play 指令：批量指令 JSON（BatchPlan）-> 指令处理子线程异步回放（阶段 2）。
 ///
 /// 语法：`play <json>`，json 为单行紧凑 BatchPlan：
-/// `{"version":1,"loop":N,"events":[...],"pacing":1.0}`
+/// `{"version":2,"loop":N,"events":[...],"pacing":1.0}`
 /// （loop：循环次数，0 = 无限循环，缺省 1 次；events：rec-gui 展开 sleep/goto 后
 /// 的事件流；pacing：间隔倍率，缺省 1.0。格式定义见 rec_core::batch）。
 ///
@@ -1697,7 +1697,7 @@ mod tests {
             version: crate::recording::RECORDING_VERSION,
             events: vec![
                 crate::recording::RecordEvent::Motion { x: 1.0, y: 2.0, delta_ms: 0, interp: false },
-                crate::recording::RecordEvent::Button { btn: device::BTN_LEFT, pressed: true, delta_ms: 100 },
+                crate::recording::RecordEvent::Button { btn: device::BTN_LEFT, pressed: true, delta_ms: 100, pos: Some([1.0, 2.0]) },
             ],
             pacing: 2.0,
         };
@@ -1720,7 +1720,7 @@ mod tests {
     /// rec_to_batch_plan（loop=1 + pacing 缩放）。
     #[test]
     fn rec_replay_json_to_plan() {
-        let json = r#"{"version":1,"events":[{"Motion":{"x":1.0,"y":2.0,"delta_ms":0,"interp":false}}],"pacing":1.0}"#;
+        let json = r#"{"version":2,"events":[{"Motion":{"x":1.0,"y":2.0,"delta_ms":0,"interp":false}}],"pacing":1.0}"#;
         let mut rec: Recording = serde_json::from_str(json).unwrap();
         let plan = rec_to_batch_plan(&mut rec, 2.0);
         assert_eq!(plan.r#loop.get(), Some(1));

@@ -610,15 +610,21 @@ fn sleep_interruptible(total: Duration, play_stop: &AtomicBool, rx: &Receiver<Wo
 /// 注入单个事件（模拟命令 -> 主线程）：conn.inject_* 入队 Action 到 conn.actions，
 /// 转发线程 drain execute_step 后 send wl_pointer/wl_keyboard 给 app（DESIGN.md 4）。
 ///
-/// 坐标 surface-local（DESIGN.md 6）；Button 无坐标字段用回放光标（最近 Motion
-/// 坐标）；KeyCombo rec_core -> proxy 按位转（recording::rec_to_proxy_combo）。
+/// 坐标 surface-local（DESIGN.md 6）；Button 带 pos（v2，主人 BUG 2）先 motion
+/// 到坐标（更新 cursor）再注入 button，pos=None 用回放光标（旧行为）；
+/// KeyCombo rec_core -> proxy 按位转（recording::rec_to_proxy_combo）。
 fn inject_event(app: &ControlledApp, ev: &RecordEvent, cursor: &mut (f64, f64)) -> Result<(), String> {
     match ev {
         RecordEvent::Motion { x, y, .. } => {
             *cursor = (*x, *y);
             app.conn().inject_motion(*x, *y).map_err(|e| e.to_string())
         }
-        RecordEvent::Button { btn, pressed, .. } => {
+        RecordEvent::Button { btn, pressed, pos, .. } => {
+            // 主人 BUG 2：Button 带 pos 先 motion 把鼠标调到点击位置再注入。
+            if let Some([x, y]) = pos {
+                *cursor = (*x, *y);
+                app.conn().inject_motion(*x, *y).map_err(|e| e.to_string())?;
+            }
             app.conn()
                 .inject_button(cursor.0, cursor.1, *btn, *pressed)
                 .map_err(|e| e.to_string())
@@ -627,9 +633,13 @@ fn inject_event(app: &ControlledApp, ev: &RecordEvent, cursor: &mut (f64, f64)) 
             let proxy_combo = rec_to_proxy_combo(combo);
             app.conn().inject_key(&proxy_combo, *pressed).map_err(|e| e.to_string())
         }
-        // Mark/Loop/ScaleGap 不注入（expand 已消费 Loop/ScaleGap；Mark 是编辑标记；
+        // Mark/LoopStart/LoopEnd/ScaleGap 不注入（expand 已消费循环/间隔标记；Mark 是编辑标记；
         // InterpMotion 是裁剪指令，expand 阶段已展开成插值 motion）。
-        RecordEvent::Mark { .. } | RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. } | RecordEvent::InterpMotion { .. } => Ok(()),
+        RecordEvent::Mark { .. }
+        | RecordEvent::LoopStart { .. }
+        | RecordEvent::LoopEnd
+        | RecordEvent::ScaleGap { .. }
+        | RecordEvent::InterpMotion { .. } => Ok(()),
     }
 }
 
@@ -649,7 +659,7 @@ mod tests {
         RecordEvent::Motion { x: 1.0, y: 2.0, delta_ms: ts, interp: false }
     }
     fn button(ts: u64) -> RecordEvent {
-        RecordEvent::Button { btn: BTN_LEFT, pressed: true, delta_ms: ts }
+        RecordEvent::Button { btn: BTN_LEFT, pressed: true, delta_ms: ts, pos: Some([1.0, 2.0]) }
     }
     /// 构造 BatchPlan（n = 0 即无限循环）。
     fn plan(events: Vec<RecordEvent>, n: usize) -> BatchPlan {
@@ -732,14 +742,16 @@ mod tests {
         assert_eq!(s.target_time(start, 0.0), start);
     }
 
-    /// Loop 编辑标记展开（expand 集成）：[Motion@0, Button@100, Loop{2}] ->
-    /// 段重复 2 次（k=0 原段 + k=1 偏移段）= 4 事件，轮跨度 200ms。
+    /// LoopStart/LoopEnd 编辑标记展开（expand 集成，v2 配对语义）：
+    /// [LoopStart(2), Motion@0, Button@100, LoopEnd] -> 段重复 2 次
+    /// （k=0 原段 + k=1 偏移段）= 4 事件，轮跨度 200ms。
     #[test]
     fn scheduler_loop_marker_expanded() {
         let events = vec![
+            RecordEvent::LoopStart { count: 2 },
             motion(0),
             button(100),
-            RecordEvent::Loop { count: 2 },
+            RecordEvent::LoopEnd,
         ];
         let s = PlayScheduler::new(&plan(events, 1));
         assert_eq!(s.round_plan.len(), 4);

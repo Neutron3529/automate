@@ -18,7 +18,7 @@
 //!
 //! ```json
 //! {
-//!   "version": 1,
+//!   "version": 2,
 //!   "loop": 3,
 //!   "events": [ { "Motion": { "x": 1.0, "y": 2.0, "delta_ms": 0, "interp": false } }, ... ],
 //!   "pacing": 1.0
@@ -264,7 +264,7 @@ mod tests {
         assert!(parse_batch_plan("not json").is_err());
         // events 类型错误（delta_ms 是字符串）。
         assert!(parse_batch_plan(
-            r#"{"version":1,"loop":1,"events":[{"Motion":{"x":1.0,"y":2.0,"delta_ms":"oops","interp":false}}]}"#
+            r#"{"version":2,"loop":1,"events":[{"Motion":{"x":1.0,"y":2.0,"delta_ms":"oops","interp":false}}]}"#
         )
         .is_err());
     }
