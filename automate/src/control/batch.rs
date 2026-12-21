@@ -639,7 +639,10 @@ fn inject_event(app: &ControlledApp, ev: &RecordEvent, cursor: &mut (f64, f64)) 
         | RecordEvent::LoopStart { .. }
         | RecordEvent::LoopEnd
         | RecordEvent::ScaleGap { .. }
-        | RecordEvent::InterpMotion { .. } => Ok(()),
+        | RecordEvent::InterpMotion { .. }
+        // Click 在 expand 阶段已展开成 motion + press + release（按钮修复），
+        // 到此不会剩余；防御性忽略。
+        | RecordEvent::Click { .. } => Ok(()),
     }
 }
 

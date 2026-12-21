@@ -18,7 +18,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use crate::types::{KeyCombo, RecordEvent, Recording, RECORDING_VERSION};
+use crate::types::{KeyCombo, RecordEvent, Recording, CLICK_PRESS_DELAY_MS, RECORDING_VERSION};
 
 /// Motion 插值每步毫秒数（60fps 帧率）。
 const INTERP_STEP_MS: f64 = 16.0;
@@ -154,6 +154,37 @@ pub fn expand(events: &[RecordEvent]) -> Vec<PlannedEvent> {
                 });
                 acc += dur;
             }
+            // Click（按钮修复，主人 2026-12-21）：click 开始时刻 t = acc +
+            // delta（与上一事件间隔）；展开成 motion @ t -> press @ t +
+            // min(CLICK_PRESS_DELAY_MS, dur/3) -> release @ t + dur；acc 推进
+            // t + dur（click 占据 duration 时间，下一事件基准）。
+            RecordEvent::Click { btn, x, y, duration_ms, delta_ms } => {
+                let dur = *duration_ms as f64 * gap_scale as f64;
+                let t = if first {
+                    0.0
+                } else {
+                    acc + *delta_ms as f64 * gap_scale as f64
+                };
+                // press 延迟 = min(10ms, duration/3)（dur 已乘 gap_scale）。
+                let press_gap = (CLICK_PRESS_DELAY_MS as f64).min(dur / 3.0);
+                // press 之前先发 motion 到点击坐标。
+                out.push(PlannedEvent {
+                    event: RecordEvent::Motion { x: *x, y: *y, delta_ms: 0, interp: false },
+                    t_ms: t,
+                });
+                // press @ t + press_gap。
+                out.push(PlannedEvent {
+                    event: RecordEvent::Button { btn: *btn, pressed: true, delta_ms: 0, pos: Some([*x, *y]) },
+                    t_ms: t + press_gap,
+                });
+                // release @ t + dur。
+                out.push(PlannedEvent {
+                    event: RecordEvent::Button { btn: *btn, pressed: false, delta_ms: 0, pos: Some([*x, *y]) },
+                    t_ms: t + dur,
+                });
+                first = false;
+                acc = t + dur;
+            }
             _ => {
                 // delta 语义（主人需求 2026-12-21 ①）：delta_ms = 与上一事件的时间
                 // 增量；第一个事件 t=0（其 delta ≈ 0，与录制起点间隔可忽略）。
@@ -272,6 +303,14 @@ fn zero_delta(ev: &RecordEvent) -> RecordEvent {
         // InterpMotion 的 duration_ms 是它自己的时间属性（插值持续时间），
         // 复制段时保持原值（不能置 0，否则插值瞬间完成）。
         RecordEvent::InterpMotion { .. } => ev.clone(),
+        // Click 的 duration_ms 同理保留（置 0 会瞬间 release）；delta 置 0。
+        RecordEvent::Click { btn, x, y, duration_ms, .. } => RecordEvent::Click {
+            btn: *btn,
+            x: *x,
+            y: *y,
+            duration_ms: *duration_ms,
+            delta_ms: 0,
+        },
         RecordEvent::LoopStart { .. } | RecordEvent::LoopEnd | RecordEvent::ScaleGap { .. } => ev.clone(),
     }
 }
@@ -360,6 +399,7 @@ fn inject_plan(
             RecordEvent::Mark { .. } => {} // 标记不注入（编辑/裁剪用）
             RecordEvent::LoopStart { .. } | RecordEvent::LoopEnd | RecordEvent::ScaleGap { .. } => {} // 展开阶段已处理
             RecordEvent::InterpMotion { .. } => {} // 展开阶段已消费（插值 motion 已展开）
+            RecordEvent::Click { .. } => {} // 展开阶段已消费（展开成 motion + press + release）
         }
     }
     Ok(())
@@ -561,5 +601,68 @@ mod tests {
             ],
             "pos 有的先 motion 再 button；pos=None 用光标"
         );
+    }
+
+    /// Click 展开（按钮修复）：Click(duration=100, delta=50) -> motion @ t、
+    /// press @ t + min(10, 100/3)=t+10、release @ t + 100；click 开始时刻
+    /// t = 上一事件 acc + delta。
+    #[test]
+    fn click_expands_motion_press_release() {
+        let rec = Recording {
+            version: RECORDING_VERSION,
+            events: vec![
+                RecordEvent::Motion { x: 0.0, y: 0.0, delta_ms: 0, interp: false },
+                RecordEvent::Click { btn: 0x110, x: 50.0, y: 60.0, duration_ms: 100, delta_ms: 50 },
+            ],
+            pacing: 1.0,
+        };
+        let plan = expand(&rec.events);
+        // 普通 motion@0 + Click 展开 3 事件。
+        assert_eq!(plan.len(), 4, "{:?}", plan);
+        assert_eq!(plan[0].t_ms, 0.0);
+        // click 开始 @ acc(0) + delta(50) = 50：motion(50,60)。
+        assert_eq!(plan[1].t_ms, 50.0);
+        assert!(matches!(plan[1].event, RecordEvent::Motion { x: 50.0, y: 60.0, .. }));
+        // press @ 50 + min(10, 100/3=33.3) = 60。
+        assert_eq!(plan[2].t_ms, 60.0);
+        assert!(matches!(plan[2].event, RecordEvent::Button { pressed: true, .. }));
+        // release @ 50 + 100 = 150。
+        assert_eq!(plan[3].t_ms, 150.0);
+        assert!(matches!(plan[3].event, RecordEvent::Button { pressed: false, .. }));
+    }
+
+    /// Click 短按：duration=15 -> press_gap = min(10, 15/3=5) = 5（短按不让
+    /// press 拖到 release 之后）。
+    #[test]
+    fn click_short_press_gap() {
+        let rec = Recording {
+            version: RECORDING_VERSION,
+            events: vec![RecordEvent::Click { btn: 0x110, x: 0.0, y: 0.0, duration_ms: 15, delta_ms: 0 }],
+            pacing: 1.0,
+        };
+        let plan = expand(&rec.events);
+        assert_eq!(plan.len(), 3);
+        // 首个事件 t=0：motion@0、press@0+min(10,5)=5、release@0+15=15。
+        assert_eq!(plan[1].t_ms, 5.0, "短按 press 延迟 = min(10, dur/3) = 5");
+        assert_eq!(plan[2].t_ms, 15.0);
+    }
+
+    /// Click 后续事件的时间基准：click 占据 duration 时间，下一事件从
+    /// click 开始 + duration 起算 delta。
+    #[test]
+    fn click_advances_acc_by_duration() {
+        let rec = Recording {
+            version: RECORDING_VERSION,
+            events: vec![
+                RecordEvent::Click { btn: 0x110, x: 0.0, y: 0.0, duration_ms: 100, delta_ms: 0 },
+                RecordEvent::Motion { x: 10.0, y: 10.0, delta_ms: 200, interp: false },
+            ],
+            pacing: 1.0,
+        };
+        let plan = expand(&rec.events);
+        // click：motion@0、press@10、release@100；acc 推进到 100。
+        // 后续 motion @ 100 + 200 = 300。
+        assert_eq!(plan.len(), 4);
+        assert_eq!(plan[3].t_ms, 300.0);
     }
 }

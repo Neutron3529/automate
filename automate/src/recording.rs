@@ -42,7 +42,7 @@ pub use rec_core::{
     // 批量指令（rec 架构重构阶段 2：rec-gui -> automate 回放协议，见 rec_core::batch）。
     batch::{BatchPlan, BatchPlanError, LoopCount},
     keycode_to_key,
-    set_delta_ms, set_interp, set_loop_count, set_pacing, set_scale_gap, shift_ts, trim, trim_motion_to_interp, validate,
+    set_delta_ms, set_interp, merge_clicks, set_loop_count, set_pacing, set_scale_gap, shift_ts, trim, trim_motion_to_interp, validate,
     event_summary, delete_event, insert_event, move_event,
 };
 

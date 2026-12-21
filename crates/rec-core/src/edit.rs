@@ -133,7 +133,8 @@ pub fn shift_ts(rec: &mut Recording, delta_ms: i64) {
             RecordEvent::Motion { delta_ms: d, .. }
             | RecordEvent::Button { delta_ms: d, .. }
             | RecordEvent::Key { delta_ms: d, .. }
-            | RecordEvent::Mark { delta_ms: d, .. } => {
+            | RecordEvent::Mark { delta_ms: d, .. }
+            | RecordEvent::Click { delta_ms: d, .. } => {
                 *d = if delta_ms >= 0 {
                     d.saturating_add(delta_ms as u64)
                 } else {
@@ -295,6 +296,115 @@ pub fn trim_motion_to_interp(
     ))
 }
 
+// ------------------------------------------------------------------ 点击合并（按钮修复）
+
+/// 点击合并（按钮修复，主人 2026-12-21）：把连续的 Button press/release
+/// 事件配对去重合并成 Click 指令。
+///
+/// 背景：录制的输入源对一次点击可能发多次 button 事件（press×2 + release×2，
+/// 重复条 delta≈0，主人录制文件实测；根因在输入本身，非录制链路缺陷）；
+/// 本函数把重复的 press/release 去重，并把配对好的 press/release 合并成
+/// 单个 Click 指令（回放语义见 [`crate::types::RecordEvent::Click`]）。
+///
+/// 规则：
+/// 1. 生效区域 range = Some((a, b)) 选区闭区间；None = 全部。
+/// 2. 扫描生效区域，把「连续 Button 事件」（中间无其他类型事件）分成点击组；
+///    press/release 之间有 Motion 的（drag）被 Motion 打断、天然不在同组，
+///    不合并（drag 处理见近期 TODO）。
+/// 3. 组内去重：连续相同 (btn, pressed) 的事件只保留第一个（press×2 →
+///    press、release×2 → release）。
+/// 4. 去重后按顺序配对：第 k 个 press 配第 k 个 release，每对合并成一个
+///    Click——btn/坐标取 press（主人裁定：press/release 坐标不一致时以
+///    press 为准；press 无 pos 时回溯最近 Motion），duration_ms = release
+///    的 delta_ms（按压持续时间），delta_ms = press 的 delta_ms（与上一事件
+///    间隔）。落单（奇数个）的 press/release 保留原样不合并。
+///
+/// 返回 Ok(合并描述) / Err(无法合并的原因)。
+pub fn merge_clicks(rec: &mut Recording, range: Option<(usize, usize)>) -> Result<String, String> {
+    let n = rec.events.len();
+    if n == 0 {
+        return Err("录制为空，无法合并点击".into());
+    }
+    let (a, b) = range.unwrap_or((0, n - 1));
+    if a > b || b >= n {
+        return Err(format!("选区范围非法: [{a}, {b}]（共 {n} 事件）"));
+    }
+    let mut out: Vec<RecordEvent> = Vec::with_capacity(n);
+    // 段外前缀。
+    out.extend_from_slice(&rec.events[..a]);
+    let mut i = a;
+    let mut deduped = 0usize;
+    let mut merged = 0usize;
+    while i <= b {
+        if !matches!(rec.events[i], RecordEvent::Button { .. }) {
+            out.push(rec.events[i].clone());
+            i += 1;
+            continue;
+        }
+        // 收集连续 Button 事件组 [i, j)（中间无其他类型事件）。
+        let mut j = i;
+        while j <= b && matches!(rec.events[j], RecordEvent::Button { .. }) {
+            j += 1;
+        }
+        // 组内去重：连续相同 (btn, pressed) 只保留第一个。
+        let mut dedup: Vec<(usize, RecordEvent)> = Vec::new();
+        let mut last_key: Option<(u32, bool)> = None;
+        for (k, ev) in rec.events[i..j].iter().enumerate() {
+            let (btn, pressed) = match ev {
+                RecordEvent::Button { btn, pressed, .. } => (*btn, *pressed),
+                _ => unreachable!(),
+            };
+            if last_key == Some((btn, pressed)) {
+                deduped += 1;
+                continue;
+            }
+            last_key = Some((btn, pressed));
+            dedup.push((i + k, ev.clone()));
+        }
+        // 配对 press+release -> Click（第 k 个 press 配第 k 个 release）。
+        let mut k = 0;
+        while k < dedup.len() {
+            let press_is_press = matches!(dedup[k].1, RecordEvent::Button { pressed: true, .. });
+            let next_is_release = k + 1 < dedup.len()
+                && matches!(dedup[k + 1].1, RecordEvent::Button { pressed: false, .. });
+            if press_is_press && next_is_release {
+                let (press_idx, press_ev) = &dedup[k];
+                let release_delta = match &dedup[k + 1].1 {
+                    RecordEvent::Button { delta_ms, .. } => *delta_ms,
+                    _ => unreachable!(),
+                };
+                // 坐标以 press 为准（主人裁定：press/release 不一致时取 press；
+                // press 无 pos 时 mouse_pos_at 回溯最近 Motion）。
+                let (btn, press_delta, x, y) = match press_ev {
+                    RecordEvent::Button { btn, delta_ms, .. } => {
+                        let (x, y) = mouse_pos_at(&rec.events, *press_idx).unwrap_or((0.0, 0.0));
+                        (*btn, *delta_ms, x, y)
+                    }
+                    _ => unreachable!(),
+                };
+                out.push(RecordEvent::Click {
+                    btn,
+                    x,
+                    y,
+                    duration_ms: release_delta,
+                    delta_ms: press_delta,
+                });
+                merged += 1;
+                k += 2;
+                continue;
+            }
+            // 落单（后面没有配对的 release）：保留原样。
+            out.push(dedup[k].1.clone());
+            k += 1;
+        }
+        i = j;
+    }
+    // 段外后缀。
+    out.extend_from_slice(&rec.events[b + 1..]);
+    rec.events = out;
+    Ok(format!("点击合并完成：去重 {deduped} 个重复事件、配对合并 {merged} 个 Click"))
+}
+
 /// 事件 k 发生时的鼠标位置：Button 自带 pos（v2，主人 BUG 2）优先取自身坐标；
 /// 其余（Key press 等无坐标字段）取事件 k 之前（不含 k）最近的 Motion 坐标。
 fn mouse_pos_at(events: &[RecordEvent], k: usize) -> Option<(f64, f64)> {
@@ -388,6 +498,9 @@ pub fn event_summary(ev: &RecordEvent) -> String {
             },
             if *pressed { "press" } else { "release" }
         ),
+        RecordEvent::Click { btn, x, y, duration_ms, delta_ms } => format!(
+            "Click btn={btn} @({x:.1},{y:.1}) dur{duration_ms}ms Δ{delta_ms}ms"
+        ),
         RecordEvent::LoopStart { count } => format!("Loop 开始 x{count}"),
         RecordEvent::LoopEnd => "Loop 结束".to_string(),
         RecordEvent::ScaleGap { factor } => format!("ScaleGap x{factor}"),
@@ -437,6 +550,10 @@ mod tests {
     /// 带坐标的 Button press（v2 pos；裁剪锚点优先用自身坐标）。
     fn button_at(d: u64, x: f64, y: f64) -> RecordEvent {
         RecordEvent::Button { btn: 0x110, pressed: true, delta_ms: d, pos: Some([x, y]) }
+    }
+    /// Button release（pressed=false；按钮修复合并用）。
+    fn release(d: u64) -> RecordEvent {
+        RecordEvent::Button { btn: 0x110, pressed: false, delta_ms: d, pos: None }
     }
     fn rec(events: Vec<RecordEvent>) -> Recording {
         Recording { version: RECORDING_VERSION, events, pacing: 1.0 }
@@ -628,5 +745,103 @@ mod tests {
     #[test]
     fn tapped_event_unaffected() {
         let _ = TappedEvent::Motion { x: 0.0, y: 0.0 };
+    }
+
+    // ------------------------------------------------------------------ 按钮修复（merge_clicks）
+
+    /// 基本合并：[press(Δ0,pos=(10,20)), release(Δ100)] -> 1 个 Click
+    /// （坐标以 press 为准、duration=release 的 delta、delta=press 的 delta）。
+    #[test]
+    fn merge_clicks_basic() {
+        let mut r = rec(vec![button_at(0, 10.0, 20.0), release(100)]);
+        let msg = merge_clicks(&mut r, None).unwrap();
+        assert!(msg.contains("1 个 Click"), "{msg}");
+        assert_eq!(r.events.len(), 1);
+        match &r.events[0] {
+            RecordEvent::Click { btn, x, y, duration_ms, delta_ms } => {
+                assert_eq!(*btn, 0x110);
+                assert_eq!((*x, *y), (10.0, 20.0), "坐标以 press 为准");
+                assert_eq!(*duration_ms, 100);
+                assert_eq!(*delta_ms, 0);
+            }
+            e => panic!("expected Click, got {e:?}"),
+        }
+    }
+
+    /// 重复去重合并：[press×2, release×2]（主人录制的重复模式）-> 去重 2 个
+    /// + 合并 1 个 Click（duration 取去重后 release 的 delta=106）。
+    #[test]
+    fn merge_clicks_dedup() {
+        let mut r = rec(vec![
+            button_at(0, 10.0, 20.0),
+            button_at(0, 10.0, 20.0), // 重复 press
+            release(106),
+            release(0), // 重复 release
+        ]);
+        let msg = merge_clicks(&mut r, None).unwrap();
+        assert!(msg.contains("去重 2 个"), "{msg}");
+        assert!(msg.contains("1 个 Click"), "{msg}");
+        assert_eq!(r.events.len(), 1);
+        match &r.events[0] {
+            RecordEvent::Click { duration_ms, delta_ms, .. } => {
+                assert_eq!(*duration_ms, 106);
+                assert_eq!(*delta_ms, 0);
+            }
+            e => panic!("expected Click, got {e:?}"),
+        }
+    }
+
+    /// drag 不合并：press/release 之间有 motion -> 被 motion 打断不在同组，
+    /// 原样保留（drag 处理见近期 TODO）。
+    #[test]
+    fn merge_clicks_drag_not_merged() {
+        let mut r = rec(vec![button_at(0, 10.0, 20.0), motion(15.0, 25.0, 5), release(100)]);
+        let msg = merge_clicks(&mut r, None).unwrap();
+        assert!(msg.contains("0 个 Click"), "{msg}");
+        assert_eq!(r.events.len(), 3, "drag 不合并，原样保留");
+    }
+
+    /// 双击：[press, release, press, release]（无重复）-> 2 个 Click。
+    #[test]
+    fn merge_clicks_double_click() {
+        let mut r = rec(vec![button_at(0, 10.0, 20.0), release(50), button_at(30, 10.0, 20.0), release(60)]);
+        let msg = merge_clicks(&mut r, None).unwrap();
+        assert!(msg.contains("2 个 Click"), "{msg}");
+        assert_eq!(r.events.len(), 2);
+        assert!(matches!(r.events[0], RecordEvent::Click { .. }));
+        assert!(matches!(r.events[1], RecordEvent::Click { .. }));
+    }
+
+    /// 落单：[press, release, press] -> 第 1 对合并 Click，最后 press 落单保留。
+    #[test]
+    fn merge_clicks_unpaired_press_kept() {
+        let mut r = rec(vec![button_at(0, 10.0, 20.0), release(50), button_at(30, 10.0, 20.0)]);
+        merge_clicks(&mut r, None).unwrap();
+        assert_eq!(r.events.len(), 2);
+        assert!(matches!(r.events[0], RecordEvent::Click { .. }));
+        assert!(matches!(r.events[1], RecordEvent::Button { pressed: true, .. }));
+    }
+
+    /// 坐标以 press 为准（主人裁定）：press 与 release 坐标不一致时取 press。
+    #[test]
+    fn merge_clicks_press_pos_wins() {
+        let mut r = rec(vec![
+            button_at(0, 10.0, 20.0),
+            RecordEvent::Button { btn: 0x110, pressed: false, delta_ms: 100, pos: Some([99.0, 99.0]) },
+        ]);
+        merge_clicks(&mut r, None).unwrap();
+        match &r.events[0] {
+            RecordEvent::Click { x, y, .. } => assert_eq!((*x, *y), (10.0, 20.0), "坐标以 press 为准"),
+            e => panic!("expected Click, got {e:?}"),
+        }
+    }
+
+    /// 选区限制：range 外的事件不处理；选区内 release+press（顺序非 press 在前）
+    /// 不配对，原样保留。
+    #[test]
+    fn merge_clicks_respects_range() {
+        let mut r = rec(vec![button_at(0, 10.0, 20.0), release(50), button_at(30, 10.0, 20.0)]);
+        merge_clicks(&mut r, Some((1, 2))).unwrap();
+        assert_eq!(r.events.len(), 3, "选区内 release+press 不配对");
     }
 }
