@@ -31,6 +31,13 @@ pub const RECORDING_VERSION: u32 = 2;
 /// 默认回放速度倍率（录制端固定 1.0 = 原速；编辑/图形界面可改）。
 pub(crate) const DEFAULT_PACING: f32 = 1.0;
 
+/// Click 指令的 press 延迟上限（ms；主人按钮修复需求 2026-12-21：写入 consts）。
+///
+/// Click 回放语义：click 开始时刻先发 motion，经过 `min(此值, duration_ms/3)`
+/// 后发 press，duration_ms 结束时发 release——10ms 与 duration 的 1/3 取较小，
+/// 短按不会让 press 拖到 release 之后。
+pub const CLICK_PRESS_DELAY_MS: u64 = 10;
+
 // ------------------------------------------------------------------
 // 修饰键 / 组合键（自含实现，不依赖外部 bitflags；与 proxy/types.rs 位定义一致）
 // ------------------------------------------------------------------
@@ -183,6 +190,25 @@ pub enum RecordEvent {
     /// serde default：缺省 None（兼容手写/旧工具的无坐标 Button），回放退回
     /// 「最近 Motion 事件」维护的光标坐标（旧行为）。
     Button { btn: u32, pressed: bool, delta_ms: u64, #[serde(default, skip_serializing_if = "Option::is_none")] pos: Option<[f64; 2]> },
+    /// 点击指令（按钮修复，主人 2026-12-21：press/release 配对去重后合并成
+    /// 单个 click，替代录制的重复 press×2 + release×2）。
+    ///
+    /// 回放语义（[`crate::replay::expand`] 展开）：click 开始时刻先发
+    /// motion(x,y)，经过 min(CLICK_PRESS_DELAY_MS, duration_ms/3) 后发
+    /// press，duration_ms 结束时发 release。
+    ///
+    /// 字段来源（[`crate::edit::merge_clicks`] 合并）：btn/坐标取原 press
+    /// 事件；duration_ms = 原 release 事件的 delta_ms（按压持续时间）；
+    /// delta_ms = 原 press 事件的 delta_ms（与上一事件的时间间隔）。
+    Click {
+        btn: u32,
+        x: f64,
+        y: f64,
+        /// press 到 release 的持续时间。
+        duration_ms: u64,
+        /// 与上一事件的时间增量。
+        delta_ms: u64,
+    },
     /// 按键（KeyCombo：modifiers + keysym 名/字符；宿主内部 keysym -> keycode）。
     Key {
         combo: KeyCombo,
@@ -223,7 +249,8 @@ impl RecordEvent {
             RecordEvent::Motion { delta_ms, .. }
             | RecordEvent::Button { delta_ms, .. }
             | RecordEvent::Key { delta_ms, .. }
-            | RecordEvent::Mark { delta_ms, .. } => *delta_ms,
+            | RecordEvent::Mark { delta_ms, .. }
+            | RecordEvent::Click { delta_ms, .. } => *delta_ms,
             // InterpMotion 的时间属性 = 持续时间（占据 duration_ms 时间）。
             RecordEvent::InterpMotion { duration_ms, .. } => *duration_ms,
             RecordEvent::LoopStart { .. } | RecordEvent::LoopEnd | RecordEvent::ScaleGap { .. } => 0,
