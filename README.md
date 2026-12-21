@@ -44,13 +44,13 @@ cargo build --release --features x11 # 目前x11的支持并不完善，后续�
 | `AUTOMATE_FAKEHOME` | `FAKEHOME` | `/me/fakehome` | 沙箱/游戏配置 HOME |
 | `AUTOMATE_REAL_HOME` | `REAL_HOME` | `/home/neutron` | 真实家目录（fallback） |
 | `AUTOMATE_PORT_FILE_DIR` | `PORT_FILE_DIR` | `/me/fakehome/automate` | 端口/信息落盘根目录 |
-| `AUTOMATE_READ_ONLY_DIRS` | `READ_ONLY_DIRS` | `/game` | bwrap 只读挂载目录（冒号分隔多个） |
+| `AUTOMATE_READ_ONLY_DIRS` | `READ_ONLY_DIRS` | `/game=>/game` | bwrap 只读挂载映射（`src=>dst`，多个映射冒号分隔） |
 | `AUTOMATE_X11_SOCKET_DIR` | `x11::SOCKET_DIR` | `/me/fakehome/automate/x11` | bridge X server socket 目录（需 x11 feature） |
 | `AUTOMATE_X11_UNIX_DIR` | `x11::UNIX_DIR` | `/tmp/.X11-unix` | X11 协议标准 socket 目录（需 x11 feature） |
 
 示例（编译时覆盖沙箱路径）：
 ```bash
-AUTOMATE_FAKEHOME=/my/fakehome AUTOMATE_READ_ONLY_DIRS=/game:/opt/game \
+AUTOMATE_FAKEHOME=/my/fakehome AUTOMATE_READ_ONLY_DIRS=/game=>/game:/opt/game=>/mnt/game \
   cargo build --release
 ```
 

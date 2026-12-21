@@ -13,9 +13,9 @@
 //! 阶段 1（Wayland 路 + bwrap 沙箱）：
 //!   1. AutomateSeat::new（双路全开：proxy seat + bridge）；
 //!   2. seat.launch(test-client)（bwrap 沙箱：--dev-bind / / + --bind FAKEHOME +
-//!      --ro-bind /game + uid/gid）；
+//!      --ro-bind src dst 映射 + uid/gid）；
 //!   3. bwrap 沙箱验证（任务 5）：
-//!      - /proc/<bwrap_pid>/cmdline 含 bwrap + --dev-bind / / + /game（bwrap 参数生效）；
+//!      - /proc/<bwrap_pid>/cmdline 含 bwrap + --dev-bind / / + --ro-bind src dst（bwrap 参数生效）；
 //!      - ControlledApp.pid()（SO_PEERCRED 真身）!= bwrap_pid（真身非 bwrap）；
 //!      - 进程树穿透：bwrap_pid 递归子孙集合含 pid()（detect Wayland 路命中的依据）；
 //!   4. transport 观测 = Wayland（ControlledApp.transport() == NativeWayland）；
@@ -43,7 +43,7 @@ use std::{
 };
 
 use automate::{
-    consts::{FAKEHOME, parse_read_only_dirs},
+    consts::{FAKEHOME, parse_ro_bindings},
     proxy::{CapturedFrame, SeatConfig as ProxySeatConfig, Transport},
     seat::{AutomateSeat, LaunchCmd, LaunchOpts, SeatConfig},
 };
@@ -117,17 +117,21 @@ fn stage1_wayland(loop_signal: calloop::LoopSignal) {
     println!("[launch] bwrap_pid={bwrap_pid} real_pid(SO_PEERCRED)={real_pid} transport={:?}", app.transport());
 
     // -- bwrap 沙箱验证（任务 5）--
-    // 1. bwrap 参数生效：/proc/<bwrap_pid>/cmdline 含 bwrap + --dev-bind / / + 只读挂载目录。
+    // 1. bwrap 参数生效：/proc/<bwrap_pid>/cmdline 含 bwrap + --dev-bind / / + 只读映射。
     let cmdline = std::fs::read_to_string(format!("/proc/{bwrap_pid}/cmdline")).unwrap_or_default();
     let cmdline_args: Vec<&str> = cmdline.split('\0').filter(|s| !s.is_empty()).collect();
     let has_bwrap = cmdline_args.first().map(|s| s.contains("bwrap")).unwrap_or(false);
     let has_dev_bind = cmdline_args.windows(2).any(|w| w[0] == "--dev-bind" && w[1] == "/");
-    let ro_dirs: Vec<&str> = parse_read_only_dirs().collect();
-    let has_ro_dir = cmdline_args.iter().any(|s| ro_dirs.contains(s));
+    let ro_binds: Vec<(&str, &str)> = parse_ro_bindings().collect();
+    let has_ro_bind = ro_binds.iter().any(|(src, dst)| {
+        cmdline_args
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == *src && w[2] == *dst)
+    });
     let has_fakehome_bind = cmdline_args.windows(2).any(|w| w[0] == "--bind" && w[1] == FAKEHOME);
     println!("[bwrap] cmdline={:?}", &cmdline_args[..cmdline_args.len().min(9)]);
-    println!("[ok?] bwrap 参数生效: bwrap={has_bwrap} --dev-bind //=/{has_dev_bind} --bind FAKEHOME={has_fakehome_bind} readonly={has_ro_dir}");
-    assert!(has_bwrap && has_dev_bind && has_ro_dir && has_fakehome_bind, "bwrap 参数未生效");
+    println!("[ok?] bwrap 参数生效: bwrap={has_bwrap} --dev-bind //=/{has_dev_bind} --bind FAKEHOME={has_fakehome_bind} ro_bind={has_ro_bind}");
+    assert!(has_bwrap && has_dev_bind && has_ro_bind && has_fakehome_bind, "bwrap 参数未生效");
 
     // 2. SO_PEERCRED 真身 != bwrap pid（真身非 bwrap 主进程）。
     println!("[ok?] real_pid({real_pid}) != bwrap_pid({bwrap_pid}): {}", if real_pid != bwrap_pid { "OK" } else { "FAIL" });

@@ -15,7 +15,7 @@
 //! - 环境变量注入逻辑**委托 env.rs**（child_env 返回 map），本文件只调用：
 //!   bwrap 分支构造 envp = 父 env + map 覆盖（原 Command.envs 语义），no_sandbox
 //!   分支经 Command.envs；A/B 类语义集中在 env.rs，方便日改。
-//! - bwrap 参数（--dev-bind / / + --bind FAKEHOME REAL_HOME + --ro-bind /game /game）
+//! - bwrap 参数（--dev-bind / / + --bind FAKEHOME REAL_HOME + --ro-bind src dst 映射）
 //!   + uid/gid + process_group + stdio inherit + subreaper + 退出回收：全部保留。
 //! - pdeathsig 内联（主人问题 1，2026-12-21）：不再 spawn pdeathsig_wrapper 中间
 //!   进程，直接 fork 子进程内 prctl(PR_SET_PDEATHSIG, SIGTERM) 后 execve bwrap
@@ -34,7 +34,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use crate::consts::{FAKEHOME, REAL_HOME, parse_read_only_dirs};
+use crate::consts::{FAKEHOME, REAL_HOME, parse_ro_bindings};
 
 use tracing::{info, warn};
 
@@ -200,7 +200,7 @@ fn fork_spawn_bwrap(
     let bwrap_path = resolve_bwrap_path()?;
 
     // argv = bwrap + 挂载参数 + 目标命令行（原 wrapper arg 布局：bwrap
-    // --dev-bind / / --bind FAKEHOME REAL_HOME [--ro-bind dir dir]* + args）。
+    // --dev-bind / / --bind FAKEHOME REAL_HOME [--ro-bind src dst]* + args）。
     // argv[0] 保持 "bwrap"（程序名，与原 execvp 行为一致；execve 的 path 参数
     // 才是实际执行路径）。
     let mut c_argv: Vec<CString> = Vec::with_capacity(args.len() + 8);
@@ -211,10 +211,10 @@ fn fork_spawn_bwrap(
     c_argv.push(CString::new("--bind").expect("--bind"));
     c_argv.push(CString::new(FAKEHOME).expect("FAKEHOME"));
     c_argv.push(CString::new(REAL_HOME).expect("REAL_HOME"));
-    for dir in parse_read_only_dirs() {
+    for (src, dst) in parse_ro_bindings() {
         c_argv.push(CString::new("--ro-bind").expect("--ro-bind"));
-        c_argv.push(CString::new(dir).expect("dir"));
-        c_argv.push(CString::new(dir).expect("dir"));
+        c_argv.push(CString::new(src).expect("src"));
+        c_argv.push(CString::new(dst).expect("dst"));
     }
     for a in args {
         c_argv.push(CString::new(a.as_bytes()).expect("arg contains NUL"));

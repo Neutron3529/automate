@@ -42,16 +42,22 @@ pub fn default_capture_path() -> String {
     format!("{}/capture.png", PORT_FILE_DIR)
 }
 
-/// 沙箱只读挂载目录（launcher.rs 的 bwrap `--ro-bind` 源/目标；多个目录用冒号分隔，
-/// 经 [parse_read_only_dirs] 拆分）。编译时可用 AUTOMATE_READ_ONLY_DIRS 覆盖，未设置则用默认值。
+/// 沙箱只读挂载映射（launcher.rs 的 bwrap `--ro-bind src dst` 源/目标；格式
+/// `src1=>dst1:src2=>dst2`，每段「宿主路径=>沙箱路径」，多个映射用冒号分隔，
+/// 经 [parse_ro_bindings] 拆分）。编译时可用 AUTOMATE_READ_ONLY_DIRS 覆盖，
+/// 未设置则用默认值。
 pub const READ_ONLY_DIRS: &str = match option_env!("AUTOMATE_READ_ONLY_DIRS") {
     Some(v) => v,
-    None => "/game",
+    None => "/game=>/me/fakehome/game:/home/neutron/.rustup=>/me/fakehome/.rustup",
 };
 
-/// 把 READ_ONLY_DIRS 按冒号拆分成只读目录迭代器（过滤空段），供 bwrap 逐个 --ro-bind。
-pub fn parse_read_only_dirs() -> impl Iterator<Item = &'static str> {
-    READ_ONLY_DIRS.split(':').filter(|s| !s.is_empty())
+/// 把 READ_ONLY_DIRS 拆成 (宿主路径, 沙箱路径) 只读映射迭代器（过滤空段；每段按
+/// `=>` 拆分，缺 `=>` 的段跳过），供 bwrap 逐个 --ro-bind src dst。
+pub fn parse_ro_bindings() -> impl Iterator<Item = (&'static str, &'static str)> {
+    READ_ONLY_DIRS
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.split_once("=>"))
 }
 
 /// 目标退出后整组 SIGKILL 前的 grace 秒数默认值（debug::exit_grace 引用：
