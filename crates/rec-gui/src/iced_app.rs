@@ -503,7 +503,7 @@ impl App {
                     rec_core::edit::insert_event(
                         rec,
                         idx,
-                        RecordEvent::Motion { x: 0.0, y: 0.0, ts_ms: 0, interp: false },
+                        RecordEvent::Motion { x: 0.0, y: 0.0, delta_ms: 0, interp: false },
                     );
                     self.selected = Some(idx);
                     self.log(format!("插入 Motion @ {idx}"));
@@ -515,7 +515,7 @@ impl App {
                     rec_core::edit::insert_event(
                         rec,
                         idx,
-                        RecordEvent::Button { btn: BTN_LEFT, pressed: true, ts_ms: 0 },
+                        RecordEvent::Button { btn: BTN_LEFT, pressed: true, delta_ms: 0 },
                     );
                     self.selected = Some(idx);
                     self.log(format!("插入 Button(BTN_LEFT) @ {idx}"));
@@ -535,7 +535,7 @@ impl App {
                         RecordEvent::Key {
                             combo: KeyCombo { modifiers: ModMask::EMPTY, key },
                             pressed: true,
-                            ts_ms: 0,
+                            delta_ms: 0,
                         },
                     );
                     self.selected = Some(idx);
@@ -576,7 +576,7 @@ impl App {
                         .events
                         .iter()
                         .filter_map(|ev| match ev {
-                            RecordEvent::Mark { start, ts_ms } => Some((*start, *ts_ms)),
+                            RecordEvent::Mark { start, delta_ms } => Some((*start, *delta_ms)),
                             _ => None,
                         })
                         .collect();

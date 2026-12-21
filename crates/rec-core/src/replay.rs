@@ -108,11 +108,11 @@ pub struct PlannedEvent {
 pub fn expand(events: &[RecordEvent]) -> Vec<PlannedEvent> {
     let flat = loop_expand(events);
     // ScaleGap 间隔调整 + 时间递推：第一个事件 t=0；后续事件
-    // t = 上一事件 t + 原始间隔 × gap_scale（ScaleGap 更新 gap_scale，替换语义）。
+    // t = 上一事件 t + delta_ms × gap_scale（ScaleGap 更新 gap_scale，替换语义）。
     let mut out: Vec<PlannedEvent> = Vec::new();
     let mut gap_scale: f32 = 1.0;
     let mut acc: f64 = 0.0;
-    let mut prev: Option<u64> = None;
+    let mut first = true;
     for ev in flat {
         match &ev {
             RecordEvent::ScaleGap { factor } => {
@@ -120,14 +120,16 @@ pub fn expand(events: &[RecordEvent]) -> Vec<PlannedEvent> {
             }
             RecordEvent::Loop { .. } => {} // 展开阶段已处理，防御性跳过
             _ => {
-                let ts = ev.ts_ms();
-                let t = match prev {
-                    None => 0.0,
-                    Some(p) => acc + (ts.saturating_sub(p) as f64) * gap_scale as f64,
+                // delta 语义（主人需求 2026-12-21 ①）：delta_ms = 与上一事件的时间
+                // 增量；第一个事件 t=0（其 delta ≈ 0，与录制起点间隔可忽略）。
+                let t = if first {
+                    0.0
+                } else {
+                    acc + ev.delta_ms() as f64 * gap_scale as f64
                 };
                 out.push(PlannedEvent { event: ev, t_ms: t });
                 acc = t;
-                prev = Some(ts);
+                first = false;
             }
         }
     }
@@ -136,8 +138,10 @@ pub fn expand(events: &[RecordEvent]) -> Vec<PlannedEvent> {
 
 /// 循环展开：Loop{count} 把「此前到上一个 Loop」的段重复 count 次。
 ///
-/// 展开语义：原段本身算 1 次，重复段 ts 加偏移（= 段内 ts 跨度）保证时间
-/// 单调；空段或 count=0 的 Loop 直接丢弃。Loop/ScaleGap 标记不进输出。
+/// 展开语义：原段本身算 1 次；重复段第一个事件 delta 置 0（紧接上一段末尾，
+/// 段间无间隔），段内其余事件 delta 不变（段内相对间隔保持）；段后事件 delta
+/// 不变（接在最后复制段之后，保持原间隔、时间单调）。空段或 count=0 的 Loop
+/// 直接丢弃。Loop/ScaleGap 标记不进输出。
 fn loop_expand(events: &[RecordEvent]) -> Vec<RecordEvent> {
     let mut out: Vec<RecordEvent> = Vec::new();
     let mut seg_start = 0usize;
@@ -148,11 +152,14 @@ fn loop_expand(events: &[RecordEvent]) -> Vec<RecordEvent> {
             if seg.is_empty() || *count == 0 {
                 continue;
             }
-            let offset = segment_ts_span(seg);
             for k in 0..*count {
-                let off = offset.saturating_mul(k as u64);
-                for e in seg {
-                    out.push(shift_ts(e, off));
+                for (j, e) in seg.iter().enumerate() {
+                    if k == 0 || j > 0 {
+                        out.push(e.clone());
+                    } else {
+                        // 复制段第一个事件：delta 置 0（紧接上一段末尾）。
+                        out.push(zero_delta(e));
+                    }
                 }
             }
         }
@@ -162,38 +169,28 @@ fn loop_expand(events: &[RecordEvent]) -> Vec<RecordEvent> {
     out
 }
 
-/// 段内 ts 跨度（最后一个带 ts 的事件 ts - 第一个）；无带 ts 事件返回 0。
-fn segment_ts_span(seg: &[RecordEvent]) -> u64 {
-    let first = seg.iter().find_map(|e| e.has_ts().then(|| e.ts_ms()));
-    let last = seg.iter().rev().find_map(|e| e.has_ts().then(|| e.ts_ms()));
-    match (first, last) {
-        (Some(f), Some(l)) => l.saturating_sub(f),
-        _ => 0,
-    }
-}
-
-/// 复制事件并把 ts 加偏移（循环展开的重复段用；坐标/按钮/键内容不变）。
-fn shift_ts(ev: &RecordEvent, off: u64) -> RecordEvent {
+/// 复制事件并把 delta 置 0（循环展开的重复段首事件用；坐标/按钮/键内容不变）。
+fn zero_delta(ev: &RecordEvent) -> RecordEvent {
     match ev {
-        RecordEvent::Motion { x, y, ts_ms, interp } => RecordEvent::Motion {
+        RecordEvent::Motion { x, y, interp, .. } => RecordEvent::Motion {
             x: *x,
             y: *y,
-            ts_ms: ts_ms.saturating_add(off),
+            delta_ms: 0,
             interp: *interp,
         },
-        RecordEvent::Button { btn, pressed, ts_ms } => RecordEvent::Button {
+        RecordEvent::Button { btn, pressed, .. } => RecordEvent::Button {
             btn: *btn,
             pressed: *pressed,
-            ts_ms: ts_ms.saturating_add(off),
+            delta_ms: 0,
         },
-        RecordEvent::Key { combo, pressed, ts_ms } => RecordEvent::Key {
+        RecordEvent::Key { combo, pressed, .. } => RecordEvent::Key {
             combo: combo.clone(),
             pressed: *pressed,
-            ts_ms: ts_ms.saturating_add(off),
+            delta_ms: 0,
         },
-        RecordEvent::Mark { start, ts_ms } => RecordEvent::Mark {
+        RecordEvent::Mark { start, .. } => RecordEvent::Mark {
             start: *start,
-            ts_ms: ts_ms.saturating_add(off),
+            delta_ms: 0,
         },
         RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. } => ev.clone(),
     }
@@ -233,7 +230,7 @@ fn interp_expand(out: &[PlannedEvent]) -> Vec<PlannedEvent> {
                 event: RecordEvent::Motion {
                     x: x + (nx - x) * f,
                     y: y + (ny - y) * f,
-                    ts_ms: 0, // 插值点不保留原始 ts（回放用 t_ms）
+                    delta_ms: 0, // 插值点不保留原始 delta（回放用 t_ms）
                     interp: false,
                 },
                 t_ms: p.t_ms + span * f,

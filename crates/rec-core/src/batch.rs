@@ -20,7 +20,7 @@
 //! {
 //!   "version": 1,
 //!   "loop": 3,
-//!   "events": [ { "Motion": { "x": 1.0, "y": 2.0, "ts_ms": 0, "interp": false } }, ... ],
+//!   "events": [ { "Motion": { "x": 1.0, "y": 2.0, "delta_ms": 0, "interp": false } }, ... ],
 //!   "pacing": 1.0
 //! }
 //! ```
@@ -28,7 +28,7 @@
 //! - `version`：格式版本（当前与 [`RECORDING_VERSION`] 一致 = 1）。
 //! - `loop`：循环次数，非负整数；**0 = 无限循环**。Rust 侧用
 //!   `Option<NonZeroUsize>` 语义（[`LoopCount`]：None = 无限循环 / Some(n) = 循环 n 次）。
-//! - `events`：[`RecordEvent`] 序列（ts_ms 相对时间；sleep/goto 已由 rec-gui 展开）。
+//! - `events`：[`RecordEvent`] 序列（delta_ms 相对时间；sleep/goto 已由 rec-gui 展开）。
 //! - `pacing`：回放速度倍率（间隔倍率，与 Recording.pacing 同语义：1.0 = 原速，
 //!   >1 放慢，<1 加速）；缺省 1.0。
 
@@ -104,7 +104,7 @@ impl<'de> Deserialize<'de> for LoopCount {
 /// 批量指令：版本 + 循环次数 + 事件流 + 回放速度倍率。
 ///
 /// rec-gui 发送（单行紧凑 JSON），automate 指令处理子线程解析执行：
-/// loop 级循环展开（子线程）+ 按时间序调度（ts_ms × pacing）+ 模拟命令注入。
+/// loop 级循环展开（子线程）+ 按时间序调度（delta_ms × pacing）+ 模拟命令注入。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BatchPlan {
     /// 格式版本（当前与 [`RECORDING_VERSION`] 一致 = 1）。
@@ -114,9 +114,9 @@ pub struct BatchPlan {
     /// 字段名 `r#loop` 是 Rust 关键字转义，serde 序列化键名为 "loop"。
     #[serde(default)]
     pub r#loop: LoopCount,
-    /// 事件流（时间序；ts_ms 相对时间，sleep/goto 已由 rec-gui 展开）。
+    /// 事件流（时间序；delta_ms 相对时间，sleep/goto 已由 rec-gui 展开）。
     ///
-    /// 复用 [`RecordEvent`]（Motion/Button/Key + ts_ms；Loop/ScaleGap/Mark 编辑标记
+    /// 复用 [`RecordEvent`]（Motion/Button/Key + delta_ms；Loop/ScaleGap/Mark 编辑标记
     /// 也兼容——子线程展开时经 [`crate::replay::expand`] 消费）。
     pub events: Vec<RecordEvent>,
     /// 回放速度倍率（间隔倍率，与 [`Recording`] 的 pacing 同语义：1.0 = 原速，
@@ -190,12 +190,12 @@ mod tests {
     /// 最小事件样本（Motion + Button + Key，serde tag 默认形态）。
     fn sample_events() -> Vec<RecordEvent> {
         vec![
-            RecordEvent::Motion { x: 10.0, y: 20.0, ts_ms: 0, interp: false },
-            RecordEvent::Button { btn: BTN_LEFT, pressed: true, ts_ms: 100 },
+            RecordEvent::Motion { x: 10.0, y: 20.0, delta_ms: 0, interp: false },
+            RecordEvent::Button { btn: BTN_LEFT, pressed: true, delta_ms: 100 },
             RecordEvent::Key {
                 combo: KeyCombo { modifiers: ModMask::CTRL, key: "a".to_string() },
                 pressed: true,
-                ts_ms: 200,
+                delta_ms: 200,
             },
         ]
     }
@@ -203,7 +203,7 @@ mod tests {
     /// 完整 JSON 解析：version/loop/events/pacing 全字段。
     #[test]
     fn parse_full_json() {
-        let json = r#"{"version":1,"loop":3,"events":[{"Motion":{"x":10.0,"y":20.0,"ts_ms":0,"interp":false}}],"pacing":2.0}"#;
+        let json = r#"{"version":1,"loop":3,"events":[{"Motion":{"x":10.0,"y":20.0,"delta_ms":0,"interp":false}}],"pacing":2.0}"#;
         let plan = parse_batch_plan(json).unwrap();
         assert_eq!(plan.version, 1);
         assert_eq!(plan.r#loop.get(), Some(3));
@@ -227,7 +227,7 @@ mod tests {
     /// loop 缺省 -> 回放 1 次（兼容直接发 Recording JSON）；pacing 缺省 1.0。
     #[test]
     fn parse_defaults_loop_and_pacing() {
-        let json = r#"{"version":1,"events":[{"Motion":{"x":1.0,"y":2.0,"ts_ms":5,"interp":false}}]}"#;
+        let json = r#"{"version":1,"events":[{"Motion":{"x":1.0,"y":2.0,"delta_ms":5,"interp":false}}]}"#;
         let plan = parse_batch_plan(json).unwrap();
         assert_eq!(plan.r#loop.get(), Some(1));
         assert!((plan.pacing - 1.0).abs() < f32::EPSILON);
@@ -262,9 +262,9 @@ mod tests {
     #[test]
     fn parse_bad_json_errors() {
         assert!(parse_batch_plan("not json").is_err());
-        // events 类型错误（ts_ms 是字符串）。
+        // events 类型错误（delta_ms 是字符串）。
         assert!(parse_batch_plan(
-            r#"{"version":1,"loop":1,"events":[{"Motion":{"x":1.0,"y":2.0,"ts_ms":"oops","interp":false}}]}"#
+            r#"{"version":1,"loop":1,"events":[{"Motion":{"x":1.0,"y":2.0,"delta_ms":"oops","interp":false}}]}"#
         )
         .is_err());
     }
@@ -309,10 +309,10 @@ mod tests {
     #[test]
     fn parse_events_with_edit_markers() {
         let json = r#"{"version":1,"loop":1,"events":[
-            {"Motion":{"x":1.0,"y":2.0,"ts_ms":0,"interp":false}},
+            {"Motion":{"x":1.0,"y":2.0,"delta_ms":0,"interp":false}},
             {"Loop":{"count":2}},
             {"ScaleGap":{"factor":0.5}},
-            {"Mark":{"start":true,"ts_ms":0}}
+            {"Mark":{"start":true,"delta_ms":0}}
         ]}"#;
         let plan = parse_batch_plan(json).unwrap();
         assert_eq!(plan.events.len(), 4);

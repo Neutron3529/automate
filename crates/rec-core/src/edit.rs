@@ -80,34 +80,45 @@ pub fn set_pacing(rec: &mut Recording, pacing: f32) {
     rec.pacing = pacing;
 }
 
-/// 按时间范围裁剪：保留 [start_ms, end_ms] 内的带 ts 事件（Loop/ScaleGap 标记
-/// 在范围内保留，范围外丢弃）。用于 Mark 起终点裁剪。
+/// 按时间范围裁剪：保留 [start_ms, end_ms] 内的带 delta 事件（绝对时间 =
+/// 前缀累加 delta：第一个事件 = 0 起算）。Loop/ScaleGap 标记在范围内保留，
+/// 范围外丢弃；无 delta 标记全保留（保守，与旧行为一致）。用于 Mark 起终点裁剪。
 pub fn trim(rec: &mut Recording, start_ms: u64, end_ms: u64) {
-    rec.events.retain(|ev| {
-        if !ev.has_ts() {
-            // 无 ts 标记：保留在裁剪后的段里（GUI 编辑时自行处理）；保守起见全保留。
-            return true;
+    let mut abs = 0u64;
+    let mut keep = Vec::with_capacity(rec.events.len());
+    for ev in &rec.events {
+        if !ev.has_delta() {
+            // 无 delta 标记（Loop/ScaleGap）：保留在裁剪后的段里（GUI 编辑时
+            // 自行处理）；保守起见全保留。
+            keep.push(ev.clone());
+            continue;
         }
-        let ts = ev.ts_ms();
-        ts >= start_ms && ts <= end_ms
-    });
+        abs = abs.saturating_add(ev.delta_ms());
+        if abs >= start_ms && abs <= end_ms {
+            keep.push(ev.clone());
+        }
+    }
+    rec.events = keep;
 }
 
-/// 把全部带 ts 事件的 ts 偏移 delta_ms（负值提前、正值推后；饱和不溢出）。
+/// 平移整个录制时间轴：第一个带 delta 事件的 delta 加 delta_ms（负值提前、
+/// 正值推后；饱和不溢出），其余事件 delta 不变——等价于旧「全部事件 ts 偏移」
+/// 的整段平移语义（delta 格式下只需动第一个事件）。
 pub fn shift_ts(rec: &mut Recording, delta_ms: i64) {
     for ev in &mut rec.events {
         match ev {
-            RecordEvent::Motion { ts_ms, .. }
-            | RecordEvent::Button { ts_ms, .. }
-            | RecordEvent::Key { ts_ms, .. }
-            | RecordEvent::Mark { ts_ms, .. } => {
-                *ts_ms = if delta_ms >= 0 {
-                    ts_ms.saturating_add(delta_ms as u64)
+            RecordEvent::Motion { delta_ms: d, .. }
+            | RecordEvent::Button { delta_ms: d, .. }
+            | RecordEvent::Key { delta_ms: d, .. }
+            | RecordEvent::Mark { delta_ms: d, .. } => {
+                *d = if delta_ms >= 0 {
+                    d.saturating_add(delta_ms as u64)
                 } else {
-                    ts_ms.saturating_sub(delta_ms.unsigned_abs())
+                    d.saturating_sub(delta_ms.unsigned_abs())
                 };
+                break; // 只平移第一个带 delta 事件（整段平移）。
             }
-            RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. } => {}
+            RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. } => continue,
         }
     }
 }
@@ -116,9 +127,9 @@ pub fn shift_ts(rec: &mut Recording, delta_ms: i64) {
 /// - 版本合法（== RECORDING_VERSION）
 /// - pacing >= 0
 /// - Loop/ScaleGap 标记位置合理（非首事件）
-/// - 带 ts 事件大致单调（允许标记乱序？保守：只警告不阻断，返回错误列表）
 ///
-/// 返回空 vec = 校验通过。
+/// 返回空 vec = 校验通过。（时间单调性检查已移除：delta 语义下 delta_ms 本身
+/// 非负，累加时间天然单调，见 DESIGN.md 3.10 时间增量格式。）
 pub fn validate(rec: &Recording) -> Vec<String> {
     let mut errs = Vec::new();
     if rec.version != crate::types::RECORDING_VERSION {
@@ -132,37 +143,22 @@ pub fn validate(rec: &Recording) -> Vec<String> {
     {
         errs.push("first event is a marker (Loop/ScaleGap) with no preceding segment".into());
     }
-    // ts 单调性：只检查带 ts 事件（标记/插值点可例外，宽松）。
-    let mut last_ts: Option<u64> = None;
-    for ev in &rec.events {
-        if !ev.has_ts() {
-            continue;
-        }
-        let ts = ev.ts_ms();
-        if let Some(l) = last_ts
-            && ts < l
-        {
-            errs.push(format!("event ts not monotonic: {ts} < {l}"));
-            break;
-        }
-        last_ts = Some(ts);
-    }
     errs
 }
 
 /// 事件摘要（GUI 列表展示用）：类型 + 关键字段 + ts。
 pub fn event_summary(ev: &RecordEvent) -> String {
     match ev {
-        RecordEvent::Motion { x, y, ts_ms, interp } => format!(
-            "Motion ({x:.1}, {y:.1}) @ {ts_ms}ms{}",
+        RecordEvent::Motion { x, y, delta_ms, interp } => format!(
+            "Motion ({x:.1}, {y:.1}) Δ{delta_ms}ms{}",
             if *interp { " [interp]" } else { "" }
         ),
-        RecordEvent::Button { btn, pressed, ts_ms } => format!(
-            "Button btn={btn} {} @ {ts_ms}ms",
+        RecordEvent::Button { btn, pressed, delta_ms } => format!(
+            "Button btn={btn} {} Δ{delta_ms}ms",
             if *pressed { "press" } else { "release" }
         ),
-        RecordEvent::Key { combo, pressed, ts_ms } => format!(
-            "Key {} {} @ {ts_ms}ms",
+        RecordEvent::Key { combo, pressed, delta_ms } => format!(
+            "Key {} {} Δ{delta_ms}ms",
             if combo.modifiers.bits() == 0 {
                 combo.key.clone()
             } else {
@@ -172,8 +168,8 @@ pub fn event_summary(ev: &RecordEvent) -> String {
         ),
         RecordEvent::Loop { count } => format!("Loop x{count}"),
         RecordEvent::ScaleGap { factor } => format!("ScaleGap x{factor}"),
-        RecordEvent::Mark { start, ts_ms } => format!(
-            "Mark {} @ {ts_ms}ms",
+        RecordEvent::Mark { start, delta_ms } => format!(
+            "Mark {} Δ{delta_ms}ms",
             if *start { "start" } else { "end" }
         ),
     }

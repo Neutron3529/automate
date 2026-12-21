@@ -56,8 +56,10 @@ pub enum RecCommand {
 pub struct Recorder {
     state: RecState,
     events: Vec<RecordEvent>,
-    /// 录制起点（第一个记录事件时刻，ts_ms 相对基准）。
+/// 录制起点（第一个记录事件时刻，绝对毫秒基准）。
     start: Option<Instant>,
+    /// 上一个已记录事件的绝对毫秒（delta_ms 增量计算基准；初始 0 = 录制起点）。
+    last_abs_ms: u64,
     /// 最近一次 Motion 坐标（Arming 态 Motion 不记录，但坐标仍跟踪）。
     last_motion: (f64, f64),
     /// 事件流里最近一次已记录 Motion 的坐标（Button 前是否需要补 Motion 用）。
@@ -73,6 +75,7 @@ impl Recorder {
             state: RecState::Idle,
             events: Vec::new(),
             start: None,
+            last_abs_ms: 0,
             last_motion: (0.0, 0.0),
             last_recorded_motion: None,
             mods: Vec::new(),
@@ -138,6 +141,7 @@ impl Recorder {
                     self.state = RecState::Arming;
                     self.events.clear();
                     self.start = None;
+                    self.last_abs_ms = 0;
                     self.last_motion = (0.0, 0.0);
                     self.last_recorded_motion = None;
                     self.mods.clear();
@@ -145,9 +149,10 @@ impl Recorder {
             }
             RecCommand::MarkStart | RecCommand::MarkEnd => {
                 if self.state == RecState::Recording {
+                    let delta = self.take_delta();
                     self.events.push(RecordEvent::Mark {
                         start: matches!(cmd, RecCommand::MarkStart),
-                        ts_ms: self.now_ms(),
+                        delta_ms: delta,
                     });
                 }
                 // 非 Recording 态忽略。
@@ -176,7 +181,7 @@ impl Recorder {
             .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
     }
 
-    /// Arming 态第一个动作到达：转 Recording 态 + 记录起点（ts_ms 基准）。
+    /// Arming 态第一个动作到达：转 Recording 态 + 记录起点（绝对毫秒基准）。
     fn start_recording(&mut self) {
         if self.state != RecState::Recording {
             self.state = RecState::Recording;
@@ -189,10 +194,11 @@ impl Recorder {
         match ev {
             TappedEvent::Motion { x, y } => {
                 self.last_motion = (*x, *y);
+                let delta = self.take_delta();
                 self.events.push(RecordEvent::Motion {
                     x: *x,
                     y: *y,
-                    ts_ms: self.now_ms(),
+                    delta_ms: delta,
                     interp: false,
                 });
             }
@@ -202,18 +208,20 @@ impl Recorder {
                 // 光标基准——否则回放 Button 坐标 (0,0) 错位。Arming 态纯
                 // Motion 不记录，补的正是「触发点击时鼠标所在处」。
                 if self.last_recorded_motion != Some(self.last_motion) {
+                    let delta = self.take_delta();
                     self.events.push(RecordEvent::Motion {
                         x: self.last_motion.0,
                         y: self.last_motion.1,
-                        ts_ms: self.now_ms(),
+                        delta_ms: delta,
                         interp: false,
                     });
                     self.last_recorded_motion = Some(self.last_motion);
                 }
+                let delta = self.take_delta();
                 self.events.push(RecordEvent::Button {
                     btn: *btn,
                     pressed: *pressed,
-                    ts_ms: self.now_ms(),
+                    delta_ms: delta,
                 });
             }
             TappedEvent::Key { keycode, pressed } => {
@@ -222,10 +230,11 @@ impl Recorder {
                     modifiers: self.combo_mods(),
                     key: keycode_to_key(*keycode),
                 };
+                let delta = self.take_delta();
                 self.events.push(RecordEvent::Key {
                     combo,
                     pressed: *pressed,
-                    ts_ms: self.now_ms(),
+                    delta_ms: delta,
                 });
             }
         }
@@ -259,6 +268,18 @@ impl Recorder {
         self.start
             .map(|s| s.elapsed().as_millis() as u64)
             .unwrap_or(0)
+    }
+
+    /// 取当前绝对毫秒并更新增量基准：返回本事件与上一个事件的 delta_ms。
+    ///
+    /// 时间语义（主人需求 2026-12-21 ①）：record 不再记录绝对事件时间，而是
+    /// 记录本事件与上一个事件之间的时间增量；第一个事件 = 与录制起点的间隔
+    /// （≈0）。持续事件（sleep/InterpMotion）的增量即持续时间。
+    fn take_delta(&mut self) -> u64 {
+        let now = self.now_ms();
+        let delta = now.saturating_sub(self.last_abs_ms);
+        self.last_abs_ms = now;
+        delta
     }
 
     /// 组装待序列化的 Recording（pacing 录制端固定 1.0，编辑/图形界面日后改）。

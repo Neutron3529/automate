@@ -159,44 +159,48 @@ pub struct Recording {
 
 /// 录制事件（见 DESIGN.md 3.10）。
 ///
+/// 时间字段语义（主人需求 2026-12-21 ①）：`delta_ms` = 本事件与上一个事件之间
+/// 的时间增量（第一个事件 = 与录制起点的间隔）；对持续事件（sleep /
+/// InterpMotion 等）该字段即事件持续时间。
+///
 /// `interp` 只在 Motion 上出现：回放时在此事件与「下一个 Motion 事件」之间做
 /// 平滑插值（主人裁定②）。Loop/ScaleGap 是编辑指令标记，回放展开时消费掉。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RecordEvent {
     /// 鼠标移动（surface-local 坐标）。
-    Motion { x: f64, y: f64, ts_ms: u64, interp: bool },
+    Motion { x: f64, y: f64, delta_ms: u64, interp: bool },
     /// 按钮按下/抬起（btn 为 Linux input 码，如 BTN_LEFT）。
     /// 无坐标字段：回放用「最近 Motion 事件」维护的光标坐标（见 replay）。
-    Button { btn: u32, pressed: bool, ts_ms: u64 },
+    Button { btn: u32, pressed: bool, delta_ms: u64 },
     /// 按键（KeyCombo：modifiers + keysym 名/字符；宿主内部 keysym -> keycode）。
     Key {
         combo: KeyCombo,
         pressed: bool,
-        ts_ms: u64,
+        delta_ms: u64,
     },
     /// 循环标记：把此前到上一个 Loop 之间的事件重复 count 次（主人裁定②）。
-    /// 展开语义：原段本身算 1 次，重复段 ts 加偏移保证时间单调。
+    /// 展开语义：原段本身算 1 次，重复段整体时间偏移保证时间单调。
     Loop { count: usize },
     /// 间隔调整标记：把后续事件间隔乘以 factor（主人裁定②「减少点击间隔」）。
     ScaleGap { factor: f32 },
     /// 起终点标记（RecCommand::MarkStart/MarkEnd 插入；回放忽略，编辑/裁剪用）。
-    Mark { start: bool, ts_ms: u64 },
+    Mark { start: bool, delta_ms: u64 },
 }
 
 impl RecordEvent {
-    /// 事件时间戳（Loop/ScaleGap 无 ts，返回 0）。
-    pub fn ts_ms(&self) -> u64 {
+    /// 事件时间增量（Loop/ScaleGap 无 delta，返回 0）。
+    pub fn delta_ms(&self) -> u64 {
         match self {
-            RecordEvent::Motion { ts_ms, .. }
-            | RecordEvent::Button { ts_ms, .. }
-            | RecordEvent::Key { ts_ms, .. }
-            | RecordEvent::Mark { ts_ms, .. } => *ts_ms,
+            RecordEvent::Motion { delta_ms, .. }
+            | RecordEvent::Button { delta_ms, .. }
+            | RecordEvent::Key { delta_ms, .. }
+            | RecordEvent::Mark { delta_ms, .. } => *delta_ms,
             RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. } => 0,
         }
     }
 
-    /// 是否带时间戳（Loop/ScaleGap 标记无 ts）。
-    pub fn has_ts(&self) -> bool {
+    /// 是否带时间增量（Loop/ScaleGap 标记无 delta）。
+    pub fn has_delta(&self) -> bool {
         !matches!(self, RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. })
     }
 }

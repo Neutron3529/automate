@@ -1696,8 +1696,8 @@ mod tests {
         let mut rec = Recording {
             version: crate::recording::RECORDING_VERSION,
             events: vec![
-                crate::recording::RecordEvent::Motion { x: 1.0, y: 2.0, ts_ms: 0, interp: false },
-                crate::recording::RecordEvent::Button { btn: device::BTN_LEFT, pressed: true, ts_ms: 100 },
+                crate::recording::RecordEvent::Motion { x: 1.0, y: 2.0, delta_ms: 0, interp: false },
+                crate::recording::RecordEvent::Button { btn: device::BTN_LEFT, pressed: true, delta_ms: 100 },
             ],
             pacing: 2.0,
         };
@@ -1720,7 +1720,7 @@ mod tests {
     /// rec_to_batch_plan（loop=1 + pacing 缩放）。
     #[test]
     fn rec_replay_json_to_plan() {
-        let json = r#"{"version":1,"events":[{"Motion":{"x":1.0,"y":2.0,"ts_ms":0,"interp":false}}],"pacing":1.0}"#;
+        let json = r#"{"version":1,"events":[{"Motion":{"x":1.0,"y":2.0,"delta_ms":0,"interp":false}}],"pacing":1.0}"#;
         let mut rec: Recording = serde_json::from_str(json).unwrap();
         let plan = rec_to_batch_plan(&mut rec, 2.0);
         assert_eq!(plan.r#loop.get(), Some(1));

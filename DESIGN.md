@@ -470,9 +470,9 @@ pub struct Recording {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RecordEvent {
     /// 鼠标移动。interp=true 表示回放时在此事件与下一事件间做平滑插值（主人裁定②）。
-    Motion { x: f64, y: f64, ts_ms: u64, interp: bool },
-    Button { btn: u32, pressed: bool, ts_ms: u64 },
-    Key { combo: KeyCombo, pressed: bool, ts_ms: u64 },
+    Motion { x: f64, y: f64, delta_ms: u64, interp: bool },
+    Button { btn: u32, pressed: bool, delta_ms: u64 },
+    Key { combo: KeyCombo, pressed: bool, delta_ms: u64 },
     /// 循环标记：把此前到上一个 Loop 之间的事件重复 count 次（主人裁定②）。
     Loop { count: usize },
     /// 间隔调整标记：把后续事件间隔乘以 factor（主人裁定②「减少点击间隔」）。
@@ -658,7 +658,7 @@ rec arm  → Recorder 进 Arming 态（纯 Motion 不记录）
 app 收到真实输入（KWin → proxy 转发前）
   → AppConn tap 钩子 → Recorder::on_tap(TappedEvent)
   → Arming 态遇到第一个 Button/Key → 转 Recording 态，开始记录
-  → Recording 态：每个 TappedEvent 写入 Recording.events（surface-local 坐标 + ts_ms）
+  → Recording 态：每个 TappedEvent 写入 Recording.events（surface-local 坐标 + delta_ms（与上一事件的时间增量，见 3.10））
 rec mark → 插入 MarkStart/MarkEnd 标记
 rec stop → Recorder::save(JSON)
 ```

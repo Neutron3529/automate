@@ -645,10 +645,10 @@ mod tests {
 
     /// 最小事件样本。
     fn motion(ts: u64) -> RecordEvent {
-        RecordEvent::Motion { x: 1.0, y: 2.0, ts_ms: ts, interp: false }
+        RecordEvent::Motion { x: 1.0, y: 2.0, delta_ms: ts, interp: false }
     }
     fn button(ts: u64) -> RecordEvent {
-        RecordEvent::Button { btn: BTN_LEFT, pressed: true, ts_ms: ts }
+        RecordEvent::Button { btn: BTN_LEFT, pressed: true, delta_ms: ts }
     }
     /// 构造 BatchPlan（n = 0 即无限循环）。
     fn plan(events: Vec<RecordEvent>, n: usize) -> BatchPlan {
@@ -664,7 +664,9 @@ mod tests {
     /// （round_span = 200ms：round1 偏移 200ms），时间单调。
     #[test]
     fn scheduler_finite_loop_schedule() {
-        let p = plan(vec![motion(0), button(100), motion(200)], 2);
+        // delta 语义（主人需求 2026-12-21 ①）：构造参数 = 与上一事件的增量。
+        // round0：0/100/200ms（delta 0/100/100）；round1：+200ms 偏移 = 200/300/400ms。
+        let p = plan(vec![motion(0), button(100), motion(100)], 2);
         let mut s = PlayScheduler::new(&p);
         assert!(!s.is_empty());
         assert!(!s.finished());

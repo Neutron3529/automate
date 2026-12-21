@@ -176,13 +176,13 @@ fn test_arm_filter() {
             RecordEvent::Motion {
                 x: 7.0,
                 y: 7.0,
-                ts_ms: 0,
+                delta_ms: 0,
                 interp: false
             },
             RecordEvent::Button {
                 btn: BTN_LEFT,
                 pressed: true,
-                ts_ms: 0
+                delta_ms: 0
             },
         ],
         "arm 过滤 + 光标基准补 Motion 不符: {:?}",
@@ -213,27 +213,27 @@ fn test_mark() {
             RecordEvent::Motion {
                 x: 0.0,
                 y: 0.0,
-                ts_ms: 0,
+                delta_ms: 0,
                 interp: false
             },
             RecordEvent::Button {
                 btn: BTN_LEFT,
                 pressed: true,
-                ts_ms: 0
+                delta_ms: 0
             },
             RecordEvent::Mark {
                 start: true,
-                ts_ms: 0
+                delta_ms: 0
             },
             RecordEvent::Motion {
                 x: 1.0,
                 y: 2.0,
-                ts_ms: 0,
+                delta_ms: 0,
                 interp: false
             },
             RecordEvent::Mark {
                 start: false,
-                ts_ms: 0
+                delta_ms: 0
             },
         ],
         "mark 标记不符: {:?}",
@@ -268,18 +268,18 @@ fn test_loop() {
             RecordEvent::Motion {
                 x: 0.0,
                 y: 0.0,
-                ts_ms: 0,
+                delta_ms: 0,
                 interp: false,
             },
             RecordEvent::Button {
                 btn: BTN_LEFT,
                 pressed: true,
-                ts_ms: 5,
+                delta_ms: 5,
             },
             RecordEvent::Button {
                 btn: BTN_LEFT,
                 pressed: false,
-                ts_ms: 10,
+                delta_ms: 10,
             },
             RecordEvent::Loop { count: 2 },
         ],
@@ -313,19 +313,19 @@ fn test_scale_gap() {
             RecordEvent::Motion {
                 x: 0.0,
                 y: 0.0,
-                ts_ms: 0,
+                delta_ms: 0,
                 interp: false,
             },
             RecordEvent::Button {
                 btn: BTN_LEFT,
                 pressed: true,
-                ts_ms: 10,
+                delta_ms: 10,
             },
             RecordEvent::ScaleGap { factor: 0.5 },
             RecordEvent::Button {
                 btn: BTN_LEFT,
                 pressed: false,
-                ts_ms: 20,
+                delta_ms: 20,
             },
         ],
         pacing: 1.0,
@@ -352,13 +352,13 @@ fn test_interp() {
             RecordEvent::Motion {
                 x: 0.0,
                 y: 0.0,
-                ts_ms: 0,
+                delta_ms: 0,
                 interp: true,
             },
             RecordEvent::Motion {
                 x: 100.0,
                 y: 0.0,
-                ts_ms: 100,
+                delta_ms: 100,
                 interp: false,
             },
         ],

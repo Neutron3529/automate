@@ -100,8 +100,8 @@ mod tests {
         let rec = Recording {
             version: rec_core::RECORDING_VERSION,
             events: vec![
-                RecordEvent::Motion { x: 1.0, y: 2.0, ts_ms: 0, interp: true },
-                RecordEvent::Button { btn: 0x110, pressed: true, ts_ms: 100 },
+                RecordEvent::Motion { x: 1.0, y: 2.0, delta_ms: 0, interp: true },
+                RecordEvent::Button { btn: 0x110, pressed: true, delta_ms: 100 },
             ],
             pacing: 1.5,
         };
@@ -117,8 +117,8 @@ mod tests {
         let mut rec = Recording {
             version: rec_core::RECORDING_VERSION,
             events: vec![
-                RecordEvent::Motion { x: 1.0, y: 2.0, ts_ms: 0, interp: false },
-                RecordEvent::Button { btn: 0x110, pressed: true, ts_ms: 100 },
+                RecordEvent::Motion { x: 1.0, y: 2.0, delta_ms: 0, interp: false },
+                RecordEvent::Button { btn: 0x110, pressed: true, delta_ms: 100 },
                 RecordEvent::Loop { count: 2 },
             ],
             pacing: 1.0,
@@ -135,8 +135,8 @@ mod tests {
         rec_core::edit::set_pacing(&mut rec, 2.0);
         assert_eq!(rec.pacing, 2.0);
         // Mark 裁剪：加 Mark(50)/Mark(200)，trim(0, 150) 后 Motion/Loop/Mark(50) 保留，Mark(200) 删。
-        rec.events.push(RecordEvent::Mark { start: true, ts_ms: 50 });
-        rec.events.push(RecordEvent::Mark { start: false, ts_ms: 200 });
+        rec.events.push(RecordEvent::Mark { start: true, delta_ms: 50 });
+        rec.events.push(RecordEvent::Mark { start: false, delta_ms: 200 });
         rec_core::edit::trim(&mut rec, 0, 150);
         assert_eq!(rec.events.len(), 3);
         // 校验通过。

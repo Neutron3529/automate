@@ -264,9 +264,9 @@ fn main() {
         &replay_path,
         format!(
             r#"{{"version": {RECORDING_VERSION}, "events": [
-                {{"Motion": {{"x": 240.0, "y": 160.0, "ts_ms": 0, "interp": false}}}},
-                {{"Button": {{"btn": {BTN_LEFT}, "pressed": true, "ts_ms": 100}}}},
-                {{"Button": {{"btn": {BTN_LEFT}, "pressed": false, "ts_ms": 200}}}}
+                {{"Motion": {{"x": 240.0, "y": 160.0, "delta_ms": 0, "interp": false}}}},
+                {{"Button": {{"btn": {BTN_LEFT}, "pressed": true, "delta_ms": 100}}}},
+                {{"Button": {{"btn": {BTN_LEFT}, "pressed": false, "delta_ms": 200}}}}
             ], "pacing": 1.0}}"#
         ),
     )
@@ -284,7 +284,7 @@ fn main() {
     println!("\n== play 指令（批量指令 JSON，子线程异步回放）==");
     // 有限循环（loop=1）：Motion + Button 点击（与 rec replay 同款事件）。
     let play_json = format!(
-        r#"{{"version":{RECORDING_VERSION},"loop":1,"events":[{{"Motion":{{"x":240.0,"y":160.0,"ts_ms":0,"interp":false}}}},{{"Button":{{"btn":{BTN_LEFT},"pressed":true,"ts_ms":100}}}},{{"Button":{{"btn":{BTN_LEFT},"pressed":false,"ts_ms":200}}}}],"pacing":1.0}}"#
+        r#"{{"version":{RECORDING_VERSION},"loop":1,"events":[{{"Motion":{{"x":240.0,"y":160.0,"delta_ms":0,"interp":false}}}},{{"Button":{{"btn":{BTN_LEFT},"pressed":true,"delta_ms":100}}}},{{"Button":{{"btn":{BTN_LEFT},"pressed":false,"delta_ms":200}}}}],"pacing":1.0}}"#
     );
     let resp = client.send(&format!("play {play_json}"));
     println!("[play] submit -> {resp}");
