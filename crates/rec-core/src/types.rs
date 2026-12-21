@@ -18,8 +18,15 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 当前录制格式版本（Recording.version；不兼容旧 M/B-K 格式）。
-pub const RECORDING_VERSION: u32 = 1;
+/// 当前录制格式版本（Recording.version）。
+///
+/// 版本历史：
+/// - v1：初版结构化格式（ts_ms 绝对时间）；后改 delta_ms 增量语义（仍 v1）。
+/// - v2（主人 BUG 报告 2026-12-21）：① Button 事件带点击坐标 `pos`（回放先
+///   motion 到坐标再注入 button）；② Loop 标记拆成 `LoopStart { count }` +
+///   `LoopEnd` 配对（渲染层级 + 选区首尾包裹）。v1 文件不再支持（回放/加载
+///   报 Version 错误，需重新录制）。
+pub const RECORDING_VERSION: u32 = 2;
 
 /// 默认回放速度倍率（录制端固定 1.0 = 原速；编辑/图形界面可改）。
 pub(crate) const DEFAULT_PACING: f32 = 1.0;
@@ -170,17 +177,27 @@ pub enum RecordEvent {
     /// 鼠标移动（surface-local 坐标）。
     Motion { x: f64, y: f64, delta_ms: u64, interp: bool },
     /// 按钮按下/抬起（btn 为 Linux input 码，如 BTN_LEFT）。
-    /// 无坐标字段：回放用「最近 Motion 事件」维护的光标坐标（见 replay）。
-    Button { btn: u32, pressed: bool, delta_ms: u64 },
+    ///
+    /// `pos` = 点击发生时的鼠标位置（surface-local；主人 BUG 2 需求：录制端
+    /// 记录，回放时先 motion 到该坐标再注入 button，保证点击落在正确位置）。
+    /// serde default：缺省 None（兼容手写/旧工具的无坐标 Button），回放退回
+    /// 「最近 Motion 事件」维护的光标坐标（旧行为）。
+    Button { btn: u32, pressed: bool, delta_ms: u64, #[serde(default, skip_serializing_if = "Option::is_none")] pos: Option<[f64; 2]> },
     /// 按键（KeyCombo：modifiers + keysym 名/字符；宿主内部 keysym -> keycode）。
     Key {
         combo: KeyCombo,
         pressed: bool,
         delta_ms: u64,
     },
-    /// 循环标记：把此前到上一个 Loop 之间的事件重复 count 次（主人裁定②）。
-    /// 展开语义：原段本身算 1 次，重复段整体时间偏移保证时间单调。
-    Loop { count: usize },
+    /// 循环段开始标记（与 [`RecordEvent::LoopEnd`] 配对；主人 BUG 4 需求）：
+    /// [LoopStart 之后, LoopEnd 之前) 的事件段重复 count 次（原段本身算 1 次）。
+    /// 渲染时 LoopStart..LoopEnd 之间的事件显示层级（缩进/高亮）；GUI「包裹
+    /// 选区为循环」默认在选区第一条之前插 LoopStart、最后一条之后插 LoopEnd。
+    /// 展开语义：原段算 1 次，重复段首事件 delta 置 0 紧接上一段（时间单调）。
+    LoopStart { count: usize },
+    /// 循环段结束标记（与 [`RecordEvent::LoopStart`] 配对；回放展开消费，
+    /// 不进输出）。未配对的标记 validate 报错；回放防御性忽略（事件原样保留）。
+    LoopEnd,
     /// 间隔调整标记：把后续事件间隔乘以 factor（主人裁定②「减少点击间隔」）。
     ScaleGap { factor: f32 },
     /// 起终点标记（RecCommand::MarkStart/MarkEnd 插入；回放忽略，编辑/裁剪用）。
@@ -200,7 +217,7 @@ pub enum RecordEvent {
 }
 
 impl RecordEvent {
-    /// 事件时间增量（Loop/ScaleGap 无 delta，返回 0）。
+    /// 事件时间增量（LoopStart/LoopEnd/ScaleGap 无 delta，返回 0）。
     pub fn delta_ms(&self) -> u64 {
         match self {
             RecordEvent::Motion { delta_ms, .. }
@@ -209,12 +226,15 @@ impl RecordEvent {
             | RecordEvent::Mark { delta_ms, .. } => *delta_ms,
             // InterpMotion 的时间属性 = 持续时间（占据 duration_ms 时间）。
             RecordEvent::InterpMotion { duration_ms, .. } => *duration_ms,
-            RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. } => 0,
+            RecordEvent::LoopStart { .. } | RecordEvent::LoopEnd | RecordEvent::ScaleGap { .. } => 0,
         }
     }
 
-    /// 是否带时间增量（Loop/ScaleGap 标记无 delta）。
+    /// 是否带时间增量（LoopStart/LoopEnd/ScaleGap 标记无 delta）。
     pub fn has_delta(&self) -> bool {
-        !matches!(self, RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. })
+        !matches!(
+            self,
+            RecordEvent::LoopStart { .. } | RecordEvent::LoopEnd | RecordEvent::ScaleGap { .. }
+        )
     }
 }
