@@ -317,14 +317,14 @@ mod tests {
             RecordEvent::Button { btn, pressed, pos, .. } => {
                 assert_eq!(*btn, 0x110);
                 assert!(*pressed);
-                assert_eq!(pos.as_deref(), Some(&[100.0, 200.0][..]), "pos = 点击时鼠标位置");
+                assert_eq!(pos.as_ref(), Some(&[100.0, 200.0]), "pos = 点击时鼠标位置");
             }
             e => panic!("expected Button, got {e:?}"),
         }
         match &evs[1] {
             RecordEvent::Button { pressed, pos, .. } => {
                 assert!(!*pressed);
-                assert_eq!(pos.as_deref(), Some(&[100.0, 200.0][..]));
+                assert_eq!(pos.as_ref(), Some(&[100.0, 200.0]));
             }
             e => panic!("expected Button, got {e:?}"),
         }

@@ -187,11 +187,11 @@ mod tests {
     use crate::types::{KeyCombo, ModMask};
     use crate::keycode::BTN_LEFT;
 
-    /// 最小事件样本（Motion + Button + Key，serde tag 默认形态）。
+    /// 最小事件样本（Motion + Button + Key，serde tag 默认形态；v2 Button 带 pos）。
     fn sample_events() -> Vec<RecordEvent> {
         vec![
             RecordEvent::Motion { x: 10.0, y: 20.0, delta_ms: 0, interp: false },
-            RecordEvent::Button { btn: BTN_LEFT, pressed: true, delta_ms: 100 },
+            RecordEvent::Button { btn: BTN_LEFT, pressed: true, delta_ms: 100, pos: Some([10.0, 20.0]) },
             RecordEvent::Key {
                 combo: KeyCombo { modifiers: ModMask::CTRL, key: "a".to_string() },
                 pressed: true,
@@ -200,12 +200,12 @@ mod tests {
         ]
     }
 
-    /// 完整 JSON 解析：version/loop/events/pacing 全字段。
+    /// 完整 JSON 解析：version/loop/events/pacing 全字段（v2）。
     #[test]
     fn parse_full_json() {
-        let json = r#"{"version":1,"loop":3,"events":[{"Motion":{"x":10.0,"y":20.0,"delta_ms":0,"interp":false}}],"pacing":2.0}"#;
+        let json = r#"{"version":2,"loop":3,"events":[{"Motion":{"x":10.0,"y":20.0,"delta_ms":0,"interp":false}}],"pacing":2.0}"#;
         let plan = parse_batch_plan(json).unwrap();
-        assert_eq!(plan.version, 1);
+        assert_eq!(plan.version, 2);
         assert_eq!(plan.r#loop.get(), Some(3));
         assert!(!plan.r#loop.is_infinite());
         assert_eq!(plan.events.len(), 1);
@@ -215,7 +215,7 @@ mod tests {
     /// loop=0 -> 无限循环（None）；序列化回去也是 0。
     #[test]
     fn parse_loop_zero_is_infinite() {
-        let json = r#"{"version":1,"loop":0,"events":[]}"#;
+        let json = r#"{"version":2,"loop":0,"events":[]}"#;
         let plan = parse_batch_plan(json).unwrap();
         assert!(plan.r#loop.is_infinite());
         assert_eq!(plan.r#loop.get(), None);
@@ -227,7 +227,7 @@ mod tests {
     /// loop 缺省 -> 回放 1 次（兼容直接发 Recording JSON）；pacing 缺省 1.0。
     #[test]
     fn parse_defaults_loop_and_pacing() {
-        let json = r#"{"version":1,"events":[{"Motion":{"x":1.0,"y":2.0,"delta_ms":5,"interp":false}}]}"#;
+        let json = r#"{"version":2,"events":[{"Motion":{"x":1.0,"y":2.0,"delta_ms":5,"interp":false}}]}"#;
         let plan = parse_batch_plan(json).unwrap();
         assert_eq!(plan.r#loop.get(), Some(1));
         assert!((plan.pacing - 1.0).abs() < f32::EPSILON);
@@ -248,12 +248,12 @@ mod tests {
         assert_eq!(forty_two.get(), Some(42));
     }
 
-    /// 版本不匹配报错（Version 错误，不是 Json 错误）。
+    /// 版本不匹配报错（Version 错误，不是 Json 错误；v2 当前，用 999 测不匹配）。
     #[test]
     fn parse_version_mismatch_errors() {
-        let json = r#"{"version":2,"loop":1,"events":[]}"#;
+        let json = r#"{"version":999,"loop":1,"events":[]}"#;
         match parse_batch_plan(json) {
-            Err(BatchPlanError::Version(2)) => {}
+            Err(BatchPlanError::Version(999)) => {}
             other => panic!("expected Version(2), got {other:?}"),
         }
     }
@@ -305,18 +305,20 @@ mod tests {
         assert_eq!(parsed, plan);
     }
 
-    /// 编辑标记事件（Loop/ScaleGap/Mark）也兼容解析（子线程 expand 消费）。
+    /// 编辑标记事件（LoopStart/LoopEnd/ScaleGap/Mark）也兼容解析（子线程 expand 消费）。
     #[test]
     fn parse_events_with_edit_markers() {
-        let json = r#"{"version":1,"loop":1,"events":[
+        let json = r#"{"version":2,"loop":1,"events":[
             {"Motion":{"x":1.0,"y":2.0,"delta_ms":0,"interp":false}},
-            {"Loop":{"count":2}},
+            {"LoopStart":{"count":2}},
+            "LoopEnd",
             {"ScaleGap":{"factor":0.5}},
             {"Mark":{"start":true,"delta_ms":0}}
         ]}"#;
         let plan = parse_batch_plan(json).unwrap();
-        assert_eq!(plan.events.len(), 4);
-        assert!(matches!(plan.events[1], RecordEvent::Loop { count: 2 }));
-        assert!(matches!(plan.events[2], RecordEvent::ScaleGap { .. }));
+        assert_eq!(plan.events.len(), 5);
+        assert!(matches!(plan.events[1], RecordEvent::LoopStart { count: 2 }));
+        assert!(matches!(plan.events[2], RecordEvent::LoopEnd));
+        assert!(matches!(plan.events[3], RecordEvent::ScaleGap { .. }));
     }
 }
