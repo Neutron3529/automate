@@ -28,7 +28,27 @@ gpui = ["dep:gpui", "dep:gpui_platform"]
 [dependencies]
 gpui = { version = "0.3", optional = true }
 gpui_platform = { version = "0.3", features = ["wayland"], optional = true }
-iced = { version = "0.14", optional = true }
+# 主人裁定（2026-12-21）：rec-gui 只走 wayland，不准备支持 x11 协议。iced 0.14
+# 的 default features 含 x11（default = [wgpu, tiny-skia, crisp, web-colors,
+# thread-pool, linux-theme-detection, x11, wayland]），x11 会沿三条路径把 x11rb
+# 拉进依赖树：① iced/x11 -> iced_winit/x11 -> winit/x11（x11rb）+ window_clipboard/
+# x11 -> clipboard_x11 -> x11rb；② iced/x11 -> iced_renderer/x11 -> iced_tiny_skia/
+# x11 -> softbuffer/x11 + x11-dlopen -> x11rb。故显式关 default，只保留 wayland
+# 与渲染相关 feature（wgpu + tiny-skia 维持原默认 fallback 渲染后端不变）。
+iced = {
+    version = "0.14",
+    default-features = false,
+    features = [
+        "wgpu",
+        "tiny-skia",
+        "crisp",
+        "web-colors",
+        "thread-pool",
+        "linux-theme-detection",
+        "wayland",
+    ],
+    optional = true,
+}
 rec-core = { path = "../rec-core" }
 serde_json = "1"
 # gpui / gpui_platform 用 crates.io 依赖（主人 2026-12-21 指示：从 git 改成
