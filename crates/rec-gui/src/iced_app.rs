@@ -1272,7 +1272,7 @@ fn event_list(app: &App) -> Element<'_, Message> {
             let mut col = column![].spacing(EVENT_LIST_SPACING);
             for (idx, ev) in rec.events.iter().enumerate() {
                 // 选区内高亮（批量选取，需求 2026-12-21 ②）。
-                let selected = app.selection.map_or(false, |s| s.contains(idx));
+                let selected = app.selection.is_some_and(|s| s.contains(idx));
                 let d = depths[idx];
                 let prefix = match ev {
                     RecordEvent::LoopStart { .. } => "▶ ",
@@ -1281,12 +1281,12 @@ fn event_list(app: &App) -> Element<'_, Message> {
                 };
                 // 层级缩进（空格前缀；iced 默认字体下仍可辨层级）。
                 let indent = " ".repeat(d * 4);
+                let summary = rec_core::edit::event_summary(ev);
                 let line = format!(
-                    "{} {}{}{}",
+                    "{} {}{}{idx} {summary}",
                     if selected { ">" } else { " " },
                     indent,
-                    prefix,
-                    format!("{} {}", idx, rec_core::edit::event_summary(ev))
+                    prefix
                 );
                 let btn = button(text(line).size(EVENT_FONT_SIZE)).on_press(Message::SelectEvent(idx));
                 col = col.push(btn);

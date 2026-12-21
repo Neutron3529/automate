@@ -1419,7 +1419,7 @@ impl RecGuiApp {
                     .enumerate()
                     .map(|(idx, ev)| {
                         // 选区内高亮（批量选取，需求 2026-12-21 ②）。
-                        let selected = self.selection.map_or(false, |s| s.contains(idx));
+                        let selected = self.selection.is_some_and(|s| s.contains(idx));
                         let d = depths[idx];
                         let marker = if selected { ">" } else { " " };
                         // 行样式：Loop 标记特殊色 + 方向标记；loop 内事件缩进
