@@ -135,6 +135,8 @@ enum TextField {
     GapFactor,
     Pacing,
     NewKey,
+    /// delta 时间编辑输入框（主人 BUG 3：delta 直接/批量编辑，单位 ms）。
+    Delta,
 }
 
 impl TextField {
@@ -151,6 +153,7 @@ impl TextField {
             TextField::GapFactor => "gap-factor",
             TextField::Pacing => "pacing",
             TextField::NewKey => "new-key",
+            TextField::Delta => "delta",
         }
     }
 }
@@ -183,6 +186,8 @@ struct RecGuiApp {
     gap_factor: String,
     pacing: String,
     new_key: String,
+    /// delta 时间编辑输入框（主人 BUG 3；空 = 不应用）。
+    delta: String,
     // 鼠标位置（shm 读端，按需刷新：值变化才 notify）
     mouse_reader: Option<MouseShmReader>,
     mouse_pos: Option<(f64, f64)>,
@@ -199,6 +204,7 @@ struct RecGuiApp {
     gap_factor_focus: FocusHandle,
     pacing_focus: FocusHandle,
     new_key_focus: FocusHandle,
+    delta_focus: FocusHandle,
 }
 
 impl RecGuiApp {
@@ -241,6 +247,7 @@ impl RecGuiApp {
             gap_factor: "1".to_string(),
             pacing: "1".to_string(),
             new_key: "a".to_string(),
+            delta: String::new(),
             mouse_reader,
             mouse_pos: None,
             residue,
@@ -254,6 +261,7 @@ impl RecGuiApp {
             gap_factor_focus: cx.focus_handle(),
             pacing_focus: cx.focus_handle(),
             new_key_focus: cx.focus_handle(),
+            delta_focus: cx.focus_handle(),
         };
         // 启动鼠标位置轮询循环（按需刷新：值变化才 notify 重绘）。
         this.spawn_mouse_poll(cx);
@@ -281,6 +289,7 @@ impl RecGuiApp {
             TextField::GapFactor => &mut self.gap_factor,
             TextField::Pacing => &mut self.pacing,
             TextField::NewKey => &mut self.new_key,
+            TextField::Delta => &mut self.delta,
         }
     }
 
@@ -297,6 +306,7 @@ impl RecGuiApp {
             TextField::GapFactor => &self.gap_factor,
             TextField::Pacing => &self.pacing,
             TextField::NewKey => &self.new_key,
+            TextField::Delta => &self.delta,
         }
     }
 
@@ -313,6 +323,7 @@ impl RecGuiApp {
             TextField::GapFactor => &self.gap_factor_focus,
             TextField::Pacing => &self.pacing_focus,
             TextField::NewKey => &self.new_key_focus,
+            TextField::Delta => &self.delta_focus,
         }
     }
 
@@ -740,10 +751,13 @@ impl RecGuiApp {
     fn insert_button(&mut self) {
         if let Some(rec) = self.recording.as_mut() {
             let idx = self.selection.map(|s| s.range().0).unwrap_or(rec.events.len());
+            // 主人 BUG 2：Button 带点击坐标 pos——取当前显示的鼠标位置
+            // （mouse_shm 读端）；未连接（None）则 pos=None（回放用光标坐标）。
+            let pos = self.mouse_pos.map(|(x, y)| [x, y]);
             rec_core::edit::insert_event(
                 rec,
                 idx,
-                RecordEvent::Button { btn: BTN_LEFT, pressed: true, delta_ms: 0 },
+                RecordEvent::Button { btn: BTN_LEFT, pressed: true, delta_ms: 0, pos },
             );
             self.selection = Some(editor::Selection::single(idx));
             self.log(format!("插入 Button(BTN_LEFT) @ {idx}"));
@@ -772,24 +786,46 @@ impl RecGuiApp {
         }
     }
 
-    /// 添加循环指令（需求 3.5）：在选区末尾之后插入 Loop{count} 标记（无选区
-    /// = 末尾），回放时它之前的段（选区段）重复 count 次；count 取参数区
-    /// loop 输入框值（解析失败报错）。插入后选中该 Loop 事件。
+    /// 包裹选区为循环（主人 BUG 4，替代旧「选区末尾插 Loop 标记」）：在选区
+    /// 第一条之前插入 LoopStart{count}、最后一条之后插入 LoopEnd——回放时
+    /// 两标记之间的段（= 原选区）重复 count 次。count 取参数区 loop 输入框
+    /// 值（解析失败报错）。无选区报错（重复默认从选区第一条包裹到最后一条）。
+    /// 包裹后选区 = loop 内的事件（LoopStart..LoopEnd 之间）。
     fn insert_loop(&mut self) {
-        if let Some(rec) = self.recording.as_mut() {
-            let Ok(count) = self.loop_count.trim().parse::<usize>() else {
-                self.log("添加循环指令失败: loop count 必须是数字");
-                return;
-            };
-            // 插入位置 = 选区末尾之后（Loop 循环它前面的段）；无选区 = 末尾。
-            let idx = self
-                .selection
-                .map(|s| s.range().1 + 1)
-                .unwrap_or(rec.events.len());
-            rec_core::edit::insert_event(rec, idx, RecordEvent::Loop { count });
-            self.selection = Some(editor::Selection::single(idx));
-            self.log(format!("添加循环指令 Loop x{count} @ {idx}"));
+        // 无冲突检查先行（不持有 recording 借用时才能调 self.log）。
+        let Some(sel) = self.selection else {
+            self.log("添加循环指令失败: 未选中事件（先 shift 多选要循环的段）");
+            return;
+        };
+        let Ok(count) = self.loop_count.trim().parse::<usize>() else {
+            self.log("添加循环指令失败: loop count 必须是数字");
+            return;
+        };
+        let Some(rec) = self.recording.as_mut() else {
+            self.log("添加循环指令失败: 未加载录制（先加载）");
+            return;
+        };
+        let (a, b) = sel.range();
+        if b >= rec.events.len() {
+            // 消息先存变量（format! 求值后 rec 借用即结束，NLL 允许随后 self.log）。
+            let msg = format!("添加循环指令失败: 选区越界 [{a}, {b}]（共 {} 事件）", rec.events.len());
+            self.log(msg);
+            return;
         }
+        // 先插 LoopStart @ a（选区首之前）；原选区 [a, b] 后移到 [a+1, b+1]。
+        rec_core::edit::insert_event(rec, a, RecordEvent::LoopStart { count });
+        // 再插 LoopEnd @ b+2（原 b 之后；LoopStart 使索引 +1）。
+        rec_core::edit::insert_event(rec, b + 2, RecordEvent::LoopEnd);
+        // 选区 = loop 内事件 [a+1, b+1]（字段赋值与 rec 借用不冲突）。
+        self.selection = Some(editor::Selection { anchor: a + 1, focus: b + 1 });
+        // rec 最后一次使用在 insert_event，借用到此结束（NLL），msg 不引用 rec。
+        let msg = format!(
+            "包裹选区为循环 Loop x{count}: LoopStart @ {a} / LoopEnd @ {}（loop 内 = [{}, {}]）",
+            b + 2,
+            a + 1,
+            b + 1
+        );
+        self.log(msg);
     }
 
     fn apply_params(&mut self) {
@@ -799,11 +835,13 @@ impl RecGuiApp {
                 rec_core::edit::set_pacing(rec, p);
                 msgs.push(format!("pacing = {p}"));
             }
-            // 批量应用：遍历选区，Loop 事件设 count、ScaleGap 事件设 factor。
+            // 批量应用：遍历选区，LoopStart 设 count、ScaleGap 设 factor、
+            // delta 输入框设 delta_ms（主人 BUG 3：直接/批量编辑）。
             if let Some(sel) = self.selection {
                 let (a, b) = sel.range();
                 let mut loop_n = 0usize;
                 let mut gap_n = 0usize;
+                let mut delta_n = 0usize;
                 if let Ok(c) = self.loop_count.trim().parse::<usize>() {
                     for idx in a..=b {
                         if idx < rec.events.len() && rec_core::edit::set_loop_count(rec, idx, c) {
@@ -822,6 +860,28 @@ impl RecGuiApp {
                     }
                     if gap_n > 0 {
                         msgs.push(format!("ScaleGap factor = {f}（{gap_n} 个）"));
+                    }
+                }
+                // delta（主人 BUG 3）：输入框非空且是数字时，选区内所有可编辑
+                // delta 的事件（Motion/Button/Key/Mark/InterpMotion）设为该值；
+                // 单选 = 直接编辑，多选 = 批量编辑。LoopStart/LoopEnd/ScaleGap
+                // 无时间增量，set_delta_ms 返回 false 自动跳过。
+                let d = self.delta.trim();
+                if !d.is_empty() {
+                    match d.parse::<u64>() {
+                        Ok(ms) => {
+                            for idx in a..=b {
+                                if idx < rec.events.len() && rec_core::edit::set_delta_ms(rec, idx, ms) {
+                                    delta_n += 1;
+                                }
+                            }
+                            if delta_n > 0 {
+                                msgs.push(format!("delta = {ms}ms（{delta_n} 个）"));
+                            } else {
+                                msgs.push("delta 未应用: 选区内无可编辑 delta 的事件".to_string());
+                            }
+                        }
+                        Err(_) => msgs.push("delta 输入无效: 必须是数字（ms）".to_string()),
                     }
                 }
             }
@@ -1247,7 +1307,7 @@ impl RecGuiApp {
                     .child(self.button_view("btn-ins-button", "插入 Button", Some("在选中位置插入 Button(BTN_LEFT) 按下事件并选中"), |this, _, _, _| this.insert_button(), cx))
                     .child(self.field_view(TextField::NewKey, Some(NEW_KEY_INPUT_WIDTH as f32), "key", cx))
                     .child(self.button_view("btn-ins-key", "插入 Key", Some("在选中位置插入 Key 按下事件（键名 = 左侧输入框）并选中"), |this, _, _, _| this.insert_key(), cx))
-                    .child(self.button_view("btn-insert-loop", "添加循环指令", Some("在选区末尾之后插入 Loop 循环指令（count = 参数区 loop 输入框）：回放时它之前的段（选区段）重复 count 次；无选区时插到末尾"), |this, _, _, _| this.insert_loop(), cx))
+                    .child(self.button_view("btn-insert-loop", "包裹选区为循环", Some("把选区包裹为循环（主人 BUG 4）：选区第一条之前插 Loop 开始、最后一条之后插 Loop 结束（count = 参数区 loop 输入框），回放时选区块重复 count 次；需先 shift 多选要循环的段"), |this, _, _, _| this.insert_loop(), cx))
                     .child(self.button_view("btn-trim", "按 Mark 裁剪", Some("按录制中 mark start/end 标记的时间区间裁剪事件"), |this, _, _, _| this.trim_to_marks(), cx))
                     .child(self.button_view("btn-trim-motion", "裁剪 motion", Some("把生效区域（有选区=选区内部，无选区=全部代码）内相邻点击事件之间的 motion 合并成 interp 指令；起点/终点 = 点击事件发生时鼠标位置，持续时间 = 段时间跨度；受「首尾 motion」开关影响"), |this, _, _, _| this.trim_motion(), cx))
                     .child({
@@ -1287,7 +1347,7 @@ impl RecGuiApp {
             .flex_col()
             .gap_2()
             .child(Self::section_title("参数"))
-            .child(Self::section_hint("loop / gap 作用于选中事件，pacing 全局；点应用参数生效"))
+        .child(Self::section_hint("loop / gap / delta 作用于选中事件，pacing 全局；delta = 时间增量直接/批量编辑（ms）；点应用参数生效"))
             .child(
                 div()
                     .flex()
@@ -1298,9 +1358,11 @@ impl RecGuiApp {
                     .child(self.field_view(TextField::LoopCount, Some(PARAM_INPUT_WIDTH as f32), "count", cx))
                     .child(div().child("gap"))
                     .child(self.field_view(TextField::GapFactor, Some(PARAM_INPUT_WIDTH as f32), "factor", cx))
-                    .child(div().child("pacing"))
-                    .child(self.field_view(TextField::Pacing, Some(PARAM_INPUT_WIDTH as f32), "pacing", cx))
-                    .child(self.button_view("btn-apply", "应用参数", Some("把 loop / gap / pacing 输入框值应用到录制（loop/gap 需选中事件）"), |this, _, _, _| this.apply_params(), cx))
+                .child(div().child("pacing"))
+                .child(self.field_view(TextField::Pacing, Some(PARAM_INPUT_WIDTH as f32), "pacing", cx))
+                .child(div().child("delta"))
+                .child(self.field_view(TextField::Delta, Some(PARAM_INPUT_WIDTH as f32), "ms", cx))
+                .child(self.button_view("btn-apply", "应用参数", Some("把 loop / gap / delta / pacing 输入框值应用到录制（loop/gap/delta 需选中事件；delta = 时间增量直接/批量编辑，单选直接改、多选批量设）"), |this, _, _, _| this.apply_params(), cx))
                     .into_any_element(),
             )
             .into_any_element()
@@ -1333,43 +1395,73 @@ impl RecGuiApp {
 
     fn render_event_list(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let list: Vec<gpui::AnyElement> = match &self.recording {
-            Some(rec) => rec
-                .events
-                .iter()
-                .enumerate()
-                .map(|(idx, ev)| {
-                    // 选区内高亮（批量选取，需求 2026-12-21 ②）。
-                    let selected = self.selection.map_or(false, |s| s.contains(idx));
-                    let marker = if selected { ">" } else { " " };
-                    let line = format!(
-                        "{marker} {} {}",
-                        idx,
-                        rec_core::edit::event_summary(ev)
-                    );
-                    // 事件行按钮：直接写 div（选中高亮背景；button_view 返回
-                    // impl IntoElement 无法链式 .bg()，故不复用）。
-                    div()
-                        .id(format!("btn-event-{idx}"))
-                        .px_3()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(if selected { rgb(0x3e5bfa) } else { rgb(0x2d2d2d) })
-                        .text_color(rgb(0xd4d4d4))
-                        .text_sm()
-                        .cursor_pointer()
-                        .child(line)
-                        .on_click(cx.listener(move |this, event: &ClickEvent, _, _| {
-                            // shift 点击 = 扩展选区（锚点不变）；普通点击 = 单选。
-                            let shift = matches!(event, ClickEvent::Mouse(mc) if mc.down.modifiers.shift);
-                            if shift {
-                                this.extend_selection(idx);
-                            } else {
-                                this.select_event(idx);
-                            }
-                        }))
-                        .into_any_element()
-                })
-                .collect(),
+            Some(rec) => {
+                // loop 层级扫描（主人 BUG 4）：LoopStart..LoopEnd 配对，内部
+                // 事件缩进显示层级（嵌套可叠加）；LoopStart/LoopEnd 自身在
+                // 外层缩进，特殊色 + ▶/◀ 标记区分「何时开始/何时结束」。
+                let mut depths: Vec<usize> = Vec::with_capacity(rec.events.len());
+                let mut depth = 0usize;
+                for ev in &rec.events {
+                    match ev {
+                        RecordEvent::LoopStart { .. } => {
+                            depths.push(depth);
+                            depth += 1;
+                        }
+                        RecordEvent::LoopEnd => {
+                            depth = depth.saturating_sub(1);
+                            depths.push(depth);
+                        }
+                        _ => depths.push(depth),
+                    }
+                }
+                rec.events
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, ev)| {
+                        // 选区内高亮（批量选取，需求 2026-12-21 ②）。
+                        let selected = self.selection.map_or(false, |s| s.contains(idx));
+                        let d = depths[idx];
+                        let marker = if selected { ">" } else { " " };
+                        // 行样式：Loop 标记特殊色 + 方向标记；loop 内事件缩进
+                        // + 略深背景区分层级；选中高亮优先。
+                        let (base_bg, prefix) = match ev {
+                            RecordEvent::LoopStart { .. } => (0x2e5b3au32, "▶ "),
+                            RecordEvent::LoopEnd => (0x5b3a2eu32, "◀ "),
+                            _ if d > 0 => (0x33333du32, ""),
+                            _ => (0x2d2d2du32, ""),
+                        };
+                        let bg = if selected { 0x3e5bfa } else { base_bg };
+                        let line = format!(
+                            "{marker} {} {prefix}{}",
+                            idx,
+                            rec_core::edit::event_summary(ev)
+                        );
+                        // 事件行按钮：直接写 div（选中高亮背景；button_view 返回
+                        // impl IntoElement 无法链式 .bg()，故不复用）。
+                        div()
+                            .id(format!("btn-event-{idx}"))
+                            .px_3()
+                            .py_1()
+                            .ml(px(d as f32 * 14.0))
+                            .rounded_sm()
+                            .bg(rgb(bg))
+                            .text_color(rgb(0xd4d4d4))
+                            .text_sm()
+                            .cursor_pointer()
+                            .child(line)
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, _| {
+                                // shift 点击 = 扩展选区（锚点不变）；普通点击 = 单选。
+                                let shift = matches!(event, ClickEvent::Mouse(mc) if mc.down.modifiers.shift);
+                                if shift {
+                                    this.extend_selection(idx);
+                                } else {
+                                    this.select_event(idx);
+                                }
+                            }))
+                            .into_any_element()
+                    })
+                    .collect()
+            }
             None => vec![],
         };
         let content = if list.is_empty() {
