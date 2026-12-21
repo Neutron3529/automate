@@ -627,8 +627,9 @@ fn inject_event(app: &ControlledApp, ev: &RecordEvent, cursor: &mut (f64, f64)) 
             let proxy_combo = rec_to_proxy_combo(combo);
             app.conn().inject_key(&proxy_combo, *pressed).map_err(|e| e.to_string())
         }
-        // Mark/Loop/ScaleGap 不注入（expand 已消费 Loop/ScaleGap；Mark 是编辑标记）。
-        RecordEvent::Mark { .. } | RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. } => Ok(()),
+        // Mark/Loop/ScaleGap 不注入（expand 已消费 Loop/ScaleGap；Mark 是编辑标记；
+        // InterpMotion 是裁剪指令，expand 阶段已展开成插值 motion）。
+        RecordEvent::Mark { .. } | RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. } | RecordEvent::InterpMotion { .. } => Ok(()),
     }
 }
 

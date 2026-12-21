@@ -185,6 +185,18 @@ pub enum RecordEvent {
     ScaleGap { factor: f32 },
     /// 起终点标记（RecCommand::MarkStart/MarkEnd 插入；回放忽略，编辑/裁剪用）。
     Mark { start: bool, delta_ms: u64 },
+    /// 插值运动指令（主人需求 2026-12-21 ③：裁剪功能把两个点击事件之间的
+    /// motion 事件合并成此指令）。起点 (x0,y0) → 终点 (x1,y1)，在
+    /// duration_ms 内做线性插值发出 motion 事件（automate 回放时根据起点终点
+    /// 与持续时间计算鼠标当前位置）；duration_ms 即该指令的持续时间
+    /// （需求 ①：持续事件的时间字段 = 持续时间）。
+    InterpMotion {
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        duration_ms: u64,
+    },
 }
 
 impl RecordEvent {
@@ -195,6 +207,8 @@ impl RecordEvent {
             | RecordEvent::Button { delta_ms, .. }
             | RecordEvent::Key { delta_ms, .. }
             | RecordEvent::Mark { delta_ms, .. } => *delta_ms,
+            // InterpMotion 的时间属性 = 持续时间（占据 duration_ms 时间）。
+            RecordEvent::InterpMotion { duration_ms, .. } => *duration_ms,
             RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. } => 0,
         }
     }

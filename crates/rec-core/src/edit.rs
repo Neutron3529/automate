@@ -119,8 +119,176 @@ pub fn shift_ts(rec: &mut Recording, delta_ms: i64) {
                 break; // 只平移第一个带 delta 事件（整段平移）。
             }
             RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. } => continue,
+            // InterpMotion 的 duration_ms 是插值持续时间（不是时间轴增量），
+            // 平移时间轴时保持不变。
+            RecordEvent::InterpMotion { .. } => continue,
         }
     }
+}
+
+// ------------------------------------------------------------------ 裁剪（合并 motion → interp）
+
+/// 裁剪：把生效区域内相邻两个点击事件之间的 motion 事件合并成一个
+/// InterpMotion 指令（主人需求 2026-12-21 ③）。
+///
+/// 生效区域：`range = Some((a, b))` 为选区索引闭区间（批量选取产生）；
+/// `None` = 全部代码。
+///
+/// `keep_edge_motion` 开关（需求 3.3）：
+/// - true：选区首事件为 Motion 时以它为起点（其坐标作为第一个 interp 的
+///   起点，需求 3.3.1）、尾事件为 Motion 时以它为终点；首尾之外的 motion
+///   全部合并进对应 interp。
+/// - false：删除选区内第一个点击事件之前、最后一个点击事件之后的 motion
+///   事件（需求 3.3.2），起点/终点取点击事件发生时的鼠标位置（需求 3.4）。
+///
+/// 点击事件 = Button press / Key press（按下）。其「发生时的鼠标位置」取它
+/// 之前最近的 Motion 事件坐标（录制器在 Button 前补 Motion；Key 前可能没有
+/// ——没有坐标的锚点跳过）。选区内可能有多对相邻点击事件，逐对合并
+/// （需求 3.4 批量修改兼容）；每对之间的 motion 合并且不含其他点击事件
+/// （需求 3.2）。
+///
+/// interp 的 duration_ms = 段内被删 motion 的时间跨度（delta 累加）：回放时
+/// 从上一事件时刻起按 duration 插值，点击事件时刻保持不变。
+///
+/// 返回 Ok(裁剪描述)；Err(无法裁剪的原因，如点击事件不足两个)。
+pub fn trim_motion_to_interp(
+    rec: &mut Recording,
+    range: Option<(usize, usize)>,
+    keep_edge_motion: bool,
+) -> Result<String, String> {
+    let n = rec.events.len();
+    if n == 0 {
+        return Err("录制为空，无法裁剪".into());
+    }
+    let (a, b) = range.unwrap_or((0, n - 1));
+    if a > b || b >= n {
+        return Err(format!("选区范围非法: [{a}, {b}]（共 {n} 事件）"));
+    }
+    // 1. 收集有效锚点（点击事件且能定位鼠标位置）。
+    let mut anchors: Vec<usize> = Vec::new();
+    for i in a..=b {
+        let is_click = matches!(
+            rec.events[i],
+            RecordEvent::Button { pressed: true, .. } | RecordEvent::Key { pressed: true, .. }
+        );
+        if !is_click || mouse_pos_at(&rec.events, i).is_none() {
+            continue;
+        }
+        anchors.push(i);
+    }
+    if anchors.len() < 2 {
+        return Err(format!(
+            "生效区域内点击事件（含鼠标位置）不足两个（找到 {} 个），无法裁剪",
+            anchors.len()
+        ));
+    }
+    // 2. 逐段构建新事件流（锚点保留，motion 合并，非 motion 事件原位保留）。
+    let mut out: Vec<RecordEvent> = Vec::with_capacity(n);
+    let mut interp_count = 0usize;
+    // 段外前缀。
+    out.extend_from_slice(&rec.events[..a]);
+    // 首段 [a, first]：first 为第一个锚点。
+    let first = anchors[0];
+    if keep_edge_motion && matches!(rec.events[a], RecordEvent::Motion { .. }) && a < first {
+        // 需求 3.3.1：首事件为 motion → 以它为起点（直接取其坐标）。
+        let (sx, sy) = match &rec.events[a] {
+            RecordEvent::Motion { x, y, .. } => (*x, *y),
+            _ => unreachable!(),
+        };
+        let (ex, ey) = mouse_pos_at(&rec.events, first).unwrap();
+        let dur = sum_delta(&rec.events, a, first - 1);
+        out.push(RecordEvent::InterpMotion { x0: sx, y0: sy, x1: ex, y1: ey, duration_ms: dur });
+        interp_count += 1;
+        // 首段内非 motion 事件保留（interp 之后、first 之前）。
+        for i in a + 1..first {
+            if !matches!(rec.events[i], RecordEvent::Motion { .. }) {
+                out.push(rec.events[i].clone());
+            }
+        }
+    } else {
+        // 需求 3.3.2 / 首事件非 motion：首段 motion 删除，非 motion 保留。
+        for i in a..first {
+            if !matches!(rec.events[i], RecordEvent::Motion { .. }) {
+                out.push(rec.events[i].clone());
+            }
+        }
+    }
+    // first 锚点保留。
+    out.push(rec.events[first].clone());
+    // 中间段 [anchors[k-1], anchors[k]]：相邻锚点对逐对合并。
+    for k in 1..anchors.len() {
+        let (lo, hi) = (anchors[k - 1], anchors[k]);
+        // (lo, hi) 内非 motion 事件保留（原顺序）。
+        for i in lo + 1..hi {
+            if !matches!(rec.events[i], RecordEvent::Motion { .. }) {
+                out.push(rec.events[i].clone());
+            }
+        }
+        // 有 motion 才生成 interp（无 motion 不合并）。
+        let has_motion = (lo + 1..hi).any(|i| matches!(rec.events[i], RecordEvent::Motion { .. }));
+        if has_motion {
+            let (sx, sy) = mouse_pos_at(&rec.events, lo).unwrap();
+            let (ex, ey) = mouse_pos_at(&rec.events, hi).unwrap();
+            let dur = sum_delta(&rec.events, lo + 1, hi - 1);
+            out.push(RecordEvent::InterpMotion { x0: sx, y0: sy, x1: ex, y1: ey, duration_ms: dur });
+            interp_count += 1;
+        }
+        // hi 锚点保留。
+        out.push(rec.events[hi].clone());
+    }
+    // 尾段 [last, b]：last 为最后一个锚点。
+    let last = *anchors.last().unwrap();
+    if keep_edge_motion && matches!(rec.events[b], RecordEvent::Motion { .. }) && last < b {
+        // 需求 3.3.1：尾事件为 motion → 以它为终点（直接取其坐标）。
+        let (sx, sy) = mouse_pos_at(&rec.events, last).unwrap();
+        let (ex, ey) = match &rec.events[b] {
+            RecordEvent::Motion { x, y, .. } => (*x, *y),
+            _ => unreachable!(),
+        };
+        let dur = sum_delta(&rec.events, last + 1, b);
+        // 尾段内非 motion 事件保留（interp 之前）。
+        for i in last + 1..b {
+            if !matches!(rec.events[i], RecordEvent::Motion { .. }) {
+                out.push(rec.events[i].clone());
+            }
+        }
+        out.push(RecordEvent::InterpMotion { x0: sx, y0: sy, x1: ex, y1: ey, duration_ms: dur });
+        interp_count += 1;
+        // b 为 motion：被 interp 顶替，不保留。
+    } else {
+        // 需求 3.3.2 / 尾事件非 motion：尾段 motion 删除，非 motion 保留。
+        for i in last + 1..=b {
+            if !matches!(rec.events[i], RecordEvent::Motion { .. }) {
+                out.push(rec.events[i].clone());
+            }
+        }
+    }
+    // 段外后缀。
+    out.extend_from_slice(&rec.events[b + 1..]);
+    rec.events = out;
+    Ok(format!(
+        "裁剪完成：motion 合并 → {} 个 interp（生效区域 [{a}, {b}]）",
+        interp_count
+    ))
+}
+
+/// 事件 k 发生时的鼠标位置 = 事件 k 之前（不含 k）最近的 Motion 事件坐标。
+fn mouse_pos_at(events: &[RecordEvent], k: usize) -> Option<(f64, f64)> {
+    events[..k]
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            RecordEvent::Motion { x, y, .. } => Some((*x, *y)),
+            _ => None,
+        })
+}
+
+/// 事件 delta 之和（闭区间 [from, to]；from > to 返回 0；无 delta 事件计 0）。
+fn sum_delta(events: &[RecordEvent], from: usize, to: usize) -> u64 {
+    if from > to {
+        return 0;
+    }
+    events[from..=to].iter().map(|e| e.delta_ms()).sum()
 }
 
 /// 结构校验（GUI 保存前调用）：
@@ -168,12 +336,15 @@ pub fn event_summary(ev: &RecordEvent) -> String {
         ),
         RecordEvent::Loop { count } => format!("Loop x{count}"),
         RecordEvent::ScaleGap { factor } => format!("ScaleGap x{factor}"),
-        RecordEvent::Mark { start, delta_ms } => format!(
-            "Mark {} Δ{delta_ms}ms",
-            if *start { "start" } else { "end" }
-        ),
+            RecordEvent::Mark { start, delta_ms } => format!(
+                "Mark {} Δ{delta_ms}ms",
+                if *start { "start" } else { "end" }
+            ),
+            RecordEvent::InterpMotion { x0, y0, x1, y1, duration_ms } => format!(
+                "InterpMotion ({x0:.1},{y0:.1}) -> ({x1:.1},{y1:.1}) {duration_ms}ms"
+            ),
+        }
     }
-}
 
 /// 修饰键字符串（如 "ctrl+shift"）。
 fn mods_str(combo: &crate::types::KeyCombo) -> String {
@@ -192,4 +363,211 @@ fn mods_str(combo: &crate::types::KeyCombo) -> String {
         parts.push("super");
     }
     parts.join("+")
+}
+
+// ------------------------------------------------------------------ 测试（裁剪算法）
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{RECORDING_VERSION, TappedEvent};
+
+    /// 构造测试录制：motion 事件（带坐标 + delta）。
+    fn motion(x: f64, y: f64, d: u64) -> RecordEvent {
+        RecordEvent::Motion { x, y, delta_ms: d, interp: false }
+    }
+    fn button(d: u64) -> RecordEvent {
+        RecordEvent::Button { btn: 0x110, pressed: true, delta_ms: d }
+    }
+    fn rec(events: Vec<RecordEvent>) -> Recording {
+        Recording { version: RECORDING_VERSION, events, pacing: 1.0 }
+    }
+
+    /// 基本裁剪：首事件 motion 作起点 + 中间 motion 合并成 interp。
+    ///
+    /// 事件流：M(10,20) M(15,25) Bp M(30,40) Bp M(50,60) Bp
+    /// keep_edge_motion=true → 首段 interp(10,20→15,25,10) + 两段中间 interp。
+    #[test]
+    fn trim_basic_keep_edge_motion() {
+        let mut r = rec(vec![
+            motion(10.0, 20.0, 0),
+            motion(15.0, 25.0, 5),
+            button(5),
+            motion(30.0, 40.0, 5),
+            button(5),
+            motion(50.0, 60.0, 5),
+            button(5),
+        ]);
+        let msg = trim_motion_to_interp(&mut r, None, true).unwrap();
+        assert!(msg.contains("3 个 interp"), "{msg}");
+        // 锚点 [2, 4, 6]；首段 + 两个中间段 = 3 个 interp。
+        assert_eq!(r.events.len(), 6);
+        match &r.events[0] {
+            RecordEvent::InterpMotion { x0, y0, x1, y1, duration_ms } => {
+                assert_eq!((*x0, *y0), (10.0, 20.0), "首段起点 = 首事件坐标");
+                assert_eq!((*x1, *y1), (15.0, 25.0), "首段终点 = 第一个点击鼠标位置");
+                assert_eq!(*duration_ms, 5, "首段 duration = delta 0+5");
+            }
+            e => panic!("expected InterpMotion, got {e:?}"),
+        }
+        // events[1] = Button press（锚点保留）。
+        assert!(matches!(r.events[1], RecordEvent::Button { pressed: true, .. }));
+        // 中间段 interp：起点 (15,25) → 终点 (30,40)，dur=5。
+        match &r.events[2] {
+            RecordEvent::InterpMotion { x0, y0, x1, y1, duration_ms } => {
+                assert_eq!((*x0, *y0), (15.0, 25.0));
+                assert_eq!((*x1, *y1), (30.0, 40.0));
+                assert_eq!(*duration_ms, 5);
+            }
+            e => panic!("expected InterpMotion, got {e:?}"),
+        }
+        // 第二个中间段 interp：起点 (30,40) → 终点 (50,60)，dur=5。
+        match &r.events[4] {
+            RecordEvent::InterpMotion { x0, y0, x1, y1, duration_ms } => {
+                assert_eq!((*x0, *y0), (30.0, 40.0));
+                assert_eq!((*x1, *y1), (50.0, 60.0));
+                assert_eq!(*duration_ms, 5);
+            }
+            e => panic!("expected InterpMotion, got {e:?}"),
+        }
+    }
+
+    /// keep_edge_motion=false：删除首/尾点击事件之前的 motion，无首段 interp。
+    #[test]
+    fn trim_drop_edge_motion() {
+        let mut r = rec(vec![
+            motion(10.0, 20.0, 0),
+            motion(15.0, 25.0, 5),
+            button(5),
+            motion(30.0, 40.0, 5),
+            button(5),
+        ]);
+        trim_motion_to_interp(&mut r, None, false).unwrap();
+        // 首段 motion（0,1）删除；中间段 (2,4) 合并成 interp；锚点 [2, 4]。
+        assert_eq!(r.events.len(), 3);
+        assert!(matches!(r.events[0], RecordEvent::Button { pressed: true, .. }));
+        match &r.events[1] {
+            RecordEvent::InterpMotion { x0, y0, x1, y1, duration_ms } => {
+                assert_eq!((*x0, *y0), (15.0, 25.0), "起点 = 第一个点击鼠标位置");
+                assert_eq!((*x1, *y1), (30.0, 40.0), "终点 = 第二个点击鼠标位置");
+                assert_eq!(*duration_ms, 5);
+            }
+            e => panic!("expected InterpMotion, got {e:?}"),
+        }
+        assert!(matches!(r.events[2], RecordEvent::Button { pressed: true, .. }));
+    }
+
+    /// 选区限制：range=Some((1,4)) 只处理选区内事件，选区外 motion 保留。
+    #[test]
+    fn trim_respects_range() {
+        let mut r = rec(vec![
+            motion(10.0, 20.0, 0),
+            button(5),
+            motion(30.0, 40.0, 5),
+            motion(50.0, 60.0, 5),
+            button(5),
+            motion(70.0, 80.0, 5),
+        ]);
+        trim_motion_to_interp(&mut r, Some((1, 4)), true).unwrap();
+        // 选区 [1,4]：锚点 [1, 4]；中间段 (1,4) 合并；选区外 events[0]、events[5] 保留。
+        assert_eq!(r.events.len(), 5);
+        assert!(matches!(r.events[0], RecordEvent::Motion { .. }), "选区前 motion 保留");
+        assert!(matches!(r.events[4], RecordEvent::Motion { .. }), "选区后 motion 保留");
+        match &r.events[2] {
+            RecordEvent::InterpMotion { x0, y0, x1, y1, duration_ms } => {
+                assert_eq!((*x0, *y0), (10.0, 20.0));
+                assert_eq!((*x1, *y1), (50.0, 60.0));
+                assert_eq!(*duration_ms, 10);
+            }
+            e => panic!("expected InterpMotion, got {e:?}"),
+        }
+    }
+
+    /// 点击事件不足两个 → Err。
+    #[test]
+    fn trim_requires_two_anchors() {
+        let mut r = rec(vec![motion(10.0, 20.0, 0), motion(30.0, 40.0, 5)]);
+        assert!(trim_motion_to_interp(&mut r, None, true).is_err());
+    }
+
+    /// 锚点无鼠标位置（Key press 前无 Motion）→ 跳过该锚点。
+    #[test]
+    fn trim_skips_anchor_without_motion() {
+        let mut r = rec(vec![
+            RecordEvent::Key {
+                combo: crate::types::KeyCombo {
+                    modifiers: crate::types::ModMask::EMPTY,
+                    key: "a".into(),
+                },
+                pressed: true,
+                delta_ms: 0,
+            },
+            motion(10.0, 20.0, 5),
+            button(5),
+        ]);
+        // Key press 前无 Motion → 不是有效锚点；只剩 1 个锚点 → Err。
+        assert!(trim_motion_to_interp(&mut r, None, true).is_err());
+    }
+
+    /// 尾事件 motion 作终点（keep_edge_motion=true）：最后一个点击之后的 motion
+    /// 合并成尾段 interp，终点 = 尾事件坐标。
+    #[test]
+    fn trim_tail_edge_motion() {
+        let mut r = rec(vec![
+            motion(10.0, 20.0, 0),
+            motion(15.0, 25.0, 5),
+            button(5),
+            motion(30.0, 40.0, 5),
+            button(5),
+            motion(50.0, 60.0, 5),
+        ]);
+        trim_motion_to_interp(&mut r, None, true).unwrap();
+        // 锚点 [2, 4]；尾段 [4, 5]：events[5] 是 motion → 尾段 interp。
+        assert_eq!(r.events.len(), 5);
+        match &r.events[4] {
+            RecordEvent::InterpMotion { x0, y0, x1, y1, duration_ms } => {
+                assert_eq!((*x0, *y0), (30.0, 40.0), "尾段起点 = 最后点击鼠标位置");
+                assert_eq!((*x1, *y1), (50.0, 60.0), "尾段终点 = 尾事件坐标");
+                assert_eq!(*duration_ms, 5);
+            }
+            e => panic!("expected InterpMotion, got {e:?}"),
+        }
+    }
+
+    /// 空录制 → Err。
+    #[test]
+    fn trim_empty_recording() {
+        let mut r = rec(vec![]);
+        assert!(trim_motion_to_interp(&mut r, None, true).is_err());
+    }
+
+    /// 裁剪后事件流校验通过（validate 空错误）。
+    #[test]
+    fn trim_result_validates() {
+        let mut r = rec(vec![
+            motion(10.0, 20.0, 0),
+            motion(15.0, 25.0, 5),
+            button(5),
+            motion(30.0, 40.0, 5),
+            button(5),
+        ]);
+        trim_motion_to_interp(&mut r, None, true).unwrap();
+        assert!(validate(&r).is_empty(), "validate: {:?}", validate(&r));
+    }
+
+    /// InterpMotion 的 delta_ms() = duration_ms（时间属性）。
+    #[test]
+    fn interp_motion_delta_is_duration() {
+        let ev = RecordEvent::InterpMotion {
+            x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0, duration_ms: 42,
+        };
+        assert_eq!(ev.delta_ms(), 42);
+        assert!(ev.has_delta());
+    }
+
+    /// TappedEvent 转换不受 InterpMotion 影响（回归：类型完整性）。
+    #[test]
+    fn tapped_event_unaffected() {
+        let _ = TappedEvent::Motion { x: 0.0, y: 0.0 };
+    }
 }

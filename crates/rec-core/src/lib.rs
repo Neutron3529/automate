@@ -34,7 +34,7 @@ pub mod types;
 
 pub use edit::{
     delete_event, event_summary, insert_event, move_event, set_interp, set_loop_count,
-    set_pacing, set_scale_gap, shift_ts, trim, validate,
+    set_pacing, set_scale_gap, shift_ts, trim, trim_motion_to_interp, validate,
 };
 pub use batch::{parse_batch_plan, BatchPlan, BatchPlanError, LoopCount};
 pub use keycode::{keycode_to_key, modifier_bit, KEYCODE_TO_KEY};

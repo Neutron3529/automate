@@ -119,6 +119,37 @@ pub fn expand(events: &[RecordEvent]) -> Vec<PlannedEvent> {
                 gap_scale = factor.max(0.0);
             }
             RecordEvent::Loop { .. } => {} // 展开阶段已处理，防御性跳过
+            // InterpMotion（裁剪指令）：从当前时刻 acc 起，在 duration_ms（×
+            // gap_scale）内从起点线性插值到终点，按 16ms 步长发 motion 事件；
+            // 起点 @ acc、终点 @ acc+dur，插值结束后 acc 推进 dur（下一事件基准）。
+            RecordEvent::InterpMotion { x0, y0, x1, y1, duration_ms } => {
+                let dur = *duration_ms as f64 * gap_scale as f64;
+                let steps = ((dur / INTERP_STEP_MS).ceil() as usize).clamp(1, MAX_INTERP_STEPS);
+                // 起点 motion @ acc。
+                out.push(PlannedEvent {
+                    event: RecordEvent::Motion { x: *x0, y: *y0, delta_ms: 0, interp: false },
+                    t_ms: acc,
+                });
+                // 中间插值点（不含终点）。
+                for k in 1..steps {
+                    let f = k as f64 / steps as f64;
+                    out.push(PlannedEvent {
+                        event: RecordEvent::Motion {
+                            x: x0 + (x1 - x0) * f,
+                            y: y0 + (y1 - y0) * f,
+                            delta_ms: 0,
+                            interp: false,
+                        },
+                        t_ms: acc + dur * f,
+                    });
+                }
+                // 终点 motion @ acc+dur。
+                out.push(PlannedEvent {
+                    event: RecordEvent::Motion { x: *x1, y: *y1, delta_ms: 0, interp: false },
+                    t_ms: acc + dur,
+                });
+                acc += dur;
+            }
             _ => {
                 // delta 语义（主人需求 2026-12-21 ①）：delta_ms = 与上一事件的时间
                 // 增量；第一个事件 t=0（其 delta ≈ 0，与录制起点间隔可忽略）。
@@ -192,6 +223,9 @@ fn zero_delta(ev: &RecordEvent) -> RecordEvent {
             start: *start,
             delta_ms: 0,
         },
+        // InterpMotion 的 duration_ms 是它自己的时间属性（插值持续时间），
+        // 复制段时保持原值（不能置 0，否则插值瞬间完成）。
+        RecordEvent::InterpMotion { .. } => ev.clone(),
         RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. } => ev.clone(),
     }
 }
@@ -272,7 +306,98 @@ fn inject_plan(
             }
             RecordEvent::Mark { .. } => {} // 标记不注入（编辑/裁剪用）
             RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. } => {} // 展开阶段已处理
+            RecordEvent::InterpMotion { .. } => {} // 展开阶段已消费（插值 motion 已展开）
         }
     }
     Ok(())
+}
+
+// ------------------------------------------------------------------ 测试（InterpMotion 展开）
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::RECORDING_VERSION;
+
+    /// InterpMotion 展开：duration=100ms → steps=ceil(100/16)=7，起点 + 6 中间点
+    /// + 终点 = 8 个 motion 注入；坐标线性插值 0 → 100；时间 0 → 100。
+    #[test]
+    fn interp_motion_expands_to_motion_events() {
+        let rec = Recording {
+            version: RECORDING_VERSION,
+            events: vec![
+                RecordEvent::Motion { x: 0.0, y: 0.0, delta_ms: 0, interp: false },
+                RecordEvent::InterpMotion { x0: 0.0, y0: 0.0, x1: 100.0, y1: 0.0, duration_ms: 100 },
+                RecordEvent::Motion { x: 100.0, y: 0.0, delta_ms: 50, interp: false },
+            ],
+            pacing: 1.0,
+        };
+        let plan = expand(&rec.events);
+        // 事件 0（t=0）+ InterpMotion 展开（8 个 motion，t=0..100）+ 事件 2（t=150）。
+        assert_eq!(plan.len(), 1 + 8 + 1);
+        // InterpMotion 展开的 motion：起点 (0,0) @ t=0，终点 (100,0) @ t=100。
+        let interp_motions: Vec<&PlannedEvent> = plan[1..9]
+            .iter()
+            .filter(|p| matches!(p.event, RecordEvent::Motion { .. }))
+            .collect();
+        assert_eq!(interp_motions.len(), 8);
+        assert_eq!(interp_motions.first().unwrap().t_ms, 0.0);
+        assert_eq!(interp_motions.last().unwrap().t_ms, 100.0);
+        // 坐标线性插值：首点 x=0，末点 x=100，中间点单调递增。
+        let xs: Vec<f64> = interp_motions
+            .iter()
+            .map(|p| match &p.event {
+                RecordEvent::Motion { x, .. } => *x,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(xs.first(), Some(&0.0));
+        assert_eq!(xs.last(), Some(&100.0));
+        for w in xs.windows(2) {
+            assert!(w[0] < w[1], "插值 x 非单调: {xs:?}");
+        }
+        // 最后一个事件（普通 Motion）t = 100 + 50 = 150。
+        assert_eq!(plan.last().unwrap().t_ms, 150.0);
+    }
+
+    /// ScaleGap 影响 InterpMotion 的 duration（间隔倍率作用于插值时间）。
+    #[test]
+    fn interp_motion_respects_gap_scale() {
+        let rec = Recording {
+            version: RECORDING_VERSION,
+            events: vec![
+                RecordEvent::Motion { x: 0.0, y: 0.0, delta_ms: 0, interp: false },
+                RecordEvent::ScaleGap { factor: 2.0 },
+                RecordEvent::InterpMotion { x0: 0.0, y0: 0.0, x1: 10.0, y1: 0.0, duration_ms: 50 },
+            ],
+            pacing: 1.0,
+        };
+        let plan = expand(&rec.events);
+        // InterpMotion duration 50 × gap_scale 2.0 = 100ms → 终点 t = 0 + 100。
+        let last = plan.last().unwrap();
+        match &last.event {
+            RecordEvent::Motion { x, .. } => assert_eq!(*x, 10.0),
+            e => panic!("expected Motion, got {e:?}"),
+        }
+        assert_eq!(last.t_ms, 100.0);
+    }
+
+    /// 空 InterpMotion（duration=0）：steps clamp 1，起点 = 终点同一时刻。
+    #[test]
+    fn interp_motion_zero_duration() {
+        let rec = Recording {
+            version: RECORDING_VERSION,
+            events: vec![
+                RecordEvent::Motion { x: 5.0, y: 5.0, delta_ms: 0, interp: false },
+                RecordEvent::InterpMotion { x0: 0.0, y0: 0.0, x1: 10.0, y1: 0.0, duration_ms: 0 },
+            ],
+            pacing: 1.0,
+        };
+        let plan = expand(&rec.events);
+        // steps = ceil(0/16) = 0 → clamp 1 → 起点 1 点（无中间点、无终点？）。
+        // 实现：起点 push + for k in 1..1 空 + 终点 push = 2 点（同一时刻 t=0）。
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan[1].t_ms, 0.0);
+        assert_eq!(plan[2].t_ms, 0.0);
+    }
 }

@@ -477,6 +477,12 @@ pub enum RecordEvent {
     Loop { count: usize },
     /// 间隔调整标记：把后续事件间隔乘以 factor（主人裁定②「减少点击间隔」）。
     ScaleGap { factor: f32 },
+    /// 插值运动指令（主人需求 2026-12-21 ③：裁剪把两个点击事件之间的 motion
+    /// 合并成此指令）：起点 (x0,y0) → 终点 (x1,y1)，在 duration_ms 内线性
+    /// 插值发出 motion 事件；duration_ms 即该指令的持续时间。
+    InterpMotion { x0: f64, y0: f64, x1: f64, y1: f64, duration_ms: u64 },
+    /// 起终点标记（rec mark start/end 插入；回放忽略，编辑/裁剪用）。
+    Mark { start: bool, delta_ms: u64 },
 }
 
 /// 录制控制指令（控制平面 rec 指令映射；主人裁定①起终点）。
