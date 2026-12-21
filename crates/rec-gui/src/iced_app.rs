@@ -255,6 +255,8 @@ enum Message {
     InsertMotion,
     InsertButton,
     InsertKey,
+    /// 添加循环指令（需求 3.5）：选区末尾之后插入 Loop{count}。
+    InsertLoop,
     /// 应用参数输入（loop count / gap factor / pacing）。
     ApplyParams,
     /// 按 Mark 起终点裁剪。
@@ -658,6 +660,23 @@ impl App {
                     );
                     self.selection = Some(editor::Selection::single(idx));
                     self.log(format!("插入 Key @ {idx}"));
+                }
+            }
+            Message::InsertLoop => {
+                // 添加循环指令（需求 3.5）：选区末尾之后插入 Loop{count}（无选区
+                // = 末尾），回放时它之前的段（选区段）重复 count 次。
+                if let Some(rec) = self.recording.as_mut() {
+                    let Ok(count) = self.loop_count.trim().parse::<usize>() else {
+                        self.log("添加循环指令失败: loop count 必须是数字");
+                        return Task::none();
+                    };
+                    let idx = self
+                        .selection
+                        .map(|s| s.range().1 + 1)
+                        .unwrap_or(rec.events.len());
+                    rec_core::edit::insert_event(rec, idx, RecordEvent::Loop { count });
+                    self.selection = Some(editor::Selection::single(idx));
+                    self.log(format!("添加循环指令 Loop x{count} @ {idx}"));
                 }
             }
             Message::ApplyParams => {
@@ -1112,6 +1131,11 @@ fn edit_tab(app: &App) -> Element<'_, Message> {
                 "插入 Key",
                 "在选中位置插入 Key 按下事件（键名 = 左侧输入框）并选中",
                 Message::InsertKey
+            ),
+            tip_button(
+                "添加循环指令",
+                "在选区末尾之后插入 Loop 循环指令（count = 参数区 loop 输入框）：回放时它之前的段（选区段）重复 count 次；无选区时插到末尾",
+                Message::InsertLoop
             ),
             tip_button(
                 "按 Mark 裁剪",

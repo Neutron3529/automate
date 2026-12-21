@@ -772,6 +772,26 @@ impl RecGuiApp {
         }
     }
 
+    /// 添加循环指令（需求 3.5）：在选区末尾之后插入 Loop{count} 标记（无选区
+    /// = 末尾），回放时它之前的段（选区段）重复 count 次；count 取参数区
+    /// loop 输入框值（解析失败报错）。插入后选中该 Loop 事件。
+    fn insert_loop(&mut self) {
+        if let Some(rec) = self.recording.as_mut() {
+            let Ok(count) = self.loop_count.trim().parse::<usize>() else {
+                self.log("添加循环指令失败: loop count 必须是数字");
+                return;
+            };
+            // 插入位置 = 选区末尾之后（Loop 循环它前面的段）；无选区 = 末尾。
+            let idx = self
+                .selection
+                .map(|s| s.range().1 + 1)
+                .unwrap_or(rec.events.len());
+            rec_core::edit::insert_event(rec, idx, RecordEvent::Loop { count });
+            self.selection = Some(editor::Selection::single(idx));
+            self.log(format!("添加循环指令 Loop x{count} @ {idx}"));
+        }
+    }
+
     fn apply_params(&mut self) {
         let mut msgs: Vec<String> = Vec::new();
         if let Some(rec) = self.recording.as_mut() {
@@ -1226,6 +1246,7 @@ impl RecGuiApp {
                     .child(self.button_view("btn-ins-button", "插入 Button", Some("在选中位置插入 Button(BTN_LEFT) 按下事件并选中"), |this, _, _, _| this.insert_button(), cx))
                     .child(self.field_view(TextField::NewKey, Some(NEW_KEY_INPUT_WIDTH as f32), "key", cx))
                     .child(self.button_view("btn-ins-key", "插入 Key", Some("在选中位置插入 Key 按下事件（键名 = 左侧输入框）并选中"), |this, _, _, _| this.insert_key(), cx))
+                    .child(self.button_view("btn-insert-loop", "添加循环指令", Some("在选区末尾之后插入 Loop 循环指令（count = 参数区 loop 输入框）：回放时它之前的段（选区段）重复 count 次；无选区时插到末尾"), |this, _, _, _| this.insert_loop(), cx))
                     .child(self.button_view("btn-trim", "按 Mark 裁剪", Some("按录制中 mark start/end 标记的时间区间裁剪事件"), |this, _, _, _| this.trim_to_marks(), cx))
                     .child(self.button_view("btn-trim-motion", "裁剪 motion", Some("把生效区域（有选区=选区内部，无选区=全部代码）内相邻点击事件之间的 motion 合并成 interp 指令；起点/终点 = 点击事件发生时鼠标位置，持续时间 = 段时间跨度；受「首尾 motion」开关影响"), |this, _, _, _| this.trim_motion(), cx))
                     .child({
