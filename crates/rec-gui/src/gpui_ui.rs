@@ -179,6 +179,9 @@ struct RecGuiApp {
     /// motion 时以它为起点、尾事件为 motion 时以它为终点；false = 删除首尾
     /// 点击事件之外的 motion）。默认 true。
     keep_edge_motion: bool,
+    /// 点击合并开关（按钮修复，主人 2026-12-21）：点「裁剪 motion」按钮时
+    /// 是否同时把 press/release 配对去重合并成 Click 指令。默认开。
+    merge_click: bool,
     // 输入缓冲
     custom_cmd: String,
     replay_speed: String,
@@ -241,6 +244,7 @@ impl RecGuiApp {
             recording: None,
             selection: None,
             keep_edge_motion: true,
+            merge_click: true,
             custom_cmd: String::new(),
             replay_speed: "1".to_string(),
             loop_count: "2".to_string(),
@@ -922,12 +926,28 @@ impl RecGuiApp {
             return;
         };
         let range = self.selection.map(|s| s.range());
+        let merge_click = self.merge_click;
+        // 消息先收集（rec 借用期间不能调 self.log），借用结束后统一输出。
+        let mut msgs: Vec<String> = Vec::new();
         match rec_core::edit::trim_motion_to_interp(rec, range, self.keep_edge_motion) {
             Ok(msg) => {
-                self.selection = None;
-                self.log(msg);
+                msgs.push(msg);
+                // 按钮修复开关（主人 2026-12-21）：按开关决定是否同时把
+                // press/release 配对去重合并成 Click。全局生效（trim 后索引
+                // 已偏移，选区 range 不再适用；重复记录通常遍布整个录制）。
+                if merge_click {
+                    match rec_core::edit::merge_clicks(rec, None) {
+                        Ok(msg2) => msgs.push(msg2),
+                        Err(e) => msgs.push(format!("点击合并失败: {e}")),
+                    }
+                }
             }
-            Err(e) => self.log(format!("裁剪失败: {e}")),
+            Err(e) => msgs.push(format!("裁剪失败: {e}")),
+        }
+        // rec 借用结束（msgs 不引用 rec），统一输出。
+        self.selection = None;
+        for m in msgs {
+            self.log(m);
         }
     }
 
@@ -1309,7 +1329,7 @@ impl RecGuiApp {
                     .child(self.button_view("btn-ins-key", "插入 Key", Some("在选中位置插入 Key 按下事件（键名 = 左侧输入框）并选中"), |this, _, _, _| this.insert_key(), cx))
                     .child(self.button_view("btn-insert-loop", "包裹选区为循环", Some("把选区包裹为循环（主人 BUG 4）：选区第一条之前插 Loop 开始、最后一条之后插 Loop 结束（count = 参数区 loop 输入框），回放时选区块重复 count 次；需先 shift 多选要循环的段"), |this, _, _, _| this.insert_loop(), cx))
                     .child(self.button_view("btn-trim", "按 Mark 裁剪", Some("按录制中 mark start/end 标记的时间区间裁剪事件"), |this, _, _, _| this.trim_to_marks(), cx))
-                    .child(self.button_view("btn-trim-motion", "裁剪 motion", Some("把生效区域（有选区=选区内部，无选区=全部代码）内相邻点击事件之间的 motion 合并成 interp 指令；起点/终点 = 点击事件发生时鼠标位置，持续时间 = 段时间跨度；受「首尾 motion」开关影响"), |this, _, _, _| this.trim_motion(), cx))
+                    .child(self.button_view("btn-trim-motion", "裁剪 motion", Some("把生效区域（有选区=选区内部，无选区=全部代码）内相邻点击事件之间的 motion 合并成 interp 指令；起点/终点 = 点击事件发生时鼠标位置，持续时间 = 段时间跨度；受「首尾 motion」开关影响；「点击合并」开关开时同时把 press/release 配对去重合并成 Click（全局）"), |this, _, _, _| this.trim_motion(), cx))
                     .child({
                         // 「首尾 motion」开关（需求 3.3）：绿 = 开 / 灰 = 关。
                         let (label, bg) = if self.keep_edge_motion {
@@ -1331,6 +1351,32 @@ impl RecGuiApp {
                             }).into())
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.toggle_keep_edge_motion();
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    })
+                    .child({
+                        // 「点击合并」开关（按钮修复，主人 2026-12-21）：
+                        // 绿 = 开 / 灰 = 关。
+                        let (label, bg) = if self.merge_click {
+                            ("点击合并: 开", 0x2e8b57u32)
+                        } else {
+                            ("点击合并: 关", 0x555555u32)
+                        };
+                        div()
+                            .id("btn-merge-click")
+                            .px_3()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(rgb(bg))
+                            .text_color(rgb(0xffffff))
+                            .cursor_pointer()
+                            .child(label)
+                            .tooltip(move |_, cx| cx.new(|_| TipView {
+                                text: "点击合并开关（按钮修复）。开：点「裁剪 motion」时同时把连续的 press/release 配对去重合并成 Click 指令（输入源对一次点击可能发多次 button 事件，press×2 + release×2 去重成单个 click；press/release 之间有 motion 的 drag 不合并）；关：只做 motion 合并".to_string(),
+                            }).into())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.merge_click = !this.merge_click;
                                 cx.notify();
                             }))
                             .into_any_element()
