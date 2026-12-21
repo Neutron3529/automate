@@ -10,6 +10,10 @@
 //!
 //! 从 automate/src/recording.rs 抽出（循环展开/ScaleGap/interp/pacing/输入闸门
 //! 语义不变；ReplayTarget 参数类型换成 rec_core 版）。
+//!
+//! v2 格式（主人 BUG 报告 2026-12-21）：① Button 带 pos 坐标——回放先 motion
+//! 到 pos 再注入 button（inject_plan）；② Loop 拆成 LoopStart{count}..LoopEnd
+//! 配对——loop_expand 按配对段展开（支持嵌套），未配对标记防御性忽略。
 
 use std::path::Path;
 use std::time::Duration;
@@ -118,7 +122,7 @@ pub fn expand(events: &[RecordEvent]) -> Vec<PlannedEvent> {
             RecordEvent::ScaleGap { factor } => {
                 gap_scale = factor.max(0.0);
             }
-            RecordEvent::Loop { .. } => {} // 展开阶段已处理，防御性跳过
+            RecordEvent::LoopStart { .. } | RecordEvent::LoopEnd => {} // 展开阶段已处理，防御性跳过
             // InterpMotion（裁剪指令）：从当前时刻 acc 起，在 duration_ms（×
             // gap_scale）内从起点线性插值到终点，按 16ms 步长发 motion 事件；
             // 起点 @ acc、终点 @ acc+dur，插值结束后 acc 推进 dur（下一事件基准）。
@@ -167,40 +171,81 @@ pub fn expand(events: &[RecordEvent]) -> Vec<PlannedEvent> {
     interp_expand(&out)
 }
 
-/// 循环展开：Loop{count} 把「此前到上一个 Loop」的段重复 count 次。
+/// 循环展开：LoopStart{count}..LoopEnd 配对的段重复 count 次（主人 BUG 4，
+/// v2 格式替代旧「Loop 标记在段尾」语义）。
 ///
-/// 展开语义：原段本身算 1 次；重复段第一个事件 delta 置 0（紧接上一段末尾，
-/// 段间无间隔），段内其余事件 delta 不变（段内相对间隔保持）；段后事件 delta
-/// 不变（接在最后复制段之后，保持原间隔、时间单调）。空段或 count=0 的 Loop
-/// 直接丢弃。Loop/ScaleGap 标记不进输出。
+/// 展开语义（时间处理与旧版一致）：原段本身算 1 次；重复段第一个事件 delta
+/// 置 0（紧接上一段末尾，段间无间隔），段内其余事件 delta 不变（段内相对
+/// 间隔保持）；段后事件 delta 不变（保持原间隔、时间单调）。空段或 count=0
+/// 的循环直接丢弃（标记不进输出）。
+///
+/// 嵌套循环：内层先展开（内层重复结果作为外层段内容），外层段再整体重复。
+/// 未配对标记（LoopStart 无 LoopEnd / LoopEnd 无 LoopStart）：标记忽略、
+/// 事件原样保留不重复（validate 报错提示；回放防御性处理不 panic）。
 fn loop_expand(events: &[RecordEvent]) -> Vec<RecordEvent> {
+    expand_segment(events)
+}
+
+/// 递归展开一个事件段：遇到 LoopStart 找配对 LoopEnd（嵌套 depth 计数），
+/// 段内容递归展开（内层先展开）后重复 count 次；未配对标记忽略（防御）。
+fn expand_segment(events: &[RecordEvent]) -> Vec<RecordEvent> {
     let mut out: Vec<RecordEvent> = Vec::new();
-    let mut seg_start = 0usize;
-    for (i, ev) in events.iter().enumerate() {
-        if let RecordEvent::Loop { count } = ev {
-            let seg = &events[seg_start..i];
-            seg_start = i + 1;
-            if seg.is_empty() || *count == 0 {
-                continue;
+    let mut i = 0usize;
+    while i < events.len() {
+        if let RecordEvent::LoopStart { count } = &events[i] {
+            // 找配对的 LoopEnd（嵌套 depth 计数：内层 LoopStart 加深）。
+            let mut depth = 1usize;
+            let mut j = i + 1;
+            while j < events.len() {
+                match &events[j] {
+                    RecordEvent::LoopStart { .. } => depth += 1,
+                    RecordEvent::LoopEnd => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
             }
-            for k in 0..*count {
-                for (j, e) in seg.iter().enumerate() {
-                    if k == 0 || j > 0 {
-                        out.push(e.clone());
-                    } else {
-                        // 复制段第一个事件：delta 置 0（紧接上一段末尾）。
-                        out.push(zero_delta(e));
+            let count = *count;
+            if j < events.len() {
+                // 配对找到：段 = events[i+1..j]（不含两个标记）。
+                let seg = &events[i + 1..j];
+                if !seg.is_empty() && count > 0 {
+                    // 内层先展开（嵌套循环）。
+                    let inner = expand_segment(seg);
+                    // 重复 count 次（原段算 1 次；重复段首事件 delta 置 0）。
+                    for k in 0..count {
+                        for (m, e) in inner.iter().enumerate() {
+                            if k == 0 || m > 0 {
+                                out.push(e.clone());
+                            } else {
+                                out.push(zero_delta(e));
+                            }
+                        }
                     }
                 }
+                i = j + 1; // 跳过 LoopEnd。
+            } else {
+                // 未配对 LoopStart：标记忽略，剩余事件原样保留（防御）。
+                out.extend_from_slice(&events[i + 1..]);
+                break;
             }
+        } else if matches!(events[i], RecordEvent::LoopEnd) {
+            // 未配对 LoopEnd：忽略（防御）。
+            i += 1;
+        } else {
+            out.push(events[i].clone());
+            i += 1;
         }
     }
-    // 最后一个 Loop 之后的剩余段。
-    out.extend_from_slice(&events[seg_start..]);
     out
 }
 
-/// 复制事件并把 delta 置 0（循环展开的重复段首事件用；坐标/按钮/键内容不变）。
+/// 复制事件并把 delta 置 0（循环展开的重复段首事件用；坐标/按钮/键内容不变，
+/// Button 的 pos 保留）。
 fn zero_delta(ev: &RecordEvent) -> RecordEvent {
     match ev {
         RecordEvent::Motion { x, y, interp, .. } => RecordEvent::Motion {
@@ -209,10 +254,11 @@ fn zero_delta(ev: &RecordEvent) -> RecordEvent {
             delta_ms: 0,
             interp: *interp,
         },
-        RecordEvent::Button { btn, pressed, .. } => RecordEvent::Button {
+        RecordEvent::Button { btn, pressed, pos, .. } => RecordEvent::Button {
             btn: *btn,
             pressed: *pressed,
             delta_ms: 0,
+            pos: *pos,
         },
         RecordEvent::Key { combo, pressed, .. } => RecordEvent::Key {
             combo: combo.clone(),
@@ -226,7 +272,7 @@ fn zero_delta(ev: &RecordEvent) -> RecordEvent {
         // InterpMotion 的 duration_ms 是它自己的时间属性（插值持续时间），
         // 复制段时保持原值（不能置 0，否则插值瞬间完成）。
         RecordEvent::InterpMotion { .. } => ev.clone(),
-        RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. } => ev.clone(),
+        RecordEvent::LoopStart { .. } | RecordEvent::LoopEnd | RecordEvent::ScaleGap { .. } => ev.clone(),
     }
 }
 
@@ -274,14 +320,15 @@ fn interp_expand(out: &[PlannedEvent]) -> Vec<PlannedEvent> {
     result
 }
 
-/// 逐事件注入（按时间序 × pacing 等待；Button 用光标坐标；Mark 不注入）。
+/// 逐事件注入（按时间序 × pacing 等待；Button 带 pos 先 motion 再注入；Mark 不注入）。
 fn inject_plan(
     plan: &[PlannedEvent],
     target: &impl ReplayTarget,
     pacing: f32,
 ) -> Result<(), ReplayError> {
     let pacing = pacing.max(0.0) as f64;
-    // 回放光标：Button 无坐标字段，用最近 Motion 事件坐标（DESIGN.md 6）。
+    // 回放光标：Button 带 pos 时先 motion 到 pos（主人 BUG 2）；pos=None
+    // （旧格式/手写无坐标）用最近 Motion 事件坐标（旧行为，DESIGN.md 6）。
     let mut cursor: (f64, f64) = (0.0, 0.0);
     let mut last_t: Option<f64> = None;
     for p in plan {
@@ -298,14 +345,20 @@ fn inject_plan(
                 cursor = (*x, *y);
                 target.inject_motion(*x, *y)?;
             }
-            RecordEvent::Button { btn, pressed, .. } => {
+            RecordEvent::Button { btn, pressed, pos, .. } => {
+                // 主人 BUG 2：先 motion 把鼠标调到点击位置（更新 cursor），
+                // 再注入 button——保证回放点击落在录制时的位置。
+                if let Some([x, y]) = pos {
+                    cursor = (*x, *y);
+                    target.inject_motion(*x, *y)?;
+                }
                 target.inject_button(cursor.0, cursor.1, *btn, *pressed)?;
             }
             RecordEvent::Key { combo, pressed, .. } => {
                 target.inject_key(combo, *pressed)?;
             }
             RecordEvent::Mark { .. } => {} // 标记不注入（编辑/裁剪用）
-            RecordEvent::Loop { .. } | RecordEvent::ScaleGap { .. } => {} // 展开阶段已处理
+            RecordEvent::LoopStart { .. } | RecordEvent::LoopEnd | RecordEvent::ScaleGap { .. } => {} // 展开阶段已处理
             RecordEvent::InterpMotion { .. } => {} // 展开阶段已消费（插值 motion 已展开）
         }
     }
