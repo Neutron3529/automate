@@ -62,6 +62,7 @@ pub enum ObservedTransport {
 
 /// 观测总超时：未命中时轮询上限（DESIGN.md 3.9 流程第 4 步：超时 → Unknown）。
 /// pub：seat.rs wayland-only 路观测超时同款引用（原硬编码 10s 对齐此值）。
+#[cfg(feature = "x11")]
 pub const OBSERVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 轮询间隔（进程树/回调/bridge fd 都是轻查询，100ms 足够跟手）。

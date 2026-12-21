@@ -647,8 +647,11 @@ impl AutomateSeat {
             let _ = bwrap_pid;
             let baseline: std::collections::HashSet<_> =
                 self.proxy.connected_apps().into_iter().collect();
-            let deadline = std::time::Instant::now() + detect::OBSERVE_TIMEOUT;
-            while std::time::Instant::now() < deadline {
+            // wayland-only线需要等待至连接建立，起见不需要处理超时问题
+            // 如果必须处理wayland+x11的情形，需要询问用户如何实现
+            // let deadline = std::time::Instant::now() + detect::OBSERVE_TIMEOUT;
+            // while std::time::Instant::now() < deadline {
+            loop {
                 let has_new = self
                     .proxy
                     .connected_apps()
@@ -660,11 +663,11 @@ impl AutomateSeat {
                 }
                 std::thread::sleep(POLL_INTERVAL);
             }
-            warn!(
-                "observe_transport: wayland-only, no new connection within {:?} timeout",
-                detect::OBSERVE_TIMEOUT
-            );
-            ObservedTransport::Unknown
+            // warn!(
+            //     "observe_transport: wayland-only, no new connection within {:?} timeout",
+            //     detect::OBSERVE_TIMEOUT
+            // );
+            // ObservedTransport::Unknown
         }
     }
 
