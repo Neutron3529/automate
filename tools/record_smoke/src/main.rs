@@ -12,8 +12,13 @@
 //! a. 结构化录制 round-trip：on_tap 喂事件 → save JSON → parse_recording →
 //!    replay 注入序列与录制一致；
 //! b. arm 起点过滤：Arming 态喂纯 Motion 不记录，第一个 Button 才开始记录；
-//! c. mark 标记、loop 循环展开、scale_gap 间隔调整、motion interp 插值各一个用例；
+//! c. mark 标记、loop 循环展开（v2 LoopStart/LoopEnd 配对）、scale_gap 间隔
+//!    调整、motion interp 插值各一个用例；
 //! d. 输入闸门：replay 前 set_input_gate(false)、毕 set_input_gate(true)。
+//!
+//! v2 格式（主人 BUG 报告 2026-12-21）：Button 自带点击坐标 pos（录制端记录，
+//! 回放先 motion 到 pos 再注入 button，不再「Button 前补 Motion」）；Loop 拆成
+//! LoopStart{count}..LoopEnd 配对。
 //!
 //! 不依赖真 proxy（Mock 注入），纯逻辑验证；真机验证见 proxy_smoke 风格的
 //! 可选步骤（需要真实 KWin 输入触发 tap，注入路径不触发 tap）。
@@ -102,7 +107,8 @@ impl ReplayTarget for MockReplayTarget {
 // ------------------------------------------------------------------
 
 /// a. round-trip：on_tap 喂事件 → save JSON → parse → replay 注入序列一致。
-/// 注意 Arming 态第一个 Motion 不记录，但 Button 前会补一个 Motion（光标基准）。
+/// 注意 Arming 态第一个 Motion 不记录（坐标仍跟踪）；v2 Button 自带 pos
+/// （= 点击时鼠标位置），不再补 Motion；回放 Button pos 先 motion 再注入。
 fn test_roundtrip() {
     let mut rec = Recorder::new();
     rec.apply(RecCommand::Arm);
@@ -120,8 +126,9 @@ fn test_roundtrip() {
     rec.on_tap(&TappedEvent::Motion { x: 30.0, y: 40.0 });
     rec.apply(RecCommand::Stop);
 
-    // 录制流：[Motion(10,20) 补, Button(press), Button(release), Motion(30,40)]。
-    assert_eq!(rec.events().len(), 4, "录制事件数应为 4: {:?}", rec.events());
+    // 录制流（v2）：[Button(press,pos=(10,20)), Button(release,pos=(10,20)),
+    // Motion(30,40)]——Button 自带坐标，无补 Motion。
+    assert_eq!(rec.events().len(), 3, "录制事件数应为 3: {:?}", rec.events());
     assert_eq!(rec.state(), RecState::Idle);
 
     // save -> parse round-trip。
@@ -131,10 +138,10 @@ fn test_roundtrip() {
     std::fs::remove_file(&path).ok();
     assert_eq!(parsed.version, RECORDING_VERSION);
     assert_eq!(parsed.pacing, 1.0);
-    assert_eq!(parsed.events.len(), 4);
+    assert_eq!(parsed.events.len(), 3);
     assert_eq!(parsed.events, rec.events());
 
-    // replay：注入序列与录制一致（Button 用 Motion 维护的光标坐标）。
+    // replay：Button pos 先 motion 到坐标再注入（press/release 各一次 motion）。
     let mock = MockReplayTarget::new();
     replay(&parsed, &mock).expect("replay 失败");
     let calls = mock.calls();
@@ -144,6 +151,7 @@ fn test_roundtrip() {
             Call::Gate(false),
             Call::Motion(10.0, 20.0),
             Call::Button(10.0, 20.0, BTN_LEFT, true),
+            Call::Motion(10.0, 20.0),
             Call::Button(10.0, 20.0, BTN_LEFT, false),
             Call::Motion(30.0, 40.0),
             Call::Gate(true),
@@ -169,23 +177,19 @@ fn test_arm_filter() {
         pressed: true,
     });
     assert_eq!(rec.state(), RecState::Recording);
-    // 事件流：[Motion(7,7) 补（Arming 态最后坐标，回放光标基准）, Button(press)]。
+    // 事件流（v2）：[Button(press, pos=(7,7))]——Arming 态纯 Motion 不记录
+    // （坐标跟踪），Button 自带点击坐标，不再补 Motion。
     assert_eq!(
         rec.events(),
         &[
-            RecordEvent::Motion {
-                x: 7.0,
-                y: 7.0,
-                delta_ms: 0,
-                interp: false
-            },
             RecordEvent::Button {
                 btn: BTN_LEFT,
                 pressed: true,
-                delta_ms: 0
+                delta_ms: 0,
+                pos: Some([7.0, 7.0]),
             },
         ],
-        "arm 过滤 + 光标基准补 Motion 不符: {:?}",
+        "arm 过滤 + Button pos 不符: {:?}",
         rec.events()
     );
 
@@ -201,7 +205,7 @@ fn test_mark() {
     rec.on_tap(&TappedEvent::Button {
         btn: BTN_LEFT,
         pressed: true,
-    }); // 转 Recording（Arming 态最后 Motion 未喂过，光标基准 (0,0)）
+    }); // 转 Recording（Arming 态最后 Motion 未喂过，pos=(0,0)）
     rec.apply(RecCommand::MarkStart);
     rec.on_tap(&TappedEvent::Motion { x: 1.0, y: 2.0 });
     rec.apply(RecCommand::MarkEnd);
@@ -210,16 +214,11 @@ fn test_mark() {
     assert_eq!(
         rec.events(),
         &[
-            RecordEvent::Motion {
-                x: 0.0,
-                y: 0.0,
-                delta_ms: 0,
-                interp: false
-            },
             RecordEvent::Button {
                 btn: BTN_LEFT,
                 pressed: true,
-                delta_ms: 0
+                delta_ms: 0,
+                pos: Some([0.0, 0.0]),
             },
             RecordEvent::Mark {
                 start: true,
@@ -259,12 +258,14 @@ fn test_mark() {
     );
 }
 
-/// c2. loop 循环展开：Loop{count} 把段重复 count 次（原段算 1 次，重复段
-/// ts 加偏移保证单调；坐标不变）。
+/// c2. loop 循环展开（v2 LoopStart/LoopEnd 配对）：段重复 count 次（原段算
+/// 1 次，重复段首事件 Δ0 紧接；坐标不变）。Button pos=None（回放用光标，
+/// 调用序列与旧版一致——本用例验证循环展开而非 pos）。
 fn test_loop() {
     let rec = Recording {
         version: RECORDING_VERSION,
         events: vec![
+            RecordEvent::LoopStart { count: 2 },
             RecordEvent::Motion {
                 x: 0.0,
                 y: 0.0,
@@ -275,13 +276,15 @@ fn test_loop() {
                 btn: BTN_LEFT,
                 pressed: true,
                 delta_ms: 5,
+                pos: None,
             },
             RecordEvent::Button {
                 btn: BTN_LEFT,
                 pressed: false,
                 delta_ms: 10,
+                pos: None,
             },
-            RecordEvent::Loop { count: 2 },
+            RecordEvent::LoopEnd,
         ],
         pacing: 1.0,
     };
@@ -320,12 +323,14 @@ fn test_scale_gap() {
                 btn: BTN_LEFT,
                 pressed: true,
                 delta_ms: 10,
+                pos: None,
             },
             RecordEvent::ScaleGap { factor: 0.5 },
             RecordEvent::Button {
                 btn: BTN_LEFT,
                 pressed: false,
                 delta_ms: 20,
+                pos: None,
             },
         ],
         pacing: 1.0,
