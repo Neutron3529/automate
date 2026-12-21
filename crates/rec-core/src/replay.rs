@@ -365,7 +365,7 @@ fn inject_plan(
     Ok(())
 }
 
-// ------------------------------------------------------------------ 测试（InterpMotion 展开）
+// ------------------------------------------------------------------ 测试（InterpMotion 展开 + 循环展开）
 
 #[cfg(test)]
 mod tests {
@@ -452,5 +452,114 @@ mod tests {
         assert_eq!(plan.len(), 3);
         assert_eq!(plan[1].t_ms, 0.0);
         assert_eq!(plan[2].t_ms, 0.0);
+    }
+
+    /// 循环展开（v2 LoopStart/LoopEnd 配对，主人 BUG 4）：[M0, LoopStart(2),
+    /// M1, M2, LoopEnd] -> 段 [M1, M2] 重复 2 次 = [M0, M1, M2, M1(Δ0), M2]；
+    /// 重复段首事件（M1）delta 置 0 紧接上一段。
+    #[test]
+    fn loop_start_end_expands_segment() {
+        let m = |x: f64, d: u64| RecordEvent::Motion { x, y: 0.0, delta_ms: d, interp: false };
+        let events = vec![
+            m(0.0, 0),
+            RecordEvent::LoopStart { count: 2 },
+            m(10.0, 100),
+            m(20.0, 100),
+            RecordEvent::LoopEnd,
+        ];
+        let plan = expand(&events);
+        // count=2 = 段总共播 2 次（原段 1 次 + 重复 1 次）：段 [M1, M2] 2 事件
+        // ×2 = 4 个 + 段外 M0 = 5 个（LoopStart/LoopEnd 不进输出）。
+        assert_eq!(plan.len(), 5, "{:?}", plan.iter().map(|p| &p.event).collect::<Vec<_>>());
+        // 时间：M0@0 / M1@100 / M2@200 / 重复段 M1(Δ0)@200（紧接）/ M2@300。
+        let ts: Vec<f64> = plan.iter().map(|p| p.t_ms).collect();
+        assert_eq!(ts, vec![0.0, 100.0, 200.0, 200.0, 300.0]);
+    }
+
+    /// 嵌套循环（内层先展开）：[LoopStart(2), M0, LoopStart(3), M1, LoopEnd,
+    /// LoopEnd] -> 内层段 [M1] 重复 3 次，外层段 [M0, M1×3] 重复 2 次。
+    #[test]
+    fn nested_loop_expands_inner_first() {
+        let m = |x: f64, d: u64| RecordEvent::Motion { x, y: 0.0, delta_ms: d, interp: false };
+        let events = vec![
+            RecordEvent::LoopStart { count: 2 },
+            m(0.0, 0),
+            RecordEvent::LoopStart { count: 3 },
+            m(10.0, 100),
+            RecordEvent::LoopEnd,
+            RecordEvent::LoopEnd,
+        ];
+        let plan = expand(&events);
+        // 内层：M1 ×3；外层：[M0, M1, M1, M1] ×2 = 8 个事件。
+        assert_eq!(plan.len(), 8);
+    }
+
+    /// 未配对标记防御：LoopStart 无 LoopEnd -> 标记忽略、事件原样保留不重复；
+    /// 孤立 LoopEnd -> 忽略。
+    #[test]
+    fn unmatched_loop_markers_defensive() {
+        let m = |x: f64, d: u64| RecordEvent::Motion { x, y: 0.0, delta_ms: d, interp: false };
+        // LoopStart 无 LoopEnd：事件原样保留（不重复）。
+        let events = vec![m(0.0, 0), RecordEvent::LoopStart { count: 5 }, m(10.0, 100)];
+        let plan = expand(&events);
+        assert_eq!(plan.len(), 2, "未配对 LoopStart 不重复: {:?}", plan);
+        // 孤立 LoopEnd：忽略。
+        let events2 = vec![m(0.0, 0), RecordEvent::LoopEnd, m(10.0, 100)];
+        let plan2 = expand(&events2);
+        assert_eq!(plan2.len(), 2);
+    }
+
+    /// Button pos 回放（主人 BUG 2）：Button 带 pos 时回放先 inject_motion(pos)
+    /// 再 inject_button；pos=None 退回光标坐标（旧行为）。
+    #[test]
+    fn button_pos_injects_motion_first() {
+        use std::sync::{Arc, Mutex};
+        // 轻量 mock：记录注入序列。
+        struct Mock {
+            log: Mutex<Vec<String>>,
+        }
+        impl ReplayTarget for Mock {
+            fn inject_motion(&self, x: f64, y: f64) -> Result<(), ReplayError> {
+                self.log.lock().unwrap().push(format!("motion {x},{y}"));
+                Ok(())
+            }
+            fn inject_button(&self, x: f64, y: f64, btn: u32, pressed: bool) -> Result<(), ReplayError> {
+                self.log.lock().unwrap().push(format!("button {x},{y} {btn} {pressed}"));
+                Ok(())
+            }
+            fn inject_key(&self, _combo: &KeyCombo, _pressed: bool) -> Result<(), ReplayError> {
+                Ok(())
+            }
+            fn inject_text(&self, _text: &str) -> Result<(), ReplayError> {
+                Ok(())
+            }
+            fn inject_scroll(&self, _dx: i32, _dy: i32) -> Result<(), ReplayError> {
+                Ok(())
+            }
+            fn set_input_gate(&self, _open: bool) {}
+        }
+        let mock = Mock { log: Mutex::new(Vec::new()) };
+        // 注意：pacing=0 全速（测试不等待）。
+        let rec = Recording {
+            version: RECORDING_VERSION,
+            events: vec![
+                // pos=None 的 Button（旧格式）：用光标 (0,0)。
+                RecordEvent::Button { btn: 0x110, pressed: true, delta_ms: 0, pos: None },
+                // pos=Some 的 Button：先 motion 到 (50,60) 再 button。
+                RecordEvent::Button { btn: 0x110, pressed: false, delta_ms: 0, pos: Some([50.0, 60.0]) },
+            ],
+            pacing: 0.0,
+        };
+        replay(&rec, &mock).unwrap();
+        let log = mock.log.lock().unwrap();
+        assert_eq!(
+            *log,
+            vec![
+                "button 0,0 272 true".to_string(),
+                "motion 50,60".to_string(),
+                "button 50,60 272 false".to_string(),
+            ],
+            "pos 有的先 motion 再 button；pos=None 用光标"
+        );
     }
 }
