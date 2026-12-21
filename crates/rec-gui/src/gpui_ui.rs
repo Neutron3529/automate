@@ -169,7 +169,9 @@ struct RecGuiApp {
     // 录制编辑
     rec_path: String,
     recording: Option<Recording>,
-    selected: Option<usize>,
+    /// 选区（批量选取，主人需求 2026-12-21 ②）：None = 无选区；Some = 选区
+    /// （anchor/focus 闭区间）。shift 点击扩展、普通点击单选。
+    selection: Option<editor::Selection>,
     // 输入缓冲
     custom_cmd: String,
     replay_speed: String,
@@ -227,7 +229,7 @@ impl RecGuiApp {
             active_tab: Tab::Rec,
             rec_path: DEFAULT_REC_PATH.to_string(),
             recording: None,
-            selected: None,
+            selection: None,
             custom_cmd: String::new(),
             replay_speed: "1".to_string(),
             loop_count: "2".to_string(),
@@ -368,7 +370,7 @@ impl RecGuiApp {
                             rec.pacing
                         ));
                         self.recording = Some(rec);
-                        self.selected = None;
+                        self.selection = None;
                         self.pacing = self
                             .recording
                             .as_ref()
@@ -592,7 +594,7 @@ impl RecGuiApp {
                     rec.pacing
                 ));
                 self.recording = Some(rec);
-                self.selected = None;
+                self.selection = None;
                 self.pacing = self
                     .recording
                     .as_ref()
@@ -615,72 +617,130 @@ impl RecGuiApp {
     }
 
     fn select_event(&mut self, idx: usize) {
-        self.selected = Some(idx);
+        // 普通点击：单选（锚点重置为 idx）。
+        self.selection = Some(editor::Selection::single(idx));
         if let Some(rec) = &self.recording {
             self.log(editor::event_line(rec, idx));
         }
     }
 
-    fn delete_selected(&mut self) {
-        if let (Some(rec), Some(idx)) = (self.recording.as_mut(), self.selected) {
-            if rec_core::edit::delete_event(rec, idx) {
-                self.log(format!("删除事件 {idx}"));
-                self.selected = None;
-            } else {
-                self.log(format!("删除失败: 下标 {idx} 越界"));
+    /// shift 点击：扩展选区（锚点不变，焦点移到 idx；需求 2026-12-21 ②）。
+    fn extend_selection(&mut self, idx: usize) {
+        let Some(sel) = self.selection else {
+            // 无选区时 shift 点击 = 单选。
+            self.selection = Some(editor::Selection::single(idx));
+            if let Some(rec) = &self.recording {
+                self.log(editor::event_line(rec, idx));
             }
+            return;
+        };
+        self.selection = Some(sel.extend_to(idx));
+        if self.recording.is_some() {
+            let (a, b) = self.selection.unwrap().range();
+            self.log(format!("选区扩展: [{a}, {b}]（{} 事件）", b - a + 1));
+        }
+    }
+
+    fn delete_selected(&mut self) {
+        // 批量删除：删除选区内全部事件（从后往前，避免索引错位）。
+        let Some(sel) = self.selection else {
+            self.log("删除失败: 未选中事件");
+            return;
+        };
+        if let Some(rec) = self.recording.as_mut() {
+            let (a, b) = sel.range();
+            let mut deleted = 0usize;
+            for idx in (a..=b).rev() {
+                if idx < rec.events.len() && rec_core::edit::delete_event(rec, idx) {
+                    deleted += 1;
+                }
+            }
+            self.selection = None;
+            self.log(format!("删除选区: {deleted} 事件（原索引 [{a}, {b}]）"));
         }
     }
 
     fn toggle_interp(&mut self) {
-        if let (Some(rec), Some(idx)) = (self.recording.as_mut(), self.selected) {
-            if rec_core::edit::set_interp(rec, idx, !matches!(rec.events.get(idx), Some(RecordEvent::Motion { interp: true, .. }))) {
-                self.log(format!("切换 interp @ {idx}"));
-            } else {
-                self.log(format!("interp 切换失败: 事件 {idx} 不是 Motion"));
+        // 批量切换：选区内所有 Motion 事件切换 interp（非 Motion 跳过）。
+        let Some(sel) = self.selection else {
+            self.log("interp 切换失败: 未选中事件");
+            return;
+        };
+        if let Some(rec) = self.recording.as_mut() {
+            let (a, b) = sel.range();
+            let mut toggled = 0usize;
+            let mut skipped = 0usize;
+            for idx in a..=b {
+                if idx >= rec.events.len() {
+                    continue;
+                }
+                let new_val = !matches!(rec.events.get(idx), Some(RecordEvent::Motion { interp: true, .. }));
+                if rec_core::edit::set_interp(rec, idx, new_val) {
+                    toggled += 1;
+                } else {
+                    skipped += 1;
+                }
             }
+            self.log(format!("切换 interp: {toggled} 个 Motion（跳过 {skipped} 个非 Motion）"));
         }
     }
 
     fn move_selected(&mut self, delta: i32) {
-        if let (Some(rec), Some(idx)) = (self.recording.as_mut(), self.selected) {
-            let new_idx = idx as i32 + delta;
-            if new_idx < 0 {
-                return;
-            }
-            let new_idx = new_idx as usize;
-            if new_idx >= rec.events.len() {
-                return;
-            }
-            if rec_core::edit::move_event(rec, idx, new_idx) {
-                self.selected = Some(new_idx);
-                self.log(format!("移动事件 {idx} -> {new_idx}"));
+        // 选区整体移动：上移 = 选区前一个事件越过选区到选区末尾；下移 = 选区后
+        // 一个事件越过选区到选区起点（单选时等价于原「与前/后一个交换」）。
+        let Some(sel) = self.selection else {
+            self.log("移动失败: 未选中事件");
+            return;
+        };
+        if let Some(rec) = self.recording.as_mut() {
+            let (a, b) = sel.range();
+            if delta < 0 {
+                // 上移：需要 a > 0。
+                if a == 0 {
+                    self.log("移动失败: 选区已在顶部");
+                    return;
+                }
+                if rec_core::edit::move_event(rec, a - 1, b) {
+                    self.selection = Some(editor::Selection { anchor: a - 1, focus: b - 1 });
+                    self.log(format!("选区上移: [{a}, {b}] -> [{}, {}]", a - 1, b - 1));
+                }
+            } else {
+                // 下移：需要 b + 1 < len。
+                if b + 1 >= rec.events.len() {
+                    self.log("移动失败: 选区已在底部");
+                    return;
+                }
+                if rec_core::edit::move_event(rec, b + 1, a) {
+                    self.selection = Some(editor::Selection { anchor: a + 1, focus: b + 1 });
+                    self.log(format!("选区下移: [{a}, {b}] -> [{}, {}]", a + 1, b + 1));
+                }
             }
         }
     }
 
     fn insert_motion(&mut self) {
         if let Some(rec) = self.recording.as_mut() {
-            let idx = self.selected.unwrap_or(rec.events.len());
+            // 插入位置 = 选区起点（无选区 = 末尾）。
+            let idx = self.selection.map(|s| s.range().0).unwrap_or(rec.events.len());
             rec_core::edit::insert_event(
                 rec,
                 idx,
                 RecordEvent::Motion { x: 0.0, y: 0.0, delta_ms: 0, interp: false },
             );
-            self.selected = Some(idx);
+            self.selection = Some(editor::Selection::single(idx));
             self.log(format!("插入 Motion @ {idx}"));
         }
     }
 
     fn insert_button(&mut self) {
         if let Some(rec) = self.recording.as_mut() {
-            let idx = self.selected.unwrap_or(rec.events.len());
+            let idx = self.selection.map(|s| s.range().0).unwrap_or(rec.events.len());
             rec_core::edit::insert_event(
                 rec,
                 idx,
                 RecordEvent::Button { btn: BTN_LEFT, pressed: true, delta_ms: 0 },
             );
-            self.selected = Some(idx);
+            self.selection = Some(editor::Selection::single(idx));
             self.log(format!("插入 Button(BTN_LEFT) @ {idx}"));
         }
     }
@@ -692,7 +752,7 @@ impl RecGuiApp {
                 self.log("插入 Key 失败: 键名为空");
                 return;
             }
-            let idx = self.selected.unwrap_or(rec.events.len());
+            let idx = self.selection.map(|s| s.range().0).unwrap_or(rec.events.len());
             rec_core::edit::insert_event(
                 rec,
                 idx,
@@ -702,7 +762,7 @@ impl RecGuiApp {
                     delta_ms: 0,
                 },
             );
-            self.selected = Some(idx);
+            self.selection = Some(editor::Selection::single(idx));
             self.log(format!("插入 Key @ {idx}"));
         }
     }
@@ -714,16 +774,30 @@ impl RecGuiApp {
                 rec_core::edit::set_pacing(rec, p);
                 msgs.push(format!("pacing = {p}"));
             }
-            if let Some(idx) = self.selected {
-                if let Ok(c) = self.loop_count.trim().parse::<usize>()
-                    && rec_core::edit::set_loop_count(rec, idx, c)
-                {
-                    msgs.push(format!("Loop count = {c} @ {idx}"));
+            // 批量应用：遍历选区，Loop 事件设 count、ScaleGap 事件设 factor。
+            if let Some(sel) = self.selection {
+                let (a, b) = sel.range();
+                let mut loop_n = 0usize;
+                let mut gap_n = 0usize;
+                if let Ok(c) = self.loop_count.trim().parse::<usize>() {
+                    for idx in a..=b {
+                        if idx < rec.events.len() && rec_core::edit::set_loop_count(rec, idx, c) {
+                            loop_n += 1;
+                        }
+                    }
+                    if loop_n > 0 {
+                        msgs.push(format!("Loop count = {c}（{loop_n} 个）"));
+                    }
                 }
-                if let Ok(f) = self.gap_factor.trim().parse::<f32>()
-                    && rec_core::edit::set_scale_gap(rec, idx, f)
-                {
-                    msgs.push(format!("ScaleGap factor = {f} @ {idx}"));
+                if let Ok(f) = self.gap_factor.trim().parse::<f32>() {
+                    for idx in a..=b {
+                        if idx < rec.events.len() && rec_core::edit::set_scale_gap(rec, idx, f) {
+                            gap_n += 1;
+                        }
+                    }
+                    if gap_n > 0 {
+                        msgs.push(format!("ScaleGap factor = {f}（{gap_n} 个）"));
+                    }
                 }
             }
         }
@@ -749,7 +823,7 @@ impl RecGuiApp {
                 return;
             }
             rec_core::edit::trim(rec, start, end);
-            self.selected = None;
+            self.selection = None;
             self.log(format!("按 Mark 裁剪: [{start}, {end}]ms"));
         }
     }
@@ -1099,7 +1173,7 @@ impl RecGuiApp {
             .flex_col()
             .gap_2()
             .child(Self::section_title("事件"))
-            .child(Self::section_hint("点击事件选中；删除 / interp / 移动 / 插入 / 裁剪作用于选中事件"))
+            .child(Self::section_hint("点击事件选中；shift 点击扩展选区（相邻多条）；删除 / interp / 移动 / 插入 / 裁剪作用于选区（批量）"))
             .child(self.render_event_list(cx))
             .child(
                 div()
@@ -1108,10 +1182,10 @@ impl RecGuiApp {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(self.button_view("btn-del", "删除", Some("删除选中事件（未选中无操作）"), |this, _, _, _| this.delete_selected(), cx))
-                    .child(self.button_view("btn-interp", "interp", Some("切换选中 Motion 事件的插值开关（非 Motion 无操作）"), |this, _, _, _| this.toggle_interp(), cx))
-                    .child(self.button_view("btn-up", "上移", Some("选中事件与前一个交换位置"), |this, _, _, _| this.move_selected(-1), cx))
-                    .child(self.button_view("btn-down", "下移", Some("选中事件与后一个交换位置"), |this, _, _, _| this.move_selected(1), cx))
+                    .child(self.button_view("btn-del", "删除", Some("删除选区内全部事件（shift 多选后批量删除；未选中无操作）"), |this, _, _, _| this.delete_selected(), cx))
+                    .child(self.button_view("btn-interp", "interp", Some("切换选区内所有 Motion 事件的插值开关（非 Motion 跳过）"), |this, _, _, _| this.toggle_interp(), cx))
+                    .child(self.button_view("btn-up", "上移", Some("选区整体上移一位（与前一个事件交换）"), |this, _, _, _| this.move_selected(-1), cx))
+                    .child(self.button_view("btn-down", "下移", Some("选区整体下移一位（与后一个事件交换）"), |this, _, _, _| this.move_selected(1), cx))
                     .child(self.button_view("btn-ins-motion", "插入 Motion", Some("在选中位置插入 Motion(0,0) 事件并选中"), |this, _, _, _| this.insert_motion(), cx))
                     .child(self.button_view("btn-ins-button", "插入 Button", Some("在选中位置插入 Button(BTN_LEFT) 按下事件并选中"), |this, _, _, _| this.insert_button(), cx))
                     .child(self.field_view(TextField::NewKey, Some(NEW_KEY_INPUT_WIDTH as f32), "key", cx))
@@ -1157,7 +1231,8 @@ impl RecGuiApp {
                 .iter()
                 .enumerate()
                 .map(|(idx, ev)| {
-                    let selected = self.selected == Some(idx);
+                    // 选区内高亮（批量选取，需求 2026-12-21 ②）。
+                    let selected = self.selection.map_or(false, |s| s.contains(idx));
                     let marker = if selected { ">" } else { " " };
                     let line = format!(
                         "{marker} {} {}",
@@ -1176,8 +1251,14 @@ impl RecGuiApp {
                         .text_sm()
                         .cursor_pointer()
                         .child(line)
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.select_event(idx);
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, _| {
+                            // shift 点击 = 扩展选区（锚点不变）；普通点击 = 单选。
+                            let shift = matches!(event, ClickEvent::Mouse(mc) if mc.down.modifiers.shift);
+                            if shift {
+                                this.extend_selection(idx);
+                            } else {
+                                this.select_event(idx);
+                            }
                         }))
                         .into_any_element()
                 })

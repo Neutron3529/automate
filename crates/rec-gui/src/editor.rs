@@ -43,3 +43,40 @@ pub fn event_line(rec: &Recording, idx: usize) -> String {
         None => format!("{idx}: <out of range>"),
     }
 }
+
+// ------------------------------------------------------------------ 选区（批量选取）
+
+/// 选区（批量选取，主人需求 2026-12-21 ②）：anchor = 锚点（普通点击重置为
+/// 当前项），focus = 当前焦点项。选区 = [min(anchor,focus), max(anchor,focus)]
+/// 连续索引闭区间；shift 点击只移动 focus（扩展/收缩选区），普通点击重置
+/// anchor+focus（回到单选）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    /// 锚点（选区起点参考：普通点击时重置）。
+    pub anchor: usize,
+    /// 焦点项（shift 点击移动它；选区 = anchor..=focus 的连续区间）。
+    pub focus: usize,
+}
+
+impl Selection {
+    /// 单选（普通点击）：锚点 = 焦点 = idx。
+    pub fn single(idx: usize) -> Self {
+        Self { anchor: idx, focus: idx }
+    }
+
+    /// shift 点击扩展：锚点不变，焦点移到 idx（选区 = anchor..=idx 或反向）。
+    pub fn extend_to(self, idx: usize) -> Self {
+        Self { anchor: self.anchor, focus: idx }
+    }
+
+    /// 选区闭区间 (start, end)（升序）。
+    pub fn range(self) -> (usize, usize) {
+        (self.anchor.min(self.focus), self.anchor.max(self.focus))
+    }
+
+    /// 是否包含索引 idx。
+    pub fn contains(self, idx: usize) -> bool {
+        let (a, b) = self.range();
+        a <= idx && idx <= b
+    }
+}
