@@ -172,6 +172,10 @@ struct RecGuiApp {
     /// 选区（批量选取，主人需求 2026-12-21 ②）：None = 无选区；Some = 选区
     /// （anchor/focus 闭区间）。shift 点击扩展、普通点击单选。
     selection: Option<editor::Selection>,
+    /// 裁剪开关（需求 3.3）：是否处理选区首尾 motion 事件（true = 首事件为
+    /// motion 时以它为起点、尾事件为 motion 时以它为终点；false = 删除首尾
+    /// 点击事件之外的 motion）。默认 true。
+    keep_edge_motion: bool,
     // 输入缓冲
     custom_cmd: String,
     replay_speed: String,
@@ -230,6 +234,7 @@ impl RecGuiApp {
             rec_path: DEFAULT_REC_PATH.to_string(),
             recording: None,
             selection: None,
+            keep_edge_motion: true,
             custom_cmd: String::new(),
             replay_speed: "1".to_string(),
             loop_count: "2".to_string(),
@@ -827,6 +832,37 @@ impl RecGuiApp {
             self.log(format!("按 Mark 裁剪: [{start}, {end}]ms"));
         }
     }
+
+    /// 裁剪 motion（需求 3.1/3.3）：把生效区域内相邻点击事件之间的 motion 合并
+    /// 成 InterpMotion 指令。生效区域 = 选区（有选区时）或全部代码（无选区）；
+    /// keep_edge_motion 开关决定首尾 motion 事件处理。裁剪后选区索引失效，清空。
+    fn trim_motion(&mut self) {
+        let Some(rec) = self.recording.as_mut() else {
+            self.log("裁剪失败: 未加载录制（先加载）");
+            return;
+        };
+        let range = self.selection.map(|s| s.range());
+        match rec_core::edit::trim_motion_to_interp(rec, range, self.keep_edge_motion) {
+            Ok(msg) => {
+                self.selection = None;
+                self.log(msg);
+            }
+            Err(e) => self.log(format!("裁剪失败: {e}")),
+        }
+    }
+
+    /// 切换「首尾 motion」开关（需求 3.3）。
+    fn toggle_keep_edge_motion(&mut self) {
+        self.keep_edge_motion = !self.keep_edge_motion;
+        self.log(format!(
+            "首尾 motion 处理: {}",
+            if self.keep_edge_motion {
+                "开（首事件为 motion 以它为起点、尾事件为 motion 以它为终点）"
+            } else {
+                "关（删除第一个点击事件之前、最后一个点击事件之后的 motion）"
+            }
+        ));
+    }
 }
 
 // ------------------------------------------------------------------ 视图
@@ -1191,6 +1227,32 @@ impl RecGuiApp {
                     .child(self.field_view(TextField::NewKey, Some(NEW_KEY_INPUT_WIDTH as f32), "key", cx))
                     .child(self.button_view("btn-ins-key", "插入 Key", Some("在选中位置插入 Key 按下事件（键名 = 左侧输入框）并选中"), |this, _, _, _| this.insert_key(), cx))
                     .child(self.button_view("btn-trim", "按 Mark 裁剪", Some("按录制中 mark start/end 标记的时间区间裁剪事件"), |this, _, _, _| this.trim_to_marks(), cx))
+                    .child(self.button_view("btn-trim-motion", "裁剪 motion", Some("把生效区域（有选区=选区内部，无选区=全部代码）内相邻点击事件之间的 motion 合并成 interp 指令；起点/终点 = 点击事件发生时鼠标位置，持续时间 = 段时间跨度；受「首尾 motion」开关影响"), |this, _, _, _| this.trim_motion(), cx))
+                    .child({
+                        // 「首尾 motion」开关（需求 3.3）：绿 = 开 / 灰 = 关。
+                        let (label, bg) = if self.keep_edge_motion {
+                            ("首尾 motion: 开", 0x2e8b57u32)
+                        } else {
+                            ("首尾 motion: 关", 0x555555u32)
+                        };
+                        div()
+                            .id("btn-keep-edge")
+                            .px_3()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(rgb(bg))
+                            .text_color(rgb(0xffffff))
+                            .cursor_pointer()
+                            .child(label)
+                            .tooltip(move |_, cx| cx.new(|_| TipView {
+                                text: "裁剪 motion 时的首尾 motion 处理开关（需求 3.3）。开：选区首事件为 motion 以它为起点、尾事件为 motion 以它为终点；关：删除选区内第一个点击事件之前、最后一个点击事件之后的 motion 事件".to_string(),
+                            }).into())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.toggle_keep_edge_motion();
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    })
                     .into_any_element(),
             )
             .into_any_element()

@@ -191,6 +191,10 @@ struct App {
     /// 选区（批量选取，主人需求 2026-12-21 ②）：None = 无选区；Some = 选区
     /// （anchor/focus 闭区间）。shift 点击扩展、普通点击单选。
     selection: Option<editor::Selection>,
+    /// 裁剪开关（需求 3.3）：是否处理选区首尾 motion 事件（true = 首事件为
+    /// motion 时以它为起点、尾事件为 motion 时以它为终点；false = 删除首尾
+    /// 点击事件之外的 motion）。默认 true。
+    keep_edge_motion: bool,
     /// shift 是否按下（keyboard_subscription 维护；事件行点击时区分单选/扩展）。
     shift_held: bool,
     // 输入缓冲
@@ -224,6 +228,10 @@ enum Message {
     MousePos(Option<(f64, f64)>),
     /// shift 修饰键状态更新（keyboard_subscription 值变化才发）。
     ModifiersChanged(bool),
+    /// 裁剪 motion（需求 3.1/3.3）：选区（或全部代码）内 motion 合并成 interp。
+    TrimMotion,
+    /// 切换「首尾 motion」开关（需求 3.3）。
+    ToggleKeepEdgeMotion,
     /// clear 按钮点击（灰 = 重新检测 / 红 = 清理 + 重新检测）。
     ClearResidue,
     DiscoverPort,
@@ -286,6 +294,7 @@ impl App {
             rec_path: DEFAULT_REC_PATH.to_string(),
             recording: None,
             selection: None,
+            keep_edge_motion: true,
             shift_held: false,
             custom_cmd: String::new(),
             replay_speed: "1".to_string(),
@@ -315,6 +324,33 @@ impl App {
             Message::MousePos(pos) => self.mouse_pos = pos,
             // shift 修饰键状态：keyboard_subscription 值变化才发（批量选取用）。
             Message::ModifiersChanged(shift) => self.shift_held = shift,
+            Message::TrimMotion => {
+                // 裁剪 motion（需求 3.1/3.3）：生效区域 = 选区（有选区时）或全部
+                // 代码（无选区）；keep_edge_motion 开关决定首尾 motion 处理。
+                if let Some(rec) = self.recording.as_mut() {
+                    let range = self.selection.map(|s| s.range());
+                    match rec_core::edit::trim_motion_to_interp(rec, range, self.keep_edge_motion) {
+                        Ok(msg) => {
+                            self.selection = None;
+                            self.log(msg);
+                        }
+                        Err(e) => self.log(format!("裁剪失败: {e}")),
+                    }
+                } else {
+                    self.log("裁剪失败: 未加载录制（先加载）");
+                }
+            }
+            Message::ToggleKeepEdgeMotion => {
+                self.keep_edge_motion = !self.keep_edge_motion;
+                self.log(format!(
+                    "首尾 motion 处理: {}",
+                    if self.keep_edge_motion {
+                        "开（首事件为 motion 以它为起点、尾事件为 motion 以它为终点）"
+                    } else {
+                        "关（删除第一个点击事件之前、最后一个点击事件之后的 motion）"
+                    }
+                ));
+            }
             Message::ClearResidue => {
                 if self.residue.is_empty() {
                     // 灰色：再检测一次（主人需求：点击灰色 clear 时进行一次检测）。
@@ -845,6 +881,35 @@ fn clear_button(app: &App) -> Element<'static, Message> {
     .into()
 }
 
+/// 「首尾 motion」开关按钮（需求 3.3）：绿 = 开 / 灰 = 关；带悬停提示。
+fn keep_edge_button(app: &App) -> Element<'static, Message> {
+    let (label, bg, tip) = if app.keep_edge_motion {
+        (
+            "首尾 motion: 开",
+            0x2e8b57,
+            "裁剪 motion 时的首尾 motion 处理开关（需求 3.3）。开：选区首事件为 motion 以它为起点、尾事件为 motion 以它为终点",
+        )
+    } else {
+        (
+            "首尾 motion: 关",
+            0x555555,
+            "裁剪 motion 时的首尾 motion 处理开关（需求 3.3）。关：删除选区内第一个点击事件之前、最后一个点击事件之后的 motion 事件",
+        )
+    };
+    tooltip(
+        button(text(label))
+            .on_press(Message::ToggleKeepEdgeMotion)
+            .style(move |_theme, _status| button::Style {
+                background: Some(iced::Background::Color(hex_color(bg))),
+                text_color: Color::WHITE,
+                ..button::Style::default()
+            }),
+        text(tip),
+        tooltip::Position::Bottom,
+    )
+    .into()
+}
+
 // ------------------------------------------------------------------ Tab 1：录制 / 控制
 
 fn rec_tab(app: &App) -> Element<'_, Message> {
@@ -1053,6 +1118,12 @@ fn edit_tab(app: &App) -> Element<'_, Message> {
                 "按录制中 mark start/end 标记的时间区间裁剪事件",
                 Message::TrimToMarks
             ),
+            tip_button(
+                "裁剪 motion",
+                "把生效区域（有选区=选区内部，无选区=全部代码）内相邻点击事件之间的 motion 合并成 interp 指令；起点/终点 = 点击事件发生时鼠标位置，持续时间 = 段时间跨度；受「首尾 motion」开关影响",
+                Message::TrimMotion
+            ),
+            keep_edge_button(app),
         ]
         .spacing(ROW_SPACING),
         section_title("参数"),
