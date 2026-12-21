@@ -4,6 +4,50 @@
 
 ## 2026-12-21
 
+### rec-gui 四 BUG 修复 + 录制格式 v2（主人 BUG 报告）
+
+主人报告 rec-gui 四个 BUG，逐一修复；其中 BUG 2/4 涉及录制格式语义，
+升 `RECORDING_VERSION` 1 → 2（v1 文件不再支持：回放/加载报 Version 错误，
+需重新录制——旧文件本就带重复 Button 缺陷）。
+
+- **BUG 1：Button press/release 重复记录（第二次 delta=0）**——根因调查：
+  主人录制文件实测模式 = 每次点击 press×2 + release×2、重复条 delta≈0，
+  与「同一 TappedEvent 喂 Recorder 两次」完全吻合（rec-core 新增
+  `double_feed_duplicates` 测试复现该模式）；注入回波已排除（注入是
+  proxy→app 方向，不经过 KWin 广播 / emit_taps）。代码层所有
+  `set_tap(SharedRecorderTap)` 路径均有幂等保护（tap_attached 标志 /
+  tap_key 去重），未找到确定性累积路径。防御修复：`SharedRecorderTap`
+  加 `tap_key="recorder"`（set_tap 同 key 替换，杜绝 tap 累积）+
+  `set_tap` 诊断日志（recorder sink 数量，>1 提示累积异常）。**待主人
+  环境复现确认**：若修复后仍重复，则属输入本身（KWin 对一次点击发两次
+  wl_pointer.button），需开 `AUTOMATE_PROXY_DEBUG=1` 看 `[ev]` 日志。
+- **BUG 2：Button 记录鼠标位置 + 回放先 motion 再 button**——`RecordEvent::Button`
+  加 `pos: Option<[f64; 2]>`（serde default 兼容无坐标 Button）：录制端
+  记录点击时鼠标位置（去掉「Button 前补 Motion」旧机制）；回放（rec-core
+  `inject_plan` + automate `inject_event`）先 motion 到 pos 再注入 button；
+  裁剪锚点坐标优先用 Button.pos；GUI「插入 Button」带当前鼠标位置（shm
+  读端）。
+- **BUG 3：delta 时间直接/批量编辑**——新增 `rec_core::edit::set_delta_ms`
+  （Motion/Button/Key/Mark 的 delta_ms 与 InterpMotion 的 duration_ms）；
+  两渲染后端参数区加 delta 输入框（ms），「应用参数」对选区内事件批量
+  设置（单选 = 直接编辑、shift 多选 = 批量编辑；LoopStart/LoopEnd/
+  ScaleGap 无时间增量自动跳过）。
+- **BUG 4：loop 渲染层级 + 两条指令 + 选区首尾包裹**——`Loop { count }`
+  拆成 `LoopStart { count }` + `LoopEnd` 配对：回放展开按配对段重复
+  count 次（支持嵌套，内层先展开；未配对标记防御性忽略 + validate 报错）；
+  GUI「添加循环指令」改为「包裹选区为循环」（选区第一条之前插 LoopStart、
+  最后一条之后插 LoopEnd，无选区报错）；事件列表渲染层级（loop 内事件
+  缩进 + 略深背景，LoopStart/LoopEnd 用 ▶/◀ 标记 + 特殊色区分何时开始/
+  结束；GPUI margin 缩进 / iced 空格缩进）。
+- **顺手修：Recording 态修饰键泄漏**——主人录制文件实测出现
+  `key: "keycode:56"`（Alt 键）Key 事件：Arming 态修饰键有过滤、Recording
+  态却直接 record。修复：Recording 态修饰键也走 apply_modifier（只维护
+  mods 集合不记录），组合键语义与 Arming 态一致。
+- 测试：rec-core 34（新增 Button pos / 重复喂入 / 修饰键过滤 / 循环配对
+  展开 / 嵌套 / 未配对防御 / pos 回放）/ automate 93 / rec-gui 14 ×
+  iced+gpui 两 feature / record_smoke 7 用例全过；rec-gui 两 feature
+  clippy 零警告。
+
 ### 录制编辑界面增强（主人需求，6 个功能）
 
 - **录制格式改时间增量语义**：`RecordEvent` 的 `ts_ms`（绝对事件时间）改为

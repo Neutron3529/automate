@@ -462,7 +462,7 @@ pub fn cleanup_unused_route(observed: ObservedTransport, bridge: &mut Option<X11
 /// 结构化录制（JSON/serde 序列化）。取代旧 M/B/K 平铺行。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Recording {
-    pub version: u32,                    // 格式版本（当前 1）
+    pub version: u32,                    // 格式版本（当前 2；v1 不再支持）
     pub events: Vec<RecordEvent>,        // 事件流（时间序）
     pub pacing: f32,                     // 全局间隔倍率（1.0 = 原速）
 }
@@ -471,10 +471,17 @@ pub struct Recording {
 pub enum RecordEvent {
     /// 鼠标移动。interp=true 表示回放时在此事件与下一事件间做平滑插值（主人裁定②）。
     Motion { x: f64, y: f64, delta_ms: u64, interp: bool },
-    Button { btn: u32, pressed: bool, delta_ms: u64 },
+    /// 按钮按下/抬起。pos = 点击发生时的鼠标位置（v2，主人 BUG 2：录制端记录，
+    /// 回放先 motion 到 pos 再注入 button；serde default 兼容无坐标 Button，
+    /// None 时回放用最近 Motion 光标坐标）。
+    Button { btn: u32, pressed: bool, delta_ms: u64, pos: Option<[f64; 2]> },
     Key { combo: KeyCombo, pressed: bool, delta_ms: u64 },
-    /// 循环标记：把此前到上一个 Loop 之间的事件重复 count 次（主人裁定②）。
-    Loop { count: usize },
+    /// 循环段开始标记（v2，主人 BUG 4；与 LoopEnd 配对）：[LoopStart 之后,
+    /// LoopEnd 之前) 的段重复 count 次（原段算 1 次）；渲染时两者之间的事件
+    /// 显示层级；GUI「包裹选区为循环」默认在选区首尾插这两个标记。
+    LoopStart { count: usize },
+    /// 循环段结束标记（与 LoopStart 配对；回放展开消费，不进输出）。
+    LoopEnd,
     /// 间隔调整标记：把后续事件间隔乘以 factor（主人裁定②「减少点击间隔」）。
     ScaleGap { factor: f32 },
     /// 插值运动指令（主人需求 2026-12-21 ③：裁剪把两个点击事件之间的 motion
