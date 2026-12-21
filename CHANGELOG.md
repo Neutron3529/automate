@@ -4,6 +4,36 @@
 
 ## 2026-12-21
 
+### 录制编辑界面增强（主人需求，6 个功能）
+
+- **录制格式改时间增量语义**：`RecordEvent` 的 `ts_ms`（绝对事件时间）改为
+  `delta_ms`（本事件与上一个事件之间的时间增量；第一个事件 = 与录制起点间隔）。
+  持续事件（sleep / InterpMotion）的增量即事件持续时间。录制器维护增量基准、
+  回放展开改 delta 累加、循环展开改「重复段首事件 delta 置 0 紧接上一段」语义、
+  `trim` 改前缀累加绝对时间、`validate` 移除 ts 单调检查；automate / tools /
+  rec-gui 构造点与 JSON 字段同步。
+- **InterpMotion 裁剪指令**：新增 `RecordEvent::InterpMotion { x0, y0, x1, y1,
+  duration_ms }`——起点 (x0,y0) → 终点 (x1,y1)，在 duration_ms 内线性插值发出
+  motion 事件；回放展开按 16ms 步长插值（gap_scale 作用于 duration）。
+- **裁剪算法**：`rec_core::edit::trim_motion_to_interp()`——生效区域（选区或
+  全部代码）内相邻点击事件（Button/Key press，含鼠标位置锚点）逐对合并 motion
+  → InterpMotion；起点/终点 = 点击事件发生时鼠标位置（需求 3.4 批量兼容），
+  duration = 段内被删 motion 的 delta 跨度（点击事件时刻不变）；「首尾 motion」
+  开关（需求 3.3）：开 = 首事件为 motion 以它为起点、尾事件为 motion 以它为
+  终点，关 = 删除第一个点击事件之前 / 最后一个点击事件之后的 motion。
+- **批量选取**：编辑界面 shift 点击扩展选区（`Selection` 锚点/焦点闭区间，
+  两个后端共享）；删除 / interp / 移动 / 插入 / 应用参数全部批量兼容；
+  GPUI 版按 `ClickEvent` 修饰键判断，iced 版监听 `ModifiersChanged` 维护
+  shift 状态（iced 鼠标事件不带修饰键）。
+- **裁剪 GUI**：编辑 tab「裁剪 motion」按钮（有选区 = 选区内部生效、无选区 =
+  全部代码生效）+「首尾 motion」bool 开关（绿开 / 灰关）。
+- **添加循环指令按钮**：选区末尾之后插入 `Loop{count}`（count = 参数区 loop
+  输入框），回放时它之前的段（选区段）重复 count 次。
+- **调试播放**：编辑 tab「调试播放」区域——播放 = 编辑器当前录制转 BatchPlan
+  发送回放（无需保存文件），停止 = 全局停止；高效调试编辑结果。
+- 测试：rec-core 26（裁剪 11 + InterpMotion 展开 3 + 既有 12）/ rec-gui 14 /
+  automate lib 93 / record_smoke 全过；两个渲染后端编译零警告。
+
 ### rec-gui 重排版（主人需求）
 
 - **区域命名分组**：每个功能区域 = 分组标题（命名）+ 说明文字 + 控件行；
