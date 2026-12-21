@@ -60,10 +60,9 @@ pub struct Recorder {
     start: Option<Instant>,
     /// 上一个已记录事件的绝对毫秒（delta_ms 增量计算基准；初始 0 = 录制起点）。
     last_abs_ms: u64,
-    /// 最近一次 Motion 坐标（Arming 态 Motion 不记录，但坐标仍跟踪）。
+    /// 最近一次 Motion 坐标（Arming 态 Motion 不记录，但坐标仍跟踪；
+    /// Button 记录 pos = 点击发生时的鼠标位置用，主人 BUG 2）。
     last_motion: (f64, f64),
-    /// 事件流里最近一次已记录 Motion 的坐标（Button 前是否需要补 Motion 用）。
-    last_recorded_motion: Option<(f64, f64)>,
     /// 当前按下的修饰键（组合键 KeyCombo 用）。
     mods: Vec<ModMask>,
 }
@@ -77,7 +76,6 @@ impl Recorder {
             start: None,
             last_abs_ms: 0,
             last_motion: (0.0, 0.0),
-            last_recorded_motion: None,
             mods: Vec::new(),
         }
     }
@@ -128,7 +126,15 @@ impl Recorder {
                     }
                 }
             },
-            RecState::Recording => self.record(ev),
+            RecState::Recording => match ev {
+                // 修饰键按下/抬起是组合键的一部分：不单独记录，只维护 mods
+                // 集合（与 Arming 态一致）。修复：之前 Recording 态直接 record，
+                // 修饰键泄漏成 "keycode:56" 之类的 Key 事件（主人录制文件实测）。
+                TappedEvent::Key { keycode, pressed } if modifier_bit(*keycode).is_some() => {
+                    self.apply_modifier(*keycode, *pressed);
+                }
+                _ => self.record(ev),
+            },
         }
     }
 
@@ -143,7 +149,6 @@ impl Recorder {
                     self.start = None;
                     self.last_abs_ms = 0;
                     self.last_motion = (0.0, 0.0);
-                    self.last_recorded_motion = None;
                     self.mods.clear();
                 }
             }
@@ -203,25 +208,16 @@ impl Recorder {
                 });
             }
             TappedEvent::Button { btn, pressed } => {
-                // Button 无坐标字段：若事件流里最近记录的 Motion 坐标与当前
-                // 光标不一致（或从未记录过 Motion），先补一个 Motion 作回放
-                // 光标基准——否则回放 Button 坐标 (0,0) 错位。Arming 态纯
-                // Motion 不记录，补的正是「触发点击时鼠标所在处」。
-                if self.last_recorded_motion != Some(self.last_motion) {
-                    let delta = self.take_delta();
-                    self.events.push(RecordEvent::Motion {
-                        x: self.last_motion.0,
-                        y: self.last_motion.1,
-                        delta_ms: delta,
-                        interp: false,
-                    });
-                    self.last_recorded_motion = Some(self.last_motion);
-                }
+                // 主人 BUG 2（2026-12-21）：Button 自带点击坐标 pos（= 点击
+                // 发生时的鼠标位置 last_motion），回放时先 motion 到 pos 再
+                // 注入 button——不再需要「Button 前补 Motion 作光标基准」的
+                // 旧机制（v2 格式 Button.pos；回放见 replay::inject_plan）。
                 let delta = self.take_delta();
                 self.events.push(RecordEvent::Button {
                     btn: *btn,
                     pressed: *pressed,
                     delta_ms: delta,
+                    pos: Some([self.last_motion.0, self.last_motion.1]),
                 });
             }
             TappedEvent::Key { keycode, pressed } => {
@@ -295,6 +291,117 @@ impl Recorder {
 impl Default for Recorder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// ------------------------------------------------------------------ 测试（录制状态机 + BUG 1/2 相关）
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ModMask, TappedEvent};
+
+    /// v2 基本流程：Arm -> Motion（Arming 不记录）-> Button press/release ->
+    /// 事件流 = [Button press(pos), Button release(pos)]（Button 自带坐标，
+    /// 不再补 Motion；主人 BUG 2）。
+    #[test]
+    fn record_button_with_pos() {
+        let mut rec = Recorder::new();
+        rec.apply(RecCommand::Arm);
+        rec.on_tap(&TappedEvent::Motion { x: 100.0, y: 200.0 }); // Arming：不记录，坐标跟踪
+        rec.on_tap(&TappedEvent::Button { btn: 0x110, pressed: true });
+        rec.on_tap(&TappedEvent::Button { btn: 0x110, pressed: false });
+        let evs = rec.events();
+        assert_eq!(evs.len(), 2, "v2：press/release 各一条，无补 Motion");
+        match &evs[0] {
+            RecordEvent::Button { btn, pressed, pos, .. } => {
+                assert_eq!(*btn, 0x110);
+                assert!(*pressed);
+                assert_eq!(pos.as_deref(), Some(&[100.0, 200.0][..]), "pos = 点击时鼠标位置");
+            }
+            e => panic!("expected Button, got {e:?}"),
+        }
+        match &evs[1] {
+            RecordEvent::Button { pressed, pos, .. } => {
+                assert!(!*pressed);
+                assert_eq!(pos.as_deref(), Some(&[100.0, 200.0][..]));
+            }
+            e => panic!("expected Button, got {e:?}"),
+        }
+    }
+
+    /// BUG 1 机制验证（主人 2026-12-21 报告：press/release 重复记录两次，
+    /// 第二次 delta=0）：正常路径（每个 TappedEvent 喂一次）press/release 各
+    /// 一条；同一事件喂两次（模拟 tap 累积 / 输入重复）-> 事件流重复，模式
+    /// 与主人录制文件吻合（press×2 + release×2，重复条 delta≈0）。
+    #[test]
+    fn double_feed_duplicates() {
+        // 正常路径：喂一次，press + release 各一条。
+        let mut rec1 = Recorder::new();
+        rec1.apply(RecCommand::Arm);
+        rec1.on_tap(&TappedEvent::Motion { x: 10.0, y: 20.0 });
+        rec1.on_tap(&TappedEvent::Button { btn: 0x110, pressed: true });
+        rec1.on_tap(&TappedEvent::Button { btn: 0x110, pressed: false });
+        assert_eq!(rec1.events().len(), 2, "正常路径无重复");
+
+        // 重复路径：同一事件喂两次（tap 累积模拟）。
+        let mut rec2 = Recorder::new();
+        rec2.apply(RecCommand::Arm);
+        rec2.on_tap(&TappedEvent::Motion { x: 10.0, y: 20.0 });
+        let press = TappedEvent::Button { btn: 0x110, pressed: true };
+        rec2.on_tap(&press);
+        rec2.on_tap(&press); // 第二次喂同一事件（tap 累积效果）
+        let release = TappedEvent::Button { btn: 0x110, pressed: false };
+        rec2.on_tap(&release);
+        rec2.on_tap(&release);
+        let evs = rec2.events();
+        assert_eq!(evs.len(), 4, "重复喂入 -> press×2 + release×2");
+        let presses = evs
+            .iter()
+            .filter(|e| matches!(e, RecordEvent::Button { pressed: true, .. }))
+            .count();
+        let releases = evs
+            .iter()
+            .filter(|e| matches!(e, RecordEvent::Button { pressed: false, .. }))
+            .count();
+        assert_eq!(presses, 2);
+        assert_eq!(releases, 2);
+    }
+
+    /// Recording 态修饰键过滤（修复 keycode:56 泄漏）：Alt press/release
+    /// 不记录（只维护 mods），后续普通键记录成组合键（mods=ALT）。
+    #[test]
+    fn recording_state_filters_modifiers() {
+        let mut rec = Recorder::new();
+        rec.apply(RecCommand::Arm);
+        // 第一个普通键转 Recording。
+        rec.on_tap(&TappedEvent::Key { keycode: 30, pressed: true }); // 'a'
+        // Recording 态按 Alt（keycode 56）：不记录，维护 mods。
+        rec.on_tap(&TappedEvent::Key { keycode: 56, pressed: true });
+        // Alt+a 组合：记录成 combo（mods=ALT）。
+        rec.on_tap(&TappedEvent::Key { keycode: 30, pressed: true });
+        rec.on_tap(&TappedEvent::Key { keycode: 56, pressed: false });
+        let evs = rec.events();
+        // 事件流：a press（无 mods）、alt+a press（mods=ALT）。Alt 本身不记录。
+        assert_eq!(evs.len(), 2, "修饰键不记录: {evs:?}");
+        match &evs[1] {
+            RecordEvent::Key { combo, pressed, .. } => {
+                assert!(*pressed);
+                assert_eq!(combo.key, "a");
+                assert!(combo.modifiers.contains(ModMask::ALT));
+            }
+            e => panic!("expected Key, got {e:?}"),
+        }
+    }
+
+    /// Arming 态修饰键：转 Recording 但不记录（原行为保持）。
+    #[test]
+    fn arming_state_modifier_not_recorded() {
+        let mut rec = Recorder::new();
+        rec.apply(RecCommand::Arm);
+        rec.on_tap(&TappedEvent::Key { keycode: 56, pressed: true }); // Alt
+        assert_eq!(rec.events().len(), 0);
+        assert_eq!(rec.state(), RecState::Recording);
     }
 }
 
