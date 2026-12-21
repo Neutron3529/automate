@@ -10,17 +10,18 @@
 升 `RECORDING_VERSION` 1 → 2（v1 文件不再支持：回放/加载报 Version 错误，
 需重新录制——旧文件本就带重复 Button 缺陷）。
 
-- **BUG 1：Button press/release 重复记录（第二次 delta=0）**——根因调查：
-  主人录制文件实测模式 = 每次点击 press×2 + release×2、重复条 delta≈0，
-  与「同一 TappedEvent 喂 Recorder 两次」完全吻合（rec-core 新增
-  `double_feed_duplicates` 测试复现该模式）；注入回波已排除（注入是
-  proxy→app 方向，不经过 KWin 广播 / emit_taps）。代码层所有
-  `set_tap(SharedRecorderTap)` 路径均有幂等保护（tap_attached 标志 /
-  tap_key 去重），未找到确定性累积路径。防御修复：`SharedRecorderTap`
-  加 `tap_key="recorder"`（set_tap 同 key 替换，杜绝 tap 累积）+
-  `set_tap` 诊断日志（recorder sink 数量，>1 提示累积异常）。**待主人
-  环境复现确认**：若修复后仍重复，则属输入本身（KWin 对一次点击发两次
-  wl_pointer.button），需开 `AUTOMATE_PROXY_DEBUG=1` 看 `[ev]` 日志。
+- **BUG 1：Button press/release 重复记录（第二次 delta=0）→ 按钮修复**——
+  根因调查实锤：主人录制文件每次点击 press×2 + release×2、重复条 delta≈0，
+  与「同一输入事件喂 Recorder 两次」吻合；先做的防御修复（tap_key 去重）
+  经主人环境复现**无效**，根因确认在输入本身（输入源对一次点击发多次
+  button 事件），防御修改已回退。改为**按钮修复**：新增 `RecordEvent::Click`
+  指令 + `rec_core::edit::merge_clicks`——「裁剪 motion」按钮加「点击合并」
+  开关（两后端，默认开），开启时把连续的 press/release 配对去重合并成单个
+  Click（连续相同 (btn, pressed) 去重；第 k 个 press 配第 k 个 release；
+  坐标以 press 为准，主人裁定；press/release 之间有 motion 的 drag 不合并，
+  drag 处理见近期 TODO）。Click 回放语义（`expand` 展开）：press 之前先
+  发 motion(x,y)，经过 min(10ms, duration/3) 后 press（`CLICK_PRESS_DELAY_MS`
+  入 consts），duration 结束时 release。测试：merge_clicks×7 + Click 展开×3。
 - **BUG 2：Button 记录鼠标位置 + 回放先 motion 再 button**——`RecordEvent::Button`
   加 `pos: Option<[f64; 2]>`（serde default 兼容无坐标 Button）：录制端
   记录点击时鼠标位置（去掉「Button 前补 Motion」旧机制）；回放（rec-core

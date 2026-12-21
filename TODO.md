@@ -147,14 +147,20 @@
 - [ ] **GPUI 文本输入框完整版（IME / 选择范围 / 光标移动）**（主人裁定 2026-12-21：暂不需要，x11 支持做完之后再搞）：rec-gui GPUI 版（`crates/rec-gui/src/gpui_ui.rs`）当前文本输入框是简化实现（光标永远在末尾，支持字符输入 / backspace / delete），无 IME（中文输入法）、无选择范围、无光标左右移动。完整版需实现 `EntityInputHandler`（参考 gpui `crates/gpui/examples/input.rs` 约 500 行）。优先级排在 x11 支持（上方条目）之后。
 
 ## 已知局限 / 小问题
-- [ ] **rec-gui BUG 1（Button 重复记录）待主人环境复现确认**（2026-12-21
-  四 BUG 修复会话）：已实锤重复模式 = 同一 TappedEvent 喂 Recorder 两次
-  （press×2 + release×2、重复条 delta≈0，rec-core `double_feed_duplicates`
-  测试复现）；注入回波已排除；代码层 set_tap 路径均有幂等保护未找到确定性
-  累积路径。已做防御修复（SharedRecorderTap tap_key="recorder" 去重 +
-  set_tap 诊断日志）。**若主人环境修复后仍重复**，则属输入本身（KWin 对
-  一次点击发两次 wl_pointer.button）——需开 `AUTOMATE_PROXY_DEBUG=1` 复现，
-  看 `[ev]` 日志同一点击是否出现两条 wl_pointer.button（opcode 3）。
+- [ ] **按钮修复后续（主人 2026-12-21 裁定）**：BUG 1 重复记录根因确认在
+  输入本身（输入源对一次点击发多次 button 事件，press×2 + release×2），
+  防御修改（tap_key 去重）复现无效已回退；改用按钮修复——`merge_clicks`
+  把连续 press/release 配对去重合并成 Click 指令 +「裁剪 motion」按钮的
+  「点击合并」开关（默认开）。后续条目：
+  - [ ] **drag 处理**：press/release 之间有 motion 的拖拽场景，当前合并不
+    处理（motion 打断 Button 连续性天然跳过合并），需要专门的 drag 录制/
+    回放支持（主人裁定暂时不需要处理）。
+  - [ ] **录制计数器防覆盖**：录制落盘格式应为 `[路径前缀] [编号].json`，
+    编号自动递增（如 recording-001.json / recording-002.json），防止新录制
+    覆盖旧录屏文件。
+  - [ ] **编辑面板批量读取录屏**：编辑面板支持批量读取 `[前缀] [编号].json`
+    系列文件，方便在不同录屏之间切换。
+  - [ ] **录屏重命名**：允许给录屏重命名（方便记忆）。
 - [ ] **relay 认证 Xconnect auth 格式待解**（2026-12-11）：server 语义已部分确认（10 bytes 前缀 major/minor CARD16 + auth 字段 units×4 读取 + CheckAuthorization name_length 匹配 18），但 Xlib 实际格式拿不到源码（Xtrans/libX11 gitlab/github 需认证）+ 五轮实验穷举无解。需 Xtrans/Xlib 源码或抓包 Xlib 实际 Xconnect 字节。详见 DESIGN.md 8.11。
 - [ ] **proxy Wayland 路对 EGL 应用有 bug**（2026-12-11 关键发现）：es2gears_wayland 直连 proxy seat（绕过 bwrap）EGLUT 失败 + forward loop exit dead (round 28)；[req] 序列 dmabuf_v1 op2/op0 + feedback_v1 op0 + wp_presentation op0 多轮。假设方向 dmabuf feedback 转发 / create_params 簿记 / presentation 转发。需深度定位（EGL 初始化序列 + dmabuf 协议 op 语义 + conn.rs 审查）。详见 DESIGN.md 8.12。
 - [ ] **五 smoke 回归需主人环境**（2026-12-11 确认）：DSH 会话沙箱 `<runtime>` 只读 + bwrap 嵌套受限 + 无 `/dev/dri`，seat/x11_bridge/control/proxy smoke 的 launch 链报 ConnectionClosed/NoCompositor（stash 对照旧版同样失败 = 环境限制非回归）。纯逻辑验证已绿：cargo test --lib 10 + record_smoke 全过 + rec-gui 3 过。cargo 缓存需 `CARGO_HOME=<test>/.cargo-home`（<fakehome>/.cargo 只读，已复制 995M）。
