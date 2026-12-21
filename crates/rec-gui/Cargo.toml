@@ -9,17 +9,22 @@ description = "automate 录制图形界面（iced / gpui feature gate 切换）�
 # rec-core（录制/回放/编辑逻辑）+ 渲染框架，与 automate 解耦（走 TCP 控制平面协议）。
 #
 # 渲染后端 feature gate（主人 2026-12-21 要求「尝试给 rec-gui 做一个 gpui 渲染的
-# 版本（使用 feature gate 切换）」）：
-# - 默认（default = ["iced"]）：iced 渲染（src/iced_app.rs）；
+# 版本（使用 feature gate 切换）」；主人追加：iced 移出 default，未选定渲染
+# 后端时必须显式开启 feature，否则编译报错）：
+# - 不开任何 feature：编译报错（main.rs compile_error 要求显式选择后端）；
+# - 开启 iced feature：iced 渲染（src/iced_app.rs）；
 # - 开启 gpui feature：GPUI 渲染版本（src/gpui_ui.rs），功能对齐 iced 版。
-# 两个后端互斥（main.rs compile_error 保护），依赖层也隔离（iced / gpui 均
-# optional，开哪个后端只编译哪个渲染框架的依赖树）。
+# 两个后端互斥且至少选一个（main.rs compile_error + BACKEND_PROVIDER const
+# 双保护），依赖层也隔离（iced / gpui 均 optional，开哪个后端只编译哪个渲染
+# 框架的依赖树）。
 # 切换方式：
-# - iced：cargo run -p rec-gui（默认）或 cargo run -p rec-gui --features iced；
-# - GPUI：cargo run -p rec-gui --no-default-features --features gpui。
+# - iced：cargo run -p rec-gui --features iced；
+# - GPUI：cargo run -p rec-gui --features gpui。
 
 [features]
-default = ["iced"]
+# 主人裁定：iced 移出 default（渲染后端必须显式选择，未选定时 main.rs
+# compile_error 报错）。
+default = []
 iced = ["dep:iced"]
 # 单一 gpui feature 同时开启 gpui + gpui_platform 两个渲染依赖（cargo add 自动
 # 创建的独立 gpui_platform feature 已合并到这里，保持 --features gpui 一键切换）。

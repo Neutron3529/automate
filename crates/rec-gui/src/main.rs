@@ -27,23 +27,25 @@
 //! - 鼠标位置显示（shm 读端 seqlock 读，值变化才重绘的按需刷新）；
 //! - clear 按钮（automate 异常退出残留检测：ports/<port> + /dev/shm，置红可清理）。
 //!
-//! 渲染后端 feature gate：
-//! - 默认（default = ["iced"]）：iced 渲染（src/iced_app.rs）；
-//! - `--features gpui`：GPUI 渲染版本（src/gpui_ui.rs），功能对齐。
+//! 渲染后端 feature gate（主人裁定：iced 移出 default，未选定后端编译报错）：
+//! - `--features iced`：iced 渲染（src/iced_app.rs）；
+//! - `--features gpui`：GPUI 渲染版本（src/gpui_ui.rs），功能对齐；
+//! - 不开任何 feature：编译报错（默认 feature 为空，必须显式选择后端）。
 //!
-//! 两个后端互斥（依赖层也隔离：iced / gpui 均 optional，开哪个只编译哪个的
-//! 依赖树，见 Cargo.toml）。
+//! 两个后端互斥且至少选一个（依赖层也隔离：iced / gpui 均 optional，开哪个
+//! 只编译哪个的依赖树，见 Cargo.toml）；互斥由 compile_error +
+//! BACKEND_PROVIDER const 双保险保证。
 //!
 //! 切换方式：
-//! - iced：cargo run -p rec-gui（默认）或 cargo run -p rec-gui --features iced；
-//! - GPUI：cargo run -p rec-gui --no-default-features --features gpui。
+//! - iced：cargo run -p rec-gui --features iced；
+//! - GPUI：cargo run -p rec-gui --features gpui。
 //!
 //! 架构：两个后端共享 control.rs（TCP 客户端）/ editor.rs（录制 IO）/
 //! consts.rs（常量）/ cleanup.rs（残留检测清理）/ mouse_shm.rs（鼠标坐标
 //! shm 读端）——协议层修复（2026-12-21 适配 automate 当前控制平面）对两个
 //! 渲染后端同时生效；与 automate 解耦（TCP 控制平面协议，见 control.rs）。
 //!
-//! 用法：cargo run -p rec-gui（iced）/ cargo run -p rec-gui --no-default-features --features gpui（GPUI）
+//! 用法：cargo run -p rec-gui --features iced（iced）/ cargo run -p rec-gui --features gpui（GPUI）
 
 mod control;
 mod editor;
@@ -56,16 +58,32 @@ mod cleanup;
 /// （按需刷新：值变化才重绘）。
 mod mouse_shm;
 
-// 渲染后端互斥保护：iced 与 gpui 不能同时开启或都不开（依赖层 optional 隔离，
-// 见 Cargo.toml；这里 compile_error 给出明确提示，避免误操作编译出空后端）。
+// 渲染后端选择保护（双保险，见 Cargo.toml feature gate 说明）：
+// 1. 至少一个后端：未选定任何后端 -> compile_error（默认 feature 为空，
+//    cargo run -p rec-gui 不带 --features 时即触发此错误）；
+// 2. 至多一个后端：BACKEND_PROVIDER 在每个选中的后端各定义一次，两个 feature
+//    同时开启时同名 const 重复定义会触发 rustc "defined multiple times" 错误，
+//    机械保证至多一个后端被选中；下面的互斥 compile_error 同时给出友好提示。
+#[cfg(not(any(feature = "iced", feature = "gpui")))]
+compile_error!(
+    "rec-gui: 必须显式选择渲染后端（默认不开任何后端）。iced 用 --features iced，GPUI 用 --features gpui"
+);
 #[cfg(all(feature = "iced", feature = "gpui"))]
 compile_error!(
-    "rec-gui: 渲染后端互斥——iced 与 gpui 不能同时开启。用 GPUI 请加 --no-default-features --features gpui"
+    "rec-gui: 渲染后端互斥——iced 与 gpui 不能同时开启。只开其一：--features iced 或 --features gpui"
 );
-#[cfg(all(not(feature = "iced"), not(feature = "gpui")))]
-compile_error!(
-    "rec-gui: 必须选择渲染后端。用 iced 加 --features iced，用 GPUI 加 --no-default-features --features gpui"
-);
+
+// 后端 provider 标记（机械互斥检查）：每个选中的后端各定义一次同名 const；
+// 若同时开启 iced 与 gpui，同名定义重复会触发 rustc "defined multiple times"
+// 错误，配合上方互斥 compile_error 双保险保证「至多一个后端」。
+// const 仅作「定义即检查」标记（重复定义才报错），不参与实际使用，
+// allow dead_code 消除未使用警告。
+#[cfg(feature = "iced")]
+#[allow(dead_code)]
+const BACKEND_PROVIDER: () = ();
+#[cfg(feature = "gpui")]
+#[allow(dead_code)]
+const BACKEND_PROVIDER: () = ();
 
 #[cfg(feature = "iced")]
 mod iced_app;
